@@ -887,6 +887,6 @@ export async function deleteIntegrationSecret(
   await invoke("delete_integration_secret", { namespace, key });
 }
 
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }

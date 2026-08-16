@@ -190,10 +190,13 @@ The sections below sequence the remaining work toward the full 9-phase scope.
         per-slot manual override, format guidance).
       - Wiring resolved slots into the actual `App.tsx` surfaces (queue
         waiting, draw result, leaderboard win/loss, chat join/leave,
-        automation placeholder). This touches the large main UI file and
-        needs to be checked visually in a running build, which isn't
-        possible in this environment — left for a pass where the app can
-        be run and looked at.
+        automation placeholder). Left for a pass with more time; can be
+        checked via the same `npm run dev` + browser-preview + DOM/text
+        inspection approach used to verify the integration credentials UI
+        below (pixel screenshots aren't available in this environment, but
+        the rendered DOM, ARIA tree and console are, and a fake
+        `window.__TAURI_INTERNALS__.invoke` stub can exercise the
+        Tauri-only code paths from the web-preview build).
       - The CSP `img-src` extension for Tauri's asset protocol noted in
         `docs/assets-inventory.md`, once the rendering side exists.
 - [x] OS-native secret storage implemented: the `keyring` crate behind
@@ -206,6 +209,18 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       (doesn't fail) on environments without a reachable OS store, e.g. a
       headless Linux CI runner with no Secret Service session. See
       `docs/security.md`.
+- [x] Integration credentials UI added to the Setup Assistant
+      (`IntegrationCredentialsPanel` in `src/App.tsx`, under the existing
+      `#settings` panel): organizers enter Twitch (client id, client
+      secret, redirect URI), YouTube (client id, client secret) and OBS
+      WebSocket (host, port, password) locally through the app. Values go
+      straight to the OS credential store via `storeIntegrationSecret` —
+      nothing is hardcoded in the shipped code, nothing is echoed back
+      once saved (fields show a "Configuré" badge and a delete action
+      instead of redisplaying the value). No-ops with an explanatory note
+      outside the Tauri runtime. Verified end to end (save → configured →
+      delete → back to empty) via `npm run dev` in a browser preview with
+      a stubbed `window.__TAURI_INTERNALS__`.
 - [ ] Implement real Twitch and YouTube chat adapters behind the existing
       `mockChatAdapter.ts` interface, with OAuth flows that never write tokens
       to SQLite, exports, or logs. **Needs from the project owner:** a

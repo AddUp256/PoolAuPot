@@ -568,6 +568,79 @@ h2 {
   font-weight: 750;
 }
 
+.integration-credentials {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.integration-credentials h3 {
+  margin: 0;
+}
+
+.credentials-note {
+  margin: 0 0 14px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.credentials-group {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.credentials-group > strong {
+  color: var(--teal);
+}
+
+.credential-field {
+  display: grid;
+  gap: 5px;
+}
+
+.credential-field label {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 750;
+  text-transform: uppercase;
+}
+
+.credential-input-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.credential-input-row input {
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.credential-configured-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.credential-configured-badge {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #e6f6ee;
+  color: var(--green);
+  font-weight: 800;
+  font-size: 0.82rem;
+}
+
 .control-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

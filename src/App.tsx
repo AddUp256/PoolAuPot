@@ -10,6 +10,7 @@ import {
   Download,
   Eye,
   GitBranch,
+  KeyRound,
   Link2,
   MessageSquare,
   Pause,
@@ -112,6 +113,7 @@ import {
   applyChatCommand,
   checkingPersistenceHealth,
   createManualParticipant,
+  deleteIntegrationSecret,
   deleteOrArchiveParticipant,
   exportLocalProject,
   exportOfficialDrawAudit,
@@ -120,6 +122,7 @@ import {
   getProjectNormalizationSettings,
   importParticipantCsv,
   importLocalExport,
+  isTauriRuntime,
   listIdentityLinkRequests,
   listLocalExports,
   listLocalOfficialDrawAuditExports,
@@ -129,6 +132,7 @@ import {
   listProjectParticipants,
   listLocalProjects,
   previewParticipantCsv,
+  readIntegrationSecret,
   readOfficialDrawAuditExport,
   renameParticipant,
   readDatabaseHealth,
@@ -138,6 +142,7 @@ import {
   resolveIdentityLinkRequest,
   rollbackParticipantCsvImport,
   seedLocalSampleProject,
+  storeIntegrationSecret,
   undoMatchResult,
   updateProjectAutomationRules,
   updateProjectLeaderboardSettings,
@@ -165,6 +170,7 @@ import {
   type ProjectAutomationRulesSummary,
   type ProjectSummary,
   type ReadOfficialDrawAuditExportSummary,
+  type SecretNamespace,
   type SeedSummary,
   type UpdateAutomationRulesSummary
 } from "./infrastructure/localPersistence";
@@ -2301,7 +2307,215 @@ function SetupAssistant({
           </span>
         </div>
       ) : null}
+
+      <IntegrationCredentialsPanel />
     </article>
+  );
+}
+
+interface CredentialFieldSpec {
+  key: string;
+  label: string;
+  placeholder?: string;
+  secret: boolean;
+}
+
+interface IntegrationCredentialGroup {
+  namespace: SecretNamespace;
+  label: string;
+  fields: CredentialFieldSpec[];
+}
+
+const integrationCredentialGroups: IntegrationCredentialGroup[] = [
+  {
+    namespace: "twitch",
+    label: "Twitch",
+    fields: [
+      { key: "clientId", label: "Client ID", secret: false },
+      { key: "clientSecret", label: "Client secret", secret: true },
+      { key: "redirectUri", label: "Redirect URI", placeholder: "http://localhost:PORT/callback", secret: false }
+    ]
+  },
+  {
+    namespace: "youtube",
+    label: "YouTube",
+    fields: [
+      { key: "clientId", label: "Client ID", secret: false },
+      { key: "clientSecret", label: "Client secret", secret: true }
+    ]
+  },
+  {
+    namespace: "obs",
+    label: "OBS WebSocket",
+    fields: [
+      { key: "host", label: "Hôte", placeholder: "127.0.0.1", secret: false },
+      { key: "port", label: "Port", placeholder: "4455", secret: false },
+      { key: "password", label: "Mot de passe", secret: true }
+    ]
+  }
+];
+
+interface CredentialFieldState {
+  draft: string;
+  configured: boolean;
+  saving: boolean;
+}
+
+function credentialFieldStateKey(namespace: SecretNamespace, fieldKey: string): string {
+  return `${namespace}:${fieldKey}`;
+}
+
+function IntegrationCredentialsPanel() {
+  const [fieldStates, setFieldStates] = useState<Record<string, CredentialFieldState>>({});
+  const [loaded, setLoaded] = useState(!isTauriRuntime());
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadConfiguredState() {
+      const next: Record<string, CredentialFieldState> = {};
+
+      for (const group of integrationCredentialGroups) {
+        for (const field of group.fields) {
+          const existing = await readIntegrationSecret(group.namespace, field.key);
+          next[credentialFieldStateKey(group.namespace, field.key)] = {
+            draft: "",
+            configured: existing !== null,
+            saving: false
+          };
+        }
+      }
+
+      if (!cancelled) {
+        setFieldStates(next);
+        setLoaded(true);
+      }
+    }
+
+    void loadConfiguredState();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function updateDraft(namespace: SecretNamespace, fieldKey: string, draft: string) {
+    const stateKey = credentialFieldStateKey(namespace, fieldKey);
+    setFieldStates((current) => ({
+      ...current,
+      [stateKey]: { ...(current[stateKey] ?? { draft: "", configured: false, saving: false }), draft }
+    }));
+  }
+
+  async function handleSave(namespace: SecretNamespace, fieldKey: string) {
+    const stateKey = credentialFieldStateKey(namespace, fieldKey);
+    const field = fieldStates[stateKey];
+
+    if (!field || field.draft.trim().length === 0) {
+      return;
+    }
+
+    setFieldStates((current) => ({ ...current, [stateKey]: { ...current[stateKey], saving: true } }));
+    await storeIntegrationSecret(namespace, fieldKey, field.draft.trim());
+    setFieldStates((current) => ({
+      ...current,
+      [stateKey]: { draft: "", configured: true, saving: false }
+    }));
+  }
+
+  async function handleClear(namespace: SecretNamespace, fieldKey: string) {
+    const stateKey = credentialFieldStateKey(namespace, fieldKey);
+    setFieldStates((current) => ({ ...current, [stateKey]: { ...current[stateKey], saving: true } }));
+    await deleteIntegrationSecret(namespace, fieldKey);
+    setFieldStates((current) => ({
+      ...current,
+      [stateKey]: { draft: "", configured: false, saving: false }
+    }));
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Identifiants d'intégrations">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Intégrations</p>
+          <h3>Identifiants locaux</h3>
+        </div>
+        <KeyRound size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Ces identifiants restent sur cette installation, dans le trousseau du système
+        d&apos;exploitation (Windows Credential Manager, Keychain ou Secret Service). Ils ne sont
+        jamais écrits dans le projet, les exports ni les journaux, et ne sont jamais fournis avec
+        le code de l&apos;application.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour saisir des
+          identifiants.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() && loaded
+        ? integrationCredentialGroups.map((group) => (
+            <div className="credentials-group" key={group.namespace}>
+              <strong>{group.label}</strong>
+              {group.fields.map((field) => {
+                const stateKey = credentialFieldStateKey(group.namespace, field.key);
+                const fieldState = fieldStates[stateKey] ?? {
+                  draft: "",
+                  configured: false,
+                  saving: false
+                };
+
+                return (
+                  <div className="credential-field" key={stateKey}>
+                    <label htmlFor={`credential-${stateKey}`}>{field.label}</label>
+                    {fieldState.configured ? (
+                      <div className="credential-configured-row">
+                        <span className="credential-configured-badge">Configuré</span>
+                        <button
+                          type="button"
+                          className="compact-command"
+                          disabled={fieldState.saving}
+                          onClick={() => void handleClear(group.namespace, field.key)}
+                          aria-label={`Supprimer ${group.label} ${field.label}`}
+                        >
+                          Supprimer
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="credential-input-row">
+                        <input
+                          id={`credential-${stateKey}`}
+                          type={field.secret ? "password" : "text"}
+                          placeholder={field.placeholder}
+                          value={fieldState.draft}
+                          autoComplete="off"
+                          onChange={(event) => updateDraft(group.namespace, field.key, event.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="compact-command"
+                          disabled={fieldState.saving || fieldState.draft.trim().length === 0}
+                          onClick={() => void handleSave(group.namespace, field.key)}
+                          aria-label={`Enregistrer ${group.label} ${field.label}`}
+                        >
+                          Enregistrer
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))
+        : null}
+    </div>
   );
 }
 
