@@ -154,12 +154,21 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       covered (4 new Rust tests: migration rollback-on-failure,
       all-or-nothing mixed-batch rollback, idempotent rollback, re-import
       after rollback).
-- [ ] Remaining `docs/testing.md` "Next Test Areas": accessibility checks
-      (keyboard focus, contrast, reduced motion), load tests for chat bursts
-      and large leaderboards.
+- [x] Automated accessibility test added (`jest-axe` against the full
+      rendered `App`). It found and fixed one real `serious`-impact
+      violation: `.local-export-list` rendered as an empty `<div
+      aria-label>` with no fallback when there were no local exports,
+      unlike the sibling `.local-project-list` which already had an empty
+      state. `jest-axe`/jsdom cannot evaluate color-contrast or real
+      keyboard-trap behavior — those still need a manual browser pass
+      (`docs/testing.md` → Manual Visual Checks).
+- [x] Load tests added: 20k-message chat-command parsing and a
+      2000-participant / 20k-match leaderboard computation, both bounded
+      well under their time budget (`src/domain/load.test.ts`).
 - [ ] Generate the full icon set (`tauri icon <source.png>`) — only
       `icon.ico` exists today, which is insufficient for macOS/Linux
-      bundling. Needs a 1024x1024 source icon supplied by the project owner.
+      bundling. Needs a 1024x1024 source icon; this is a branding decision,
+      not something to invent unilaterally.
 
 ### Stage B — Phase 5/6: live chat and OBS integrations
 

@@ -2267,23 +2267,29 @@ function SetupAssistant({
       ) : null}
 
       <div className="local-export-list" aria-label="Exports locaux">
-        {localExports.slice(0, 3).map((exportFile) => (
-          <div className="local-project-row" key={exportFile.fileName}>
-            <div>
-              <strong>{exportFile.fileName}</strong>
-              <small>{Math.ceil(exportFile.bytes / 1024)} Ko</small>
-            </div>
-            <button
-              type="button"
-              className="compact-command"
-              onClick={() => onImportLocalExport(exportFile.fileName)}
-              title="Importer cet export"
-              aria-label={`Importer ${exportFile.fileName}`}
-            >
-              <Upload size={16} />
-            </button>
+        {localExports.length === 0 ? (
+          <div className="empty-local-project">
+            <span>Aucun export local</span>
           </div>
-        ))}
+        ) : (
+          localExports.slice(0, 3).map((exportFile) => (
+            <div className="local-project-row" key={exportFile.fileName}>
+              <div>
+                <strong>{exportFile.fileName}</strong>
+                <small>{Math.ceil(exportFile.bytes / 1024)} Ko</small>
+              </div>
+              <button
+                type="button"
+                className="compact-command"
+                onClick={() => onImportLocalExport(exportFile.fileName)}
+                title="Importer cet export"
+                aria-label={`Importer ${exportFile.fileName}`}
+              >
+                <Upload size={16} />
+              </button>
+            </div>
+          ))
+        )}
       </div>
 
       {importSummary ? (
