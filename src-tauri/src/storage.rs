@@ -3561,9 +3561,13 @@ fn open_initialized_connection(path: &Path) -> StorageResult<Connection> {
 }
 
 fn apply_migrations(connection: &mut Connection) -> StorageResult<()> {
+    apply_migration_set(connection, MIGRATIONS)
+}
+
+fn apply_migration_set(connection: &mut Connection, migrations: &[Migration]) -> StorageResult<()> {
     let transaction = connection.transaction()?;
 
-    for migration in MIGRATIONS {
+    for migration in migrations {
         let already_applied: Option<i64> = transaction
             .query_row(
                 "SELECT version FROM schema_migrations WHERE version = ?1",
@@ -6658,6 +6662,66 @@ mod tests {
     }
 
     #[test]
+    fn migrations_fail_atomically_and_do_not_partially_apply() {
+        let path = test_database_path("migrations_fail_atomically");
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("parent dir should be creatable");
+        }
+        let mut connection = Connection::open(&path).expect("connection should open");
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                  version INTEGER PRIMARY KEY,
+                  name TEXT NOT NULL,
+                  applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                );",
+            )
+            .expect("bootstrap table should be creatable");
+
+        let broken_migrations: &[Migration] = &[
+            Migration {
+                version: 1,
+                name: "ok_step",
+                sql: "CREATE TABLE migration_probe (id INTEGER PRIMARY KEY);",
+            },
+            Migration {
+                version: 2,
+                name: "broken_step",
+                sql: "CREATE TABLE this is not valid sql;",
+            },
+        ];
+
+        let result = apply_migration_set(&mut connection, broken_migrations);
+        assert!(result.is_err(), "a broken migration set should fail");
+
+        let applied_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .expect("schema_migrations should be queryable");
+        assert_eq!(
+            applied_count, 0,
+            "no migration should be recorded when the set fails partway"
+        );
+
+        let probe_table_exists: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'migration_probe'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("sqlite_master should be queryable");
+        assert_eq!(
+            probe_table_exists, 0,
+            "the successful step before the failure should roll back too"
+        );
+
+        drop(connection);
+        cleanup_database_files(&path);
+    }
+
+    #[test]
     fn sample_seed_is_idempotent() {
         let path = test_database_path("sample_seed_is_idempotent");
 
@@ -7371,6 +7435,113 @@ mod tests {
             .iter()
             .any(|participant| participant.display_name == "Solaria"));
         assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_import_rollback_is_all_or_nothing_for_mixed_batches() {
+        let path = test_database_path("participant_csv_import_rollback_mixed");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let imported = import_participant_csv(
+            &path,
+            "project_poolaupot",
+            "PseudoInGame\nImportEdgeOne\nImportEdgeTwo\n",
+        )
+        .expect("CSV import should pass");
+        assert_eq!(imported.participants.len(), 2);
+        let import_batch_id = imported
+            .import_batch_id
+            .as_ref()
+            .expect("CSV import batch id")
+            .clone();
+        let blocked_participant_id = imported.participants[0].id.clone();
+        update_participant_status(
+            &path,
+            "project_poolaupot",
+            &blocked_participant_id,
+            "banned",
+        )
+        .expect("status update should pass");
+
+        let rollback =
+            rollback_participant_csv_import(&path, "project_poolaupot", &import_batch_id)
+                .expect("CSV import rollback should be blocked");
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+
+        assert_eq!(rollback.status, "blocked");
+        assert_eq!(rollback.removed_count, 0);
+        assert_eq!(rollback.blocked_participants.len(), 1);
+        assert!(participants
+            .iter()
+            .any(|participant| participant.display_name == "ImportEdgeOne"));
+        assert!(participants
+            .iter()
+            .any(|participant| participant.display_name == "ImportEdgeTwo"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_import_rollback_is_idempotent() {
+        let path = test_database_path("participant_csv_import_rollback_idempotent");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let imported =
+            import_participant_csv(&path, "project_poolaupot", "PseudoInGame\nImportIdemp\n")
+                .expect("CSV import should pass");
+        let import_batch_id = imported
+            .import_batch_id
+            .as_ref()
+            .expect("CSV import batch id")
+            .clone();
+
+        let first = rollback_participant_csv_import(&path, "project_poolaupot", &import_batch_id)
+            .expect("first rollback should pass");
+        let second = rollback_participant_csv_import(&path, "project_poolaupot", &import_batch_id)
+            .expect("second rollback should pass");
+
+        assert_eq!(first.status, "rolledBack");
+        assert_eq!(first.removed_count, 1);
+        assert_eq!(second.status, "alreadyRolledBack");
+        assert_eq!(second.removed_count, 0);
+        assert!(second.event_id.is_none());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_import_can_be_reimported_after_rollback() {
+        let path = test_database_path("participant_csv_import_reimport");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let first_import =
+            import_participant_csv(&path, "project_poolaupot", "PseudoInGame\nImportReplay\n")
+                .expect("first CSV import should pass");
+        rollback_participant_csv_import(
+            &path,
+            "project_poolaupot",
+            first_import
+                .import_batch_id
+                .as_ref()
+                .expect("CSV import batch id"),
+        )
+        .expect("rollback should pass");
+
+        let second_import =
+            import_participant_csv(&path, "project_poolaupot", "PseudoInGame\nImportReplay\n")
+                .expect("re-import after rollback should pass");
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+
+        assert_eq!(second_import.status, "imported");
+        assert_eq!(second_import.created_count, 1);
+        assert_ne!(second_import.import_batch_id, first_import.import_batch_id);
+        assert!(participants
+            .iter()
+            .any(|participant| participant.display_name == "ImportReplay"));
 
         cleanup_database_files(&path);
     }

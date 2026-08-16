@@ -143,13 +143,18 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       `cargo fmt --check` alongside `cargo test`.
 - [x] CI now runs `npm audit --audit-level=high` and a `rustsec/audit-check`
       job against `src-tauri/Cargo.lock` for dependency-vulnerability scanning.
-- [ ] Replace `"license": "UNLICENSED"` in `package.json` with a real license
-      choice and add a `LICENSE` file before any distribution. (Business
-      decision — needs an explicit choice, not assumed.)
-- [ ] Resolve `docs/assets-inventory.md`: confirm redistribution rights for the
-      two external asset folders or drop them from consideration.
-- [ ] Close the remaining `docs/testing.md` "Next Test Areas": SQLite migration
-      rollback tests, CSV import restoration edge cases, accessibility checks
+- [x] Project is MIT-licensed (`LICENSE`, `package.json`, `src-tauri/Cargo.toml`).
+- [x] `docs/assets-inventory.md` reframed: the two local folders are never
+      redistributed or bundled. Specified an opt-in "Local Asset Library"
+      feature instead (setup-step folder link, filename-convention
+      auto-matching against named slots, format guidance, local-path-only
+      storage, no copying). Implementation itself is still pending — see
+      Stage B.
+- [x] SQLite migration atomicity and CSV import restoration edge cases are now
+      covered (4 new Rust tests: migration rollback-on-failure,
+      all-or-nothing mixed-batch rollback, idempotent rollback, re-import
+      after rollback).
+- [ ] Remaining `docs/testing.md` "Next Test Areas": accessibility checks
       (keyboard focus, contrast, reduced motion), load tests for chat bursts
       and large leaderboards.
 - [ ] Generate the full icon set (`tauri icon <source.png>`) — only
@@ -158,6 +163,11 @@ The sections below sequence the remaining work toward the full 9-phase scope.
 
 ### Stage B — Phase 5/6: live chat and OBS integrations
 
+- [ ] Implement the Local Asset Library specified in
+      `docs/assets-inventory.md`: add `@tauri-apps/plugin-dialog`, a new
+      `asset_links` SQLite table, the setup-step folder picker with
+      filename-convention auto-matching, and wire the resolved slots into
+      the actual feedback/waiting/automation-media UI surfaces.
 - [ ] Design and implement OS-native secret storage (Windows Credential
       Manager / macOS Keychain / Linux Secret Service) — currently only
       documented as "planned" in `docs/security.md`, no crate or code exists.

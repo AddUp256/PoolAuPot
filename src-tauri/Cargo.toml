@@ -3,6 +3,7 @@ name = "poolaupot"
 version = "0.1.0"
 description = "Local-first tournament and stream operations app"
 authors = ["PoolAuPot contributors"]
+license = "MIT"
 edition = "2021"
 
 [lib]

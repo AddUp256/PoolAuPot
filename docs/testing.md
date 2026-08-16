@@ -9,11 +9,11 @@
 - Chat command parsing and chat integration health.
 - Automation validation, persisted rule storage/export, mocked OBS catalog sync, mock execution planning, mock run decisions, mock effect journals, dispatch preflight, mock dispatch receipts and readiness reports for OBS scenes, sources, variables, media flags and loops.
 - Project pre-live readiness checks for SQLite, chat sources, draw eligibility, leaderboard and automation aggregation.
+- SQLite migration atomicity: a failing migration set rolls back fully, including steps that already succeeded within the same batch.
+- CSV import preview and restoration: formula-prefixed rows are rejected, rollback is all-or-nothing across a mixed batch, rollback is idempotent, and a project can be re-imported after rollback.
 
 ## Next Test Areas
 
-- SQLite migrations and rollback.
-- CSV import preview and restoration.
 - Sync merge/conflict cases.
 - Live OBS/chat adapters with mocks.
 - Accessibility checks for keyboard focus, contrast and reduced motion.
