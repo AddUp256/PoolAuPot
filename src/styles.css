@@ -709,6 +709,13 @@ h2 {
   gap: 6px;
 }
 
+.feedback-asset {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  vertical-align: middle;
+}
+
 .control-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

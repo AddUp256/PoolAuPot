@@ -1,0 +1,62 @@
+import { render, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { AssetLibraryPanel, IntegrationCredentialsPanel } from "./App";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
+  invoke: vi.fn()
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn()
+}));
+
+vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./infrastructure/localPersistence")>();
+  return {
+    ...actual,
+    isTauriRuntime: () => true,
+    allowAssetFolder: vi.fn().mockResolvedValue(undefined),
+    readIntegrationSecret: vi.fn(async (namespace: string, key: string) =>
+      namespace === "twitch" && key === "clientId" ? "already-configured-value" : null
+    ),
+    getProjectAssetLinks: vi.fn().mockResolvedValue({
+      projectId: "project_poolaupot",
+      links: [
+        {
+          slotId: "leaderboard.win",
+          filePath: "C:/emotes/leaderboard.win.png",
+          updatedAt: "2026-01-01T00:00:00.000Z"
+        }
+      ]
+    })
+  };
+});
+
+describe("IntegrationCredentialsPanel mount load", () => {
+  it("shows a Configuré badge for a field that already has a saved secret, and an input for one that doesn't", async () => {
+    const { container, getAllByText } = render(<IntegrationCredentialsPanel />);
+
+    await waitFor(() => {
+      expect(getAllByText("Configuré").length).toBeGreaterThan(0);
+    });
+
+    // Only the Twitch Client ID field was mocked as already configured.
+    expect(getAllByText("Configuré")).toHaveLength(1);
+    // Every other field should still show its empty input.
+    expect(container.querySelectorAll('input[type="text"], input[type="password"]').length).toBeGreaterThan(0);
+  });
+});
+
+describe("AssetLibraryPanel mount load", () => {
+  it("pre-fills a slot from an already-saved asset link instead of showing it as unassigned", async () => {
+    const { getByText, queryAllByText } = render(<AssetLibraryPanel />);
+
+    await waitFor(() => {
+      expect(getByText("C:/emotes/leaderboard.win.png")).toBeInTheDocument();
+    });
+
+    // The other six slots have no saved link and should still read "Non assigné".
+    expect(queryAllByText("Non assigné").length).toBe(6);
+  });
+});

@@ -205,15 +205,43 @@ The sections below sequence the remaining work toward the full 9-phase scope.
         before it reached committed code): folder pick → auto-match →
         thumbnail render → save → clear, all confirmed via the DOM/ARIA
         tree and an `img.src` check, not just "it compiles."
-      **Still pending:** wiring the *resolved* assets into the actual
-      feedback-moment UI (queue waiting, draw result, leaderboard win/loss,
-      chat join/leave, automation placeholder) — i.e. having those 6
-      moments in the live dashboard actually render the configured image
-      when they happen, not just the settings screen showing a preview of
-      what's configured. Deferred because it's a per-surface design
-      decision (where exactly in each moment's UI does the image belong)
-      that benefits from being checked against the real running app by
-      someone who can look at it, not guessed from DOM inspection alone.
+- [x] Resolved assets wired into the 6 live feedback surfaces via a small
+      reusable `AssetSlotImage` component (renders nothing when a slot is
+      unconfigured, so every call site is safe unconditionally):
+      - `queue.waiting` — chat panel's participant queue, empty-state branch.
+      - `draw.result` — the "Dernier tirage" result strip, once a draw has
+        a selection.
+      - `leaderboard.win` / `leaderboard.loss` — each match row, next to
+        whichever participant won/lost once `resultType === "win"`.
+      - `chat.join` / `chat.leave` — each parsed chat-log entry whose
+        `kind` matches.
+      - `automation.placeholder` — each execution-plan step whose
+        `kind === "media.play"`.
+
+      **A verification lesson worth recording:** the browser-preview +
+      stubbed-`window.__TAURI_INTERNALS__` technique used to verify the
+      credentials and asset-library UIs earlier has a real timing gap for
+      mount-only effects (`useEffect(..., [])`): `navigate()` returns
+      after the page (and React's first effect pass) has already run, so
+      a patch applied afterward is invisible to effects gated by
+      `isTauriRuntime()` that already fired and won't fire again since
+      their dependencies never change — clicking around to force a
+      re-render does not re-run them. This isn't a bug in the app (the
+      real Tauri webview injects `__TAURI_INTERNALS__` before any page
+      script runs, so production timing is fine) but it did make
+      `AssetSlotImage` look broken in the browser check. Caught by falling
+      back to a proper Vitest unit test instead
+      (`src/App.assetSlotImage.test.tsx`, mocking
+      `./infrastructure/localPersistence` and `@tauri-apps/api/core`
+      directly rather than the global Tauri bridge), which isn't subject
+      to that race and confirmed the mount-fetch logic is correct. Applied
+      the same treatment retroactively to the two earlier panels
+      (`src/App.panelMountLoad.test.tsx`, exporting
+      `IntegrationCredentialsPanel` / `AssetLibraryPanel` for direct
+      testing): both correctly render a pre-saved secret/asset-link as
+      "already configured" rather than an empty field, confirmed by unit
+      test rather than by the racy browser check that was the only
+      coverage they had before.
 - [x] OS-native secret storage implemented: the `keyring` crate behind
       `store_integration_secret` / `read_integration_secret` /
       `delete_integration_secret` Tauri commands

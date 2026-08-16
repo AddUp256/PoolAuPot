@@ -2383,7 +2383,7 @@ type ObsTestState =
   | { status: "success"; summary: ObsConnectionSummary }
   | { status: "error"; message: string };
 
-function IntegrationCredentialsPanel() {
+export function IntegrationCredentialsPanel() {
   const [fieldStates, setFieldStates] = useState<Record<string, CredentialFieldState>>({});
   const [loaded, setLoaded] = useState(!isTauriRuntime());
   const [obsTestState, setObsTestState] = useState<ObsTestState>({ status: "idle" });
@@ -2601,7 +2601,58 @@ function parentDirectory(filePath: string): string {
   return lastSeparator === -1 ? filePath : filePath.slice(0, lastSeparator);
 }
 
-function AssetLibraryPanel() {
+/**
+ * Renders the organizer's configured local asset for a slot, if any is
+ * linked (see AssetLibraryPanel). Renders nothing when unconfigured or
+ * outside the Tauri runtime, so every call site stays safe to render
+ * unconditionally.
+ */
+export function AssetSlotImage({
+  slotId,
+  alt,
+  className
+}: {
+  slotId: AssetLibrarySlotId;
+  alt: string;
+  className?: string;
+}) {
+  const [filePath, setFilePath] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadLink() {
+      const summary = await getProjectAssetLinks(ASSET_LIBRARY_PROJECT_ID);
+      const link = summary?.links.find((item) => item.slotId === slotId);
+      if (!link) {
+        return;
+      }
+
+      await allowAssetFolder(parentDirectory(link.filePath));
+      if (!cancelled) {
+        setFilePath(link.filePath);
+      }
+    }
+
+    void loadLink();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [slotId]);
+
+  if (!filePath) {
+    return null;
+  }
+
+  return <img className={className} src={convertFileSrc(filePath)} alt={alt} />;
+}
+
+export function AssetLibraryPanel() {
   const [links, setLinks] = useState<Partial<Record<AssetLibrarySlotId, string>>>({});
   const [loaded, setLoaded] = useState(!isTauriRuntime());
   const [saving, setSaving] = useState(false);
@@ -2973,6 +3024,9 @@ function DrawWorkbench({
         <div>
           <span className="metric-label">Dernier tirage</span>
           <strong>{selectedNames.length > 0 ? selectedNames.join(" vs ") : "En attente"}</strong>
+          {selectedNames.length > 0 ? (
+            <AssetSlotImage slotId="draw.result" alt="" className="feedback-asset" />
+          ) : null}
         </div>
         <div>
           <span className="metric-label">Dés</span>
@@ -3911,8 +3965,22 @@ function MatchPanel({
               <div className="match-main">
                 <div className="match-versus">
                   <strong>{match.participantADisplayName}</strong>
+                  {match.resultType === "win" ? (
+                    <AssetSlotImage
+                      slotId={match.winnerId === match.participantAId ? "leaderboard.win" : "leaderboard.loss"}
+                      alt=""
+                      className="feedback-asset"
+                    />
+                  ) : null}
                   <span>vs</span>
                   <strong>{match.participantBDisplayName}</strong>
+                  {match.resultType === "win" ? (
+                    <AssetSlotImage
+                      slotId={match.winnerId === match.participantBId ? "leaderboard.win" : "leaderboard.loss"}
+                      alt=""
+                      className="feedback-asset"
+                    />
+                  ) : null}
                 </div>
                 <span className={`match-status ${match.status} ${match.resultType}`}>
                   {matchStatusLabel(match)}
@@ -4188,7 +4256,9 @@ function ChatCommandPanel({
             </li>
           ))}
         </ul>
-      ) : null}
+      ) : (
+        <AssetSlotImage slotId="queue.waiting" alt="" className="feedback-asset" />
+      )}
 
       <ul className="chat-log">
         {commandLog.length > 0 ? (
@@ -4201,6 +4271,13 @@ function ChatCommandPanel({
               <span className={`chat-command-kind ${command.kind}`}>
                 {chatCommandKindLabels[command.kind]}
               </span>
+              {command.kind === "join" || command.kind === "leave" ? (
+                <AssetSlotImage
+                  slotId={command.kind === "join" ? "chat.join" : "chat.leave"}
+                  alt=""
+                  className="feedback-asset"
+                />
+              ) : null}
             </li>
           ))
         ) : (
@@ -4472,6 +4549,9 @@ function AutomationPanel({
               <span className={`automation-confirmation ${step.requiresConfirmation ? "manual" : "auto"}`}>
                 {step.requiresConfirmation ? "Confirmer" : "Auto"}
               </span>
+              {step.kind === "media.play" ? (
+                <AssetSlotImage slotId="automation.placeholder" alt="" className="feedback-asset" />
+              ) : null}
             </li>
           ))}
         </ol>
