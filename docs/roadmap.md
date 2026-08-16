@@ -172,11 +172,27 @@ The sections below sequence the remaining work toward the full 9-phase scope.
 
 ### Stage B — Phase 5/6: live chat and OBS integrations
 
-- [ ] Implement the Local Asset Library specified in
-      `docs/assets-inventory.md`: add `@tauri-apps/plugin-dialog`, a new
-      `asset_links` SQLite table, the setup-step folder picker with
-      filename-convention auto-matching, and wire the resolved slots into
-      the actual feedback/waiting/automation-media UI surfaces.
+- [x] Local Asset Library backend implemented: `asset_links` SQLite table
+      (migration 6), `get_project_asset_links` / `update_project_asset_links`
+      Tauri commands (replace-all-for-project, audited via an
+      `asset_links.changed` domain event, rejects unknown slots), and
+      `scan_local_asset_folder` (non-recursive, matches `<slot-id>.png|gif|webp`
+      against the known slot list, copies nothing). Wrapped in
+      `src/infrastructure/localPersistence.ts`. 3 new Rust tests.
+      **Still pending, deliberately not done in this pass:**
+      - `@tauri-apps/plugin-dialog` + the native folder-picker button (the
+        backend `scan_local_asset_folder` command takes a `root` path that
+        currently has no UI way to be chosen).
+      - The setup-step review screen (auto-matched vs. unmatched slots,
+        per-slot manual override, format guidance).
+      - Wiring resolved slots into the actual `App.tsx` surfaces (queue
+        waiting, draw result, leaderboard win/loss, chat join/leave,
+        automation placeholder). This touches the large main UI file and
+        needs to be checked visually in a running build, which isn't
+        possible in this environment — left for a pass where the app can
+        be run and looked at.
+      - The CSP `img-src` extension for Tauri's asset protocol noted in
+        `docs/assets-inventory.md`, once the rendering side exists.
 - [x] OS-native secret storage implemented: the `keyring` crate behind
       `store_integration_secret` / `read_integration_secret` /
       `delete_integration_secret` Tauri commands

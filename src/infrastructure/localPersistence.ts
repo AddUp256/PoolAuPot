@@ -349,6 +349,43 @@ export interface RecordMatchResultInput {
 
 export type SecretNamespace = "twitch" | "youtube" | "obs" | "streamerbot" | "mixitup";
 
+/** Named UI surfaces the opt-in Local Asset Library can fill with a local file. See docs/assets-inventory.md. */
+export type AssetLibrarySlotId =
+  | "queue.waiting"
+  | "draw.result"
+  | "leaderboard.win"
+  | "leaderboard.loss"
+  | "chat.join"
+  | "chat.leave"
+  | "automation.placeholder";
+
+export interface AssetLinkConfig {
+  slotId: AssetLibrarySlotId;
+  filePath: string;
+}
+
+export interface AssetLinkSummary {
+  slotId: AssetLibrarySlotId;
+  filePath: string;
+  updatedAt: string;
+}
+
+export interface ProjectAssetLinksSummary {
+  projectId: string;
+  links: AssetLinkSummary[];
+}
+
+export interface UpdateAssetLinksSummary {
+  status: "updated" | "unchanged";
+  links: AssetLinkSummary[];
+  eventId: string | null;
+}
+
+export interface ScannedAssetMatch {
+  slotId: AssetLibrarySlotId;
+  filePath: string;
+}
+
 const webPreviewHealth: PersistenceHealth = {
   available: false,
   mode: "web-preview",
@@ -772,6 +809,41 @@ export async function importLocalExport(fileName: string): Promise<ImportSummary
   }
 
   return invoke<ImportSummary>("import_project_export_from_app_data", { fileName });
+}
+
+export async function getProjectAssetLinks(
+  projectId: string
+): Promise<ProjectAssetLinksSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ProjectAssetLinksSummary>("get_project_asset_links", { projectId });
+}
+
+export async function updateProjectAssetLinks(
+  projectId: string,
+  links: AssetLinkConfig[]
+): Promise<UpdateAssetLinksSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<UpdateAssetLinksSummary>("update_project_asset_links", { projectId, links });
+}
+
+/**
+ * Scans a local folder (non-recursive) for image files whose name matches a
+ * known asset slot (`<slot-id>.png|gif|webp`). Never copies or reads file
+ * contents. Requires a native folder picker (not yet wired into the UI) to
+ * obtain `root` from the organizer.
+ */
+export async function scanLocalAssetFolder(root: string): Promise<ScannedAssetMatch[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<ScannedAssetMatch[]>("scan_local_asset_folder", { root });
 }
 
 /**

@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use unicode_normalization::UnicodeNormalization;
 
 const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
-const LATEST_SCHEMA_VERSION: i64 = 5;
+const LATEST_SCHEMA_VERSION: i64 = 6;
 
 struct Migration {
     version: i64,
@@ -251,6 +251,20 @@ CREATE TABLE IF NOT EXISTS automation_rules (
 
 CREATE INDEX IF NOT EXISTS automation_rules_project_trigger_idx
   ON automation_rules(project_id, trigger, enabled);
+"#,
+    },
+    Migration {
+        version: 6,
+        name: "asset_links",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS asset_links (
+  project_id TEXT NOT NULL,
+  slot_id TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, slot_id),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
 "#,
     },
 ];
@@ -669,6 +683,56 @@ pub struct ProjectAutomationRulesSummary {
     pub enabled_count: usize,
     pub updated_at: Option<String>,
     pub rules: Vec<AutomationRuleConfig>,
+}
+
+/// Named UI surfaces the opt-in Local Asset Library can fill with a local
+/// file. See docs/assets-inventory.md — this list is the initial set and is
+/// expected to grow as more feedback/waiting surfaces adopt it.
+pub const ASSET_LIBRARY_SLOTS: &[&str] = &[
+    "queue.waiting",
+    "draw.result",
+    "leaderboard.win",
+    "leaderboard.loss",
+    "chat.join",
+    "chat.leave",
+    "automation.placeholder",
+];
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetLinkConfig {
+    pub slot_id: String,
+    pub file_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetLinkSummary {
+    pub slot_id: String,
+    pub file_path: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAssetLinksSummary {
+    pub project_id: String,
+    pub links: Vec<AssetLinkSummary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssetLinksSummary {
+    pub status: String,
+    pub links: Vec<AssetLinkSummary>,
+    pub event_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedAssetMatch {
+    pub slot_id: String,
+    pub file_path: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1774,6 +1838,195 @@ pub fn update_project_automation_rules(
         event_id: Some(event_id),
         rules: next_rules,
     })
+}
+
+pub fn get_project_asset_links(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<ProjectAssetLinksSummary> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    Ok(ProjectAssetLinksSummary {
+        project_id: project_id.to_string(),
+        links: query_asset_links(&connection, project_id)?,
+    })
+}
+
+pub fn update_project_asset_links(
+    path: &Path,
+    project_id: &str,
+    links: Vec<AssetLinkConfig>,
+) -> StorageResult<UpdateAssetLinksSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let next_links = validate_asset_link_configs(links)?;
+    let current_links = query_asset_links(&connection, project_id)?;
+    let current_configs: Vec<AssetLinkConfig> = current_links
+        .iter()
+        .map(|link| AssetLinkConfig {
+            slot_id: link.slot_id.clone(),
+            file_path: link.file_path.clone(),
+        })
+        .collect();
+
+    if current_configs == next_links {
+        return Ok(UpdateAssetLinksSummary {
+            status: "unchanged".to_string(),
+            links: current_links,
+            event_id: None,
+        });
+    }
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+
+    transaction.execute(
+        "DELETE FROM asset_links WHERE project_id = ?1",
+        params![project_id],
+    )?;
+
+    for link in &next_links {
+        transaction.execute(
+            "INSERT INTO asset_links (project_id, slot_id, file_path, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![project_id, link.slot_id, link.file_path, now],
+        )?;
+    }
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'asset_links.changed', ?2, 'user_creator', 'install_local', ?3, ?4)",
+        params![
+            event_id,
+            project_id,
+            now,
+            json_string(json!({
+                "previousCount": current_links.len(),
+                "nextCount": next_links.len(),
+                "slotIds": next_links
+                    .iter()
+                    .map(|link| link.slot_id.as_str())
+                    .collect::<Vec<_>>()
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    let updated_links = next_links
+        .into_iter()
+        .map(|link| AssetLinkSummary {
+            slot_id: link.slot_id,
+            file_path: link.file_path,
+            updated_at: now.clone(),
+        })
+        .collect();
+
+    Ok(UpdateAssetLinksSummary {
+        status: "updated".to_string(),
+        links: updated_links,
+        event_id: Some(event_id),
+    })
+}
+
+fn query_asset_links(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<AssetLinkSummary>> {
+    let mut statement = connection.prepare(
+        "SELECT slot_id, file_path, updated_at FROM asset_links
+         WHERE project_id = ?1 ORDER BY slot_id",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(AssetLinkSummary {
+            slot_id: row.get(0)?,
+            file_path: row.get(1)?,
+            updated_at: row.get(2)?,
+        })
+    })?;
+    collect_mapped_rows(rows)
+}
+
+fn validate_asset_link_configs(links: Vec<AssetLinkConfig>) -> StorageResult<Vec<AssetLinkConfig>> {
+    let mut seen_slots = std::collections::BTreeSet::new();
+
+    for link in &links {
+        if !ASSET_LIBRARY_SLOTS.contains(&link.slot_id.as_str()) {
+            return Err(StorageError::InvalidInput(format!(
+                "unknown asset slot '{}', expected one of {ASSET_LIBRARY_SLOTS:?}",
+                link.slot_id
+            )));
+        }
+
+        if link.file_path.trim().is_empty() {
+            return Err(StorageError::InvalidInput(format!(
+                "asset link for slot '{}' cannot have an empty file path",
+                link.slot_id
+            )));
+        }
+
+        if !seen_slots.insert(link.slot_id.as_str()) {
+            return Err(StorageError::InvalidInput(format!(
+                "duplicate asset slot '{}' in update",
+                link.slot_id
+            )));
+        }
+    }
+
+    Ok(links)
+}
+
+/// Scans a local folder (non-recursive) for image files whose name matches a
+/// known asset slot (`<slot-id>.png|gif|webp`). Never copies or reads file
+/// contents — this only proposes path matches for the caller to persist via
+/// [update_project_asset_links].
+pub fn scan_local_asset_folder(root: &Path) -> StorageResult<Vec<ScannedAssetMatch>> {
+    let mut matches = Vec::new();
+
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let entry_path = entry.path();
+
+        if !entry_path.is_file() {
+            continue;
+        }
+
+        let Some(stem) = entry_path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(extension) = entry_path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+
+        if !matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "png" | "gif" | "webp"
+        ) {
+            continue;
+        }
+
+        if ASSET_LIBRARY_SLOTS.contains(&stem) {
+            matches.push(ScannedAssetMatch {
+                slot_id: stem.to_string(),
+                file_path: entry_path.display().to_string(),
+            });
+        }
+    }
+
+    matches.sort_by(|a, b| a.slot_id.cmp(&b.slot_id));
+    Ok(matches)
 }
 
 pub fn create_manual_participant(
@@ -7173,6 +7426,106 @@ mod tests {
         assert_eq!(health.event_count, 2);
 
         cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_asset_links_round_trip_and_are_audited() {
+        let path = test_database_path("asset_links_round_trip");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let empty = get_project_asset_links(&path, "project_poolaupot")
+            .expect("empty asset links should list");
+        assert!(empty.links.is_empty());
+
+        let updated = update_project_asset_links(
+            &path,
+            "project_poolaupot",
+            vec![
+                AssetLinkConfig {
+                    slot_id: "leaderboard.win".to_string(),
+                    file_path: "C:/emotes/leaderboard.win.png".to_string(),
+                },
+                AssetLinkConfig {
+                    slot_id: "queue.waiting".to_string(),
+                    file_path: "C:/emotes/queue.waiting.gif".to_string(),
+                },
+            ],
+        )
+        .expect("asset links update should pass");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(updated.status, "updated");
+        assert_eq!(updated.links.len(), 2);
+        assert!(updated.event_id.is_some());
+        assert_eq!(health.event_count, 3);
+
+        let loaded = get_project_asset_links(&path, "project_poolaupot")
+            .expect("asset links should list after update");
+        assert_eq!(loaded.links.len(), 2);
+        assert!(loaded
+            .links
+            .iter()
+            .any(|link| link.slot_id == "leaderboard.win"
+                && link.file_path == "C:/emotes/leaderboard.win.png"));
+
+        let unchanged = update_project_asset_links(
+            &path,
+            "project_poolaupot",
+            vec![
+                AssetLinkConfig {
+                    slot_id: "leaderboard.win".to_string(),
+                    file_path: "C:/emotes/leaderboard.win.png".to_string(),
+                },
+                AssetLinkConfig {
+                    slot_id: "queue.waiting".to_string(),
+                    file_path: "C:/emotes/queue.waiting.gif".to_string(),
+                },
+            ],
+        )
+        .expect("re-submitting the same links should pass");
+        assert_eq!(unchanged.status, "unchanged");
+        assert!(unchanged.event_id.is_none());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_asset_links_reject_unknown_slots() {
+        let path = test_database_path("asset_links_reject_unknown_slot");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = update_project_asset_links(
+            &path,
+            "project_poolaupot",
+            vec![AssetLinkConfig {
+                slot_id: "not-a-real-slot".to_string(),
+                file_path: "C:/emotes/whatever.png".to_string(),
+            }],
+        )
+        .expect_err("unknown slot should be rejected");
+
+        assert!(error.to_string().contains("unknown asset slot"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn local_asset_folder_scan_matches_known_slots_by_filename() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("poolaupot-asset-scan-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("temp dir should be creatable");
+        fs::write(temp_dir.join("leaderboard.win.png"), b"fake-png").expect("write should pass");
+        fs::write(temp_dir.join("queue.waiting.gif"), b"fake-gif").expect("write should pass");
+        fs::write(temp_dir.join("unrelated-file.png"), b"fake-png").expect("write should pass");
+        fs::write(temp_dir.join("chat.join.txt"), b"wrong-extension").expect("write should pass");
+
+        let matches = scan_local_asset_folder(&temp_dir).expect("scan should pass");
+
+        assert_eq!(matches.len(), 2);
+        assert!(matches.iter().any(|item| item.slot_id == "leaderboard.win"));
+        assert!(matches.iter().any(|item| item.slot_id == "queue.waiting"));
+
+        fs::remove_dir_all(&temp_dir).expect("temp dir cleanup should pass");
     }
 
     #[test]

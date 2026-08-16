@@ -410,6 +410,31 @@ fn import_project_export_from_app_data(
 }
 
 #[tauri::command]
+fn get_project_asset_links(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::ProjectAssetLinksSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::get_project_asset_links(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn update_project_asset_links(
+    app: tauri::AppHandle,
+    project_id: String,
+    links: Vec<storage::AssetLinkConfig>,
+) -> Result<storage::UpdateAssetLinksSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::update_project_asset_links(&path, &project_id, links)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn scan_local_asset_folder(root: String) -> Result<Vec<storage::ScannedAssetMatch>, String> {
+    storage::scan_local_asset_folder(std::path::Path::new(&root)).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn store_integration_secret(namespace: String, key: String, value: String) -> Result<(), String> {
     secrets::store_secret(&namespace, &key, &value)
 }
@@ -462,6 +487,9 @@ pub fn run() {
             list_official_draw_audit_exports,
             read_official_draw_audit_export_from_app_data,
             import_project_export_from_app_data,
+            get_project_asset_links,
+            update_project_asset_links,
+            scan_local_asset_folder,
             store_integration_secret,
             read_integration_secret,
             delete_integration_secret
