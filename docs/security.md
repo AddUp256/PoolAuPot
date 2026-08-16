@@ -16,17 +16,22 @@ Storage: implemented via the `keyring` crate (`src-tauri/src/secrets.rs`),
 exposed as the `store_integration_secret` / `read_integration_secret` /
 `delete_integration_secret` Tauri commands (wrapped by
 `src/infrastructure/localPersistence.ts`). Secrets are namespaced to
-`twitch`, `youtube`, `obs`, `streamerbot` or `mixitup` — any other namespace
-is rejected — and are written to:
+`twitch`, `youtube`, `obs`, `streamerbot`, `mixitup` or `sync` — any other
+namespace is rejected — and are written to:
 - Windows Credential Manager.
 - macOS Keychain.
 - Linux Secret Service.
 
 The Rust layer never logs a secret value, and the JS wrappers pass it straight
 through to `invoke` without storing it in component state any longer than the
-form that collects it needs to. No live adapter reads/writes secrets yet —
-this is the storage primitive Phase 5/6 live integrations will use once they
-exist.
+form that collects it needs to. No live Twitch/YouTube/OBS adapter reads or
+writes secrets yet (Phase 5/6, still pending); the `sync` namespace *is* in
+active use — it stores the sync server URL and the project-scoped access
+token issued when redeeming an invitation (see `docs/roadmap.md` Stage C
+and `sync-server/README.md`). That access token is itself not a long-term
+account credential: it is scoped to one project on one self-hosted server
+the organizer controls, and revoking it means deleting it server-side, not
+rotating a shared secret.
 
 ## OAuth Architecture (Twitch / YouTube)
 

@@ -2,7 +2,7 @@ use keyring::{Entry, Error as KeyringError};
 
 const SERVICE_PREFIX: &str = "com.poolaupot.app";
 
-const ALLOWED_NAMESPACES: &[&str] = &["twitch", "youtube", "obs", "streamerbot", "mixitup"];
+const ALLOWED_NAMESPACES: &[&str] = &["twitch", "youtube", "obs", "streamerbot", "mixitup", "sync"];
 
 pub type SecretResult<T> = Result<T, String>;
 

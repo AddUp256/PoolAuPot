@@ -1,6 +1,6 @@
 import { render, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { AssetLibraryPanel, IntegrationCredentialsPanel } from "./App";
+import { AssetLibraryPanel, IntegrationCredentialsPanel, SyncPanel } from "./App";
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
@@ -17,9 +17,11 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
     ...actual,
     isTauriRuntime: () => true,
     allowAssetFolder: vi.fn().mockResolvedValue(undefined),
-    readIntegrationSecret: vi.fn(async (namespace: string, key: string) =>
-      namespace === "twitch" && key === "clientId" ? "already-configured-value" : null
-    ),
+    readIntegrationSecret: vi.fn(async (namespace: string, key: string) => {
+      if (namespace === "twitch" && key === "clientId") return "already-configured-value";
+      if (namespace === "sync" && key === "baseUrl") return "http://sync.example:8787";
+      return null;
+    }),
     getProjectAssetLinks: vi.fn().mockResolvedValue({
       projectId: "project_poolaupot",
       links: [
@@ -58,5 +60,17 @@ describe("AssetLibraryPanel mount load", () => {
 
     // The other six slots have no saved link and should still read "Non assigné".
     expect(queryAllByText("Non assigné").length).toBe(6);
+  });
+});
+
+describe("SyncPanel mount load", () => {
+  it("shows the Connecté state when a sync server is already configured, instead of the join form", async () => {
+    const { getByText, queryByLabelText } = render(<SyncPanel />);
+
+    await waitFor(() => {
+      expect(getByText("Connecté")).toBeInTheDocument();
+    });
+
+    expect(queryByLabelText("URL du serveur")).toBeNull();
   });
 });

@@ -1,0 +1,139 @@
+//! Integration test for the sync client (src/sync.rs) against the real
+//! sync-server relay (../sync-server), not a hand-maintained mock — the
+//! two crates live in the same repo specifically so this is possible
+//! without the wire protocol drifting between "what the test expects" and
+//! "what the real server does".
+
+use poolaupot_lib::storage::DomainEventRecord;
+use poolaupot_lib::sync;
+use poolaupot_sync_server::{build_router, db, AppState};
+
+const ADMIN_TOKEN: &str = "integration-test-admin-token";
+
+async fn spawn_test_sync_server() -> String {
+    let dir = tempfile::tempdir().expect("temp dir should be creatable");
+    let db_path = dir.keep().join("sync.sqlite");
+    let connection = db::open(&db_path).expect("sync database should open");
+    let router = build_router(AppState::new(connection, ADMIN_TOKEN));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener should bind");
+    let addr = listener
+        .local_addr()
+        .expect("listener should have a local address");
+
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("test sync server should run");
+    });
+
+    format!("http://{addr}")
+}
+
+async fn create_project_and_invite(base_url: &str, project_id: &str) -> String {
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{base_url}/admin/projects"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&serde_json::json!({ "id": project_id, "name": "Integration test project" }))
+        .send()
+        .await
+        .expect("project creation request should complete");
+    assert!(
+        response.status().is_success(),
+        "project creation should succeed"
+    );
+
+    let response = client
+        .post(format!(
+            "{base_url}/admin/projects/{project_id}/invitations"
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&serde_json::json!({ "label": "Integration test" }))
+        .send()
+        .await
+        .expect("invitation request should complete");
+    assert!(
+        response.status().is_success(),
+        "invitation creation should succeed"
+    );
+
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .expect("invitation response should be json");
+    body["code"]
+        .as_str()
+        .expect("invitation response should include a code")
+        .to_string()
+}
+
+fn sample_event(id: &str, project_id: &str) -> DomainEventRecord {
+    DomainEventRecord {
+        id: id.to_string(),
+        event_type: "participant.registered".to_string(),
+        project_id: project_id.to_string(),
+        season_id: None,
+        actor_id: "user_creator".to_string(),
+        installation_id: "install_local".to_string(),
+        occurred_at: "2026-08-16T21:30:00.000Z".to_string(),
+        payload: serde_json::json!({ "displayName": "Nova" }),
+        sync_state: "local".to_string(),
+        created_at: "2026-08-16T21:30:00.000Z".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn join_and_push_round_trip_against_a_real_sync_server() {
+    let base_url = spawn_test_sync_server().await;
+    let project_id = "project_poolaupot";
+    let invite_code = create_project_and_invite(&base_url, project_id).await;
+
+    let access_token = sync::join(&base_url, project_id, &invite_code, "Installation A")
+        .await
+        .expect("join should succeed with a valid invitation code");
+    assert!(!access_token.is_empty());
+
+    let events = vec![
+        sample_event("event_1", project_id),
+        sample_event("event_2", project_id),
+    ];
+    let accepted = sync::push_events(&base_url, project_id, &access_token, &events)
+        .await
+        .expect("push should succeed with a valid access token");
+    assert_eq!(accepted, 2);
+
+    // Re-pushing the same events is idempotent: the server already has them.
+    let accepted_again = sync::push_events(&base_url, project_id, &access_token, &events)
+        .await
+        .expect("re-push should still succeed");
+    assert_eq!(accepted_again, 0);
+}
+
+#[tokio::test]
+async fn join_fails_with_an_invalid_invitation_code() {
+    let base_url = spawn_test_sync_server().await;
+    let project_id = "project_poolaupot";
+    create_project_and_invite(&base_url, project_id).await;
+
+    let result = sync::join(&base_url, project_id, "not-a-real-code", "Installation A").await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn push_fails_with_an_access_token_from_a_different_project() {
+    let base_url = spawn_test_sync_server().await;
+    let invite_code_a = create_project_and_invite(&base_url, "project_a").await;
+    create_project_and_invite(&base_url, "project_b").await;
+
+    let token_for_a = sync::join(&base_url, "project_a", &invite_code_a, "Installation A")
+        .await
+        .expect("join to project_a should succeed");
+
+    let events = vec![sample_event("event_1", "project_b")];
+    let result = sync::push_events(&base_url, "project_b", &token_for_a, &events).await;
+    assert!(result.is_err());
+}

@@ -4,7 +4,8 @@ use tauri::{Emitter, Manager};
 mod oauth;
 mod obs;
 mod secrets;
-mod storage;
+pub mod storage;
+pub mod sync;
 
 #[derive(Debug, Serialize)]
 struct AppHealth {
@@ -477,6 +478,57 @@ async fn check_obs_connection() -> Result<obs::ObsConnectionSummary, String> {
     obs::check_connection(&host, port, password.as_deref()).await
 }
 
+/// Redeems a single-use invitation code against a self-hosted sync server
+/// (see sync-server/) and stores the resulting project-scoped access token
+/// locally via the OS credential store, alongside the server URL.
+#[tauri::command]
+async fn join_sync_server(
+    project_id: String,
+    base_url: String,
+    invite_code: String,
+    label: String,
+) -> Result<(), String> {
+    let access_token = sync::join(&base_url, &project_id, &invite_code, &label).await?;
+    secrets::store_secret("sync", "baseUrl", &base_url)?;
+    secrets::store_secret("sync", "accessToken", &access_token)?;
+    Ok(())
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushLocalEventsSummary {
+    pushed_count: usize,
+    accepted_count: usize,
+}
+
+/// Pushes every not-yet-synced local domain event to the configured sync
+/// server. One-way (local -> server) only for now; nothing pulls events
+/// back down or applies them to local state yet.
+#[tauri::command]
+async fn push_local_events(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<PushLocalEventsSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    let base_url = secrets::read_secret("sync", "baseUrl")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+    let access_token = secrets::read_secret("sync", "accessToken")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+
+    let events =
+        storage::unsynced_domain_events(&path, &project_id).map_err(|error| error.to_string())?;
+    let accepted_count = sync::push_events(&base_url, &project_id, &access_token, &events).await?;
+
+    let event_ids: Vec<String> = events.iter().map(|event| event.id.clone()).collect();
+    storage::mark_domain_events_synced(&path, &project_id, &event_ids)
+        .map_err(|error| error.to_string())?;
+
+    Ok(PushLocalEventsSummary {
+        pushed_count: events.len(),
+        accepted_count,
+    })
+}
+
 #[tauri::command]
 fn store_integration_secret(namespace: String, key: String, value: String) -> Result<(), String> {
     secrets::store_secret(&namespace, &key, &value)
@@ -554,7 +606,9 @@ pub fn run() {
             read_integration_secret,
             delete_integration_secret,
             check_obs_connection,
-            build_oauth_authorization_request
+            build_oauth_authorization_request,
+            join_sync_server,
+            push_local_events
         ])
         .run(tauri::generate_context!())
         .expect("failed to run PoolAuPot");

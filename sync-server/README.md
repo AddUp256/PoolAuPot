@@ -16,10 +16,10 @@ OBS/etc. credentials never leave the desktop app — see
 payloads — it stores and forwards opaque JSON, exactly like the local
 SQLite journal already does.
 
-Rust client integration inside the Tauri app (actually pushing/pulling
-against a configured server) is not built yet — this is the relay itself,
-runnable and tested standalone. See `../docs/roadmap.md` Stage C for what's
-next.
+The Tauri app now has a real client (`../src-tauri/src/sync.rs`) that can
+join a server via invitation code and push local events — one-way, local
+to server only. Nothing pulls events back down or applies them to local
+state yet. See `../docs/roadmap.md` Stage C for what's next.
 
 ## Running it
 

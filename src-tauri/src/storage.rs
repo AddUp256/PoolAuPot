@@ -942,19 +942,19 @@ struct ChatParticipantResolution {
     event_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DomainEventRecord {
-    id: String,
-    event_type: String,
-    project_id: String,
-    season_id: Option<String>,
-    actor_id: String,
-    installation_id: String,
-    occurred_at: String,
-    payload: serde_json::Value,
-    sync_state: String,
-    created_at: String,
+pub struct DomainEventRecord {
+    pub id: String,
+    pub event_type: String,
+    pub project_id: String,
+    pub season_id: Option<String>,
+    pub actor_id: String,
+    pub installation_id: String,
+    pub occurred_at: String,
+    pub payload: serde_json::Value,
+    pub sync_state: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -5912,6 +5912,45 @@ fn query_domain_events(
         });
     }
     Ok(records)
+}
+
+/// Events not yet acknowledged by a sync server (see `sync-server/` and
+/// `src-tauri/src/sync.rs`). `sync_state` starts as `'local'` for every
+/// event created on this installation; the sync client marks it `'synced'`
+/// once a push has been accepted.
+pub fn unsynced_domain_events(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<DomainEventRecord>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let all = query_domain_events(&connection, project_id)?;
+    Ok(all
+        .into_iter()
+        .filter(|event| event.sync_state != "synced")
+        .collect())
+}
+
+pub fn mark_domain_events_synced(
+    path: &Path,
+    project_id: &str,
+    event_ids: &[String],
+) -> StorageResult<usize> {
+    let connection = open_initialized_connection(path)?;
+    let mut updated = 0;
+
+    for id in event_ids {
+        updated += connection.execute(
+            "UPDATE domain_events SET sync_state = 'synced' WHERE id = ?1 AND project_id = ?2",
+            params![id, project_id],
+        )?;
+    }
+
+    Ok(updated)
 }
 
 fn query_snapshots(

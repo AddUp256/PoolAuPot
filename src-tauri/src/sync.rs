@@ -1,0 +1,192 @@
+use crate::storage::DomainEventRecord;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub type SyncResult<T> = Result<T, String>;
+
+fn client() -> SyncResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+fn events_url(base_url: &str, project_id: &str) -> String {
+    format!(
+        "{}/projects/{project_id}/events",
+        base_url.trim_end_matches('/')
+    )
+}
+
+#[derive(Deserialize)]
+struct JoinResponse {
+    #[serde(rename = "accessToken")]
+    access_token: String,
+}
+
+/// Redeems a single-use invitation code against a self-hosted sync server
+/// (see `sync-server/`), returning the project-scoped access token. The
+/// caller is responsible for storing it (see `secrets.rs`) — this function
+/// only performs the network exchange.
+pub async fn join(
+    base_url: &str,
+    project_id: &str,
+    invite_code: &str,
+    label: &str,
+) -> SyncResult<String> {
+    let url = format!(
+        "{}/projects/{project_id}/join",
+        base_url.trim_end_matches('/')
+    );
+    let response = client()?
+        .post(url)
+        .json(&serde_json::json!({ "inviteCode": invite_code, "label": label }))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(describe_error_response(response).await);
+    }
+
+    response
+        .json::<JoinResponse>()
+        .await
+        .map(|body| body.access_token)
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireEvent {
+    id: String,
+    project_id: String,
+    event_type: String,
+    season_id: Option<String>,
+    actor_id: String,
+    installation_id: String,
+    occurred_at: String,
+    payload_json: serde_json::Value,
+}
+
+impl From<&DomainEventRecord> for WireEvent {
+    fn from(event: &DomainEventRecord) -> Self {
+        WireEvent {
+            id: event.id.clone(),
+            project_id: event.project_id.clone(),
+            event_type: event.event_type.clone(),
+            season_id: event.season_id.clone(),
+            actor_id: event.actor_id.clone(),
+            installation_id: event.installation_id.clone(),
+            occurred_at: event.occurred_at.clone(),
+            payload_json: event.payload.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PushResponse {
+    #[serde(rename = "acceptedCount")]
+    accepted_count: usize,
+}
+
+/// Pushes a batch of already-local domain events to a sync server. Pushing
+/// is idempotent server-side (a known event id is a no-op), so on a partial
+/// failure it is always safe to retry the same batch rather than needing to
+/// track exactly which events made it through.
+pub async fn push_events(
+    base_url: &str,
+    project_id: &str,
+    access_token: &str,
+    events: &[DomainEventRecord],
+) -> SyncResult<usize> {
+    if events.is_empty() {
+        return Ok(0);
+    }
+
+    let wire_events: Vec<WireEvent> = events.iter().map(WireEvent::from).collect();
+    let response = client()?
+        .post(events_url(base_url, project_id))
+        .bearer_auth(access_token)
+        .json(&serde_json::json!({ "events": wire_events }))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(describe_error_response(response).await);
+    }
+
+    response
+        .json::<PushResponse>()
+        .await
+        .map(|body| body.accepted_count)
+        .map_err(|error| error.to_string())
+}
+
+async fn describe_error_response(response: reqwest::Response) -> String {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if body.is_empty() {
+        format!("sync server returned HTTP {status}")
+    } else {
+        format!("sync server returned HTTP {status}: {body}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_event(id: &str) -> DomainEventRecord {
+        DomainEventRecord {
+            id: id.to_string(),
+            event_type: "participant.registered".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_local".to_string(),
+            occurred_at: "2026-08-16T21:00:00.000Z".to_string(),
+            payload: serde_json::json!({ "displayName": "Nova" }),
+            sync_state: "local".to_string(),
+            created_at: "2026-08-16T21:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn wire_event_uses_the_server_expected_field_names() {
+        let event = sample_event("event_1");
+        let wire = WireEvent::from(&event);
+        let json = serde_json::to_value(&wire).expect("wire event should serialize");
+
+        assert_eq!(json["id"], "event_1");
+        assert_eq!(json["projectId"], "project_poolaupot");
+        assert_eq!(json["eventType"], "participant.registered");
+        assert_eq!(json["payloadJson"]["displayName"], "Nova");
+        // sync_state/created_at are local-only bookkeeping and must not leak
+        // onto the wire.
+        assert!(json.get("syncState").is_none());
+        assert!(json.get("createdAt").is_none());
+    }
+
+    #[tokio::test]
+    async fn push_events_is_a_no_op_for_an_empty_batch() {
+        let pushed = push_events("http://127.0.0.1:1", "project_poolaupot", "token", &[])
+            .await
+            .expect("empty batch should not require a network call");
+        assert_eq!(pushed, 0);
+    }
+
+    #[tokio::test]
+    async fn push_events_fails_cleanly_when_the_server_is_unreachable() {
+        let event = sample_event("event_1");
+        // Port 1 is a reserved, never-listening port — this proves the
+        // client surfaces a clean error rather than hanging or panicking,
+        // without depending on a real server being reachable in CI.
+        let result =
+            push_events("http://127.0.0.1:1", "project_poolaupot", "token", &[event]).await;
+        assert!(result.is_err());
+    }
+}

@@ -129,6 +129,7 @@ import {
   importParticipantCsv,
   importLocalExport,
   isTauriRuntime,
+  joinSyncServer,
   listIdentityLinkRequests,
   listLocalExports,
   listLocalOfficialDrawAuditExports,
@@ -146,6 +147,7 @@ import {
   recordOfficialDraw,
   requestIdentityLink,
   resolveIdentityLinkRequest,
+  pushLocalEvents,
   rollbackParticipantCsvImport,
   scanLocalAssetFolder,
   seedLocalSampleProject,
@@ -180,6 +182,7 @@ import {
   type ProjectAutomationRulesSummary,
   type ProjectSummary,
   type ObsConnectionSummary,
+  type PushLocalEventsSummary,
   type ReadOfficialDrawAuditExportSummary,
   type SecretNamespace,
   type SeedSummary,
@@ -2321,6 +2324,7 @@ function SetupAssistant({
 
       <IntegrationCredentialsPanel />
       <AssetLibraryPanel />
+      <SyncPanel />
     </article>
   );
 }
@@ -2827,6 +2831,187 @@ export function AssetLibraryPanel() {
             Enregistrer la bibliothèque d&apos;assets
           </button>
         </>
+      ) : null}
+    </div>
+  );
+}
+
+const SYNC_PROJECT_ID = "project_poolaupot";
+
+type SyncPushState =
+  | { status: "idle" }
+  | { status: "pushing" }
+  | { status: "done"; summary: PushLocalEventsSummary }
+  | { status: "error"; message: string };
+
+export function SyncPanel() {
+  const [baseUrlDraft, setBaseUrlDraft] = useState("");
+  const [inviteCodeDraft, setInviteCodeDraft] = useState("");
+  const [labelDraft, setLabelDraft] = useState("Installation locale");
+  const [configured, setConfigured] = useState(false);
+  const [loaded, setLoaded] = useState(!isTauriRuntime());
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [pushState, setPushState] = useState<SyncPushState>({ status: "idle" });
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadConfiguredState() {
+      const baseUrl = await readIntegrationSecret("sync", "baseUrl");
+      if (!cancelled) {
+        setConfigured(baseUrl !== null);
+        setLoaded(true);
+      }
+    }
+
+    void loadConfiguredState();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleJoin() {
+    setJoining(true);
+    setJoinError(null);
+
+    try {
+      await joinSyncServer(SYNC_PROJECT_ID, baseUrlDraft.trim(), inviteCodeDraft.trim(), labelDraft.trim());
+      setConfigured(true);
+      setBaseUrlDraft("");
+      setInviteCodeDraft("");
+    } catch (error) {
+      setJoinError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setJoining(false);
+    }
+  }
+
+  async function handleDisconnect() {
+    await deleteIntegrationSecret("sync", "baseUrl");
+    await deleteIntegrationSecret("sync", "accessToken");
+    setConfigured(false);
+    setPushState({ status: "idle" });
+  }
+
+  async function handlePush() {
+    setPushState({ status: "pushing" });
+
+    try {
+      const summary = await pushLocalEvents(SYNC_PROJECT_ID);
+      if (summary) {
+        setPushState({ status: "done", summary });
+      } else {
+        setPushState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setPushState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Synchronisation multi-organisateurs">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Sync</p>
+          <h3>Synchronisation multi-organisateurs</h3>
+        </div>
+        <RefreshCw size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Optionnel. Connectez ce projet à votre propre serveur de synchronisation auto-hébergé
+        (voir <code>sync-server/</code>) pour partager le journal d&apos;événements avec
+        d&apos;autres organisateurs. Rien n&apos;est envoyé sans un serveur que vous avez
+        configuré vous-même — aucun service tiers n&apos;est impliqué. Pour l&apos;instant, seul
+        l&apos;envoi (local vers serveur) est disponible ; rien n&apos;est encore récupéré depuis
+        le serveur.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour vous
+          connecter à un serveur de synchronisation.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() && loaded ? (
+        configured ? (
+          <div className="credential-test-row">
+            <span className="credential-configured-badge">Connecté</span>
+            <button type="button" className="compact-command" onClick={() => void handleDisconnect()}>
+              Se déconnecter
+            </button>
+            <button
+              type="button"
+              className="compact-command primary-soft"
+              disabled={pushState.status === "pushing"}
+              onClick={() => void handlePush()}
+            >
+              Pousser les événements locaux
+            </button>
+            {pushState.status === "pushing" ? <small>Envoi en cours…</small> : null}
+            {pushState.status === "done" ? (
+              <small className="credential-test-success">
+                {pushState.summary.pushedCount} événement(s) envoyé(s) ·{" "}
+                {pushState.summary.acceptedCount} nouveau(x) côté serveur
+              </small>
+            ) : null}
+            {pushState.status === "error" ? (
+              <small className="credential-test-error">{pushState.message}</small>
+            ) : null}
+          </div>
+        ) : (
+          <>
+            <div className="credential-field">
+              <label htmlFor="sync-base-url">URL du serveur</label>
+              <input
+                id="sync-base-url"
+                type="text"
+                placeholder="http://mon-serveur:8787"
+                value={baseUrlDraft}
+                autoComplete="off"
+                onChange={(event) => setBaseUrlDraft(event.target.value)}
+              />
+            </div>
+            <div className="credential-field">
+              <label htmlFor="sync-invite-code">Code d&apos;invitation</label>
+              <input
+                id="sync-invite-code"
+                type="text"
+                value={inviteCodeDraft}
+                autoComplete="off"
+                onChange={(event) => setInviteCodeDraft(event.target.value)}
+              />
+            </div>
+            <div className="credential-field">
+              <label htmlFor="sync-label">Nom de cette installation</label>
+              <input
+                id="sync-label"
+                type="text"
+                value={labelDraft}
+                autoComplete="off"
+                onChange={(event) => setLabelDraft(event.target.value)}
+              />
+            </div>
+            <button
+              type="button"
+              className="compact-command"
+              disabled={joining || baseUrlDraft.trim().length === 0 || inviteCodeDraft.trim().length === 0}
+              onClick={() => void handleJoin()}
+            >
+              Rejoindre
+            </button>
+            {joinError ? <small className="credential-test-error">{joinError}</small> : null}
+          </>
+        )
       ) : null}
     </div>
   );

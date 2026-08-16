@@ -391,13 +391,40 @@ its build):**
   running `docker build`, since Docker isn't available in this
   environment; say so plainly rather than claim it.
 
+**Client wired up (one-way push only):** the Tauri app now has a real sync
+client (`src-tauri/src/sync.rs`, `join`/`push_events` over `reqwest`),
+exposed as `join_sync_server` / `push_local_events` and a "Synchronisation
+multi-organisateurs" panel in the Setup Assistant (server URL + invite
+code → join; a button pushes every not-yet-synced local domain event).
+`storage.rs` gained `unsynced_domain_events` / `mark_domain_events_synced`,
+reading and updating the `sync_state` column that already existed for
+exactly this. The server URL and access token are stored via the existing
+OS credential store (`secrets.rs`, a new `sync` namespace).
+
+Tested three ways, in increasing order of how much of the real system each
+one exercises: (1) `src-tauri/src/sync.rs` unit tests for the wire-format
+mapping and unreachable-server error handling; (2)
+`src-tauri/tests/sync_integration.rs` — the sync client (`poolaupot_lib`)
+against the **real** `sync-server` router running in-process
+(`poolaupot-sync-server` added as a path dev-dependency specifically so
+this isn't a hand-maintained mock that could drift from the real protocol),
+covering join, idempotent push, an invalid invite code, and a
+cross-project access token; (3) the join/push/disconnect UI flow through a
+stubbed `window.__TAURI_INTERNALS__` in a browser preview, including the
+error path for a rejected invite code.
+
 **Not built yet — this is still a large remaining item:**
-- The Tauri desktop app has no client for any of this. Nothing pushes or
-  pulls against a configured sync server yet; `sync-server/` is a
-  standalone, tested relay with no caller.
+- **Pull and replay.** Nothing fetches events back down from the server or
+  applies them to local `participants`/`matches`/other read-model tables.
+  This is the hard remaining part: local command handlers currently write
+  to those tables and `domain_events` together in one transaction (e.g.
+  `create_manual_participant`); replaying a *remote* event needs the same
+  effect without re-running the local command handler's own validation
+  (which assumes it's the one generating the id/timestamp/etc.). That's a
+  distinct subsystem, not an extension of `push_events`.
 - Manual/automatic/real-time sync *modes* as distinct client behaviors
   (the server itself is mode-agnostic — it just relays a push or answers a
-  pull whenever asked).
+  pull whenever asked). Only a manual "push now" button exists.
 - Conflict detection and the human-resolution queue from the Phase 7
   acceptance criteria — the server currently only deduplicates by exact
   event id; it does not detect or surface conflicting concurrent edits to

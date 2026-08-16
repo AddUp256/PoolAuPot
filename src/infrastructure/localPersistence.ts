@@ -347,7 +347,7 @@ export interface RecordMatchResultInput {
   forfeitParticipantId?: string | null;
 }
 
-export type SecretNamespace = "twitch" | "youtube" | "obs" | "streamerbot" | "mixitup";
+export type SecretNamespace = "twitch" | "youtube" | "obs" | "streamerbot" | "mixitup" | "sync";
 
 /** Named UI surfaces the opt-in Local Asset Library can fill with a local file. See docs/assets-inventory.md. */
 export type AssetLibrarySlotId =
@@ -398,6 +398,11 @@ export interface OauthAuthorizationRequest {
   url: string;
   state: string;
   codeVerifier: string;
+}
+
+export interface PushLocalEventsSummary {
+  pushedCount: number;
+  acceptedCount: number;
 }
 
 const webPreviewHealth: PersistenceHealth = {
@@ -914,6 +919,38 @@ export async function buildOauthAuthorizationRequest(
     redirectUri,
     scopes
   });
+}
+
+/**
+ * Redeems a single-use invitation code against a self-hosted sync server
+ * (see sync-server/) and stores the resulting project-scoped access token
+ * locally via the OS credential store, alongside the server URL. Throws on
+ * an invalid/already-used code or an unreachable server.
+ */
+export async function joinSyncServer(
+  projectId: string,
+  baseUrl: string,
+  inviteCode: string,
+  label: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("join_sync_server", { projectId, baseUrl, inviteCode, label });
+}
+
+/**
+ * Pushes every not-yet-synced local domain event for a project to the
+ * configured sync server. One-way (local -> server) only — nothing pulls
+ * events back down or applies them to local state yet.
+ */
+export async function pushLocalEvents(projectId: string): Promise<PushLocalEventsSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<PushLocalEventsSummary>("push_local_events", { projectId });
 }
 
 /**
