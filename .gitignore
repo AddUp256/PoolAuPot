@@ -1,0 +1,35 @@
+# Dependencies and builds
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+
+# Environment and local secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Local databases and project exports
+*.sqlite
+*.sqlite3
+*.db
+*.poolaupot
+*.tournament
+
+# Logs and diagnostics
+logs/
+*.log
+diagnostics/
+.codex/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

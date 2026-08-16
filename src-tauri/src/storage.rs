@@ -1,0 +1,8239 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tauri::{AppHandle, Manager};
+use unicode_normalization::UnicodeNormalization;
+
+const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
+const LATEST_SCHEMA_VERSION: i64 = 5;
+
+struct Migration {
+    version: i64,
+    name: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "local_project_core",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS installations (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  local_state TEXT NOT NULL DEFAULT 'active',
+  sync_mode TEXT NOT NULL DEFAULT 'manual',
+  configuration_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seasons (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  starts_at TEXT,
+  ends_at TEXT,
+  configuration_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS participants (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  normalized_game_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS participants_project_game_name_idx
+  ON participants(project_id, normalized_game_name);
+
+CREATE TABLE IF NOT EXISTS platform_identities (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  participant_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  stable_platform_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  linked_at TEXT NOT NULL,
+  revoked_at TEXT,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (participant_id) REFERENCES participants(id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS platform_identities_unique_idx
+  ON platform_identities(project_id, platform, stable_platform_id);
+
+CREATE TABLE IF NOT EXISTS participation_queues (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  season_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  state TEXT NOT NULL,
+  snapshot_json TEXT,
+  opened_at TEXT,
+  closed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (season_id) REFERENCES seasons(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS queue_entries (
+  id TEXT PRIMARY KEY,
+  queue_id TEXT NOT NULL,
+  participant_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  joined_at TEXT NOT NULL,
+  left_at TEXT,
+  source TEXT NOT NULL,
+  FOREIGN KEY (queue_id) REFERENCES participation_queues(id) ON DELETE CASCADE,
+  FOREIGN KEY (participant_id) REFERENCES participants(id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS queue_entries_active_unique_idx
+  ON queue_entries(queue_id, participant_id)
+  WHERE left_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS domain_events (
+  id TEXT PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  season_id TEXT,
+  actor_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  sync_state TEXT NOT NULL DEFAULT 'local',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (season_id) REFERENCES seasons(id) ON DELETE SET NULL,
+  FOREIGN KEY (installation_id) REFERENCES installations(id)
+);
+
+CREATE INDEX IF NOT EXISTS domain_events_project_time_idx
+  ON domain_events(project_id, occurred_at);
+
+CREATE INDEX IF NOT EXISTS domain_events_sync_state_idx
+  ON domain_events(sync_state, occurred_at);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  season_id TEXT,
+  reason TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (season_id) REFERENCES seasons(id) ON DELETE SET NULL,
+  FOREIGN KEY (installation_id) REFERENCES installations(id)
+);
+"#,
+    },
+    Migration {
+        version: 2,
+        name: "identity_link_requests",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS identity_link_requests (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  participant_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  stable_platform_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  normalized_game_name TEXT NOT NULL,
+  status TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  resolved_at TEXT,
+  actor_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (participant_id) REFERENCES participants(id) ON DELETE CASCADE,
+  FOREIGN KEY (installation_id) REFERENCES installations(id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS identity_link_requests_pending_unique_idx
+  ON identity_link_requests(project_id, platform, stable_platform_id)
+  WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS identity_link_requests_project_status_idx
+  ON identity_link_requests(project_id, status, requested_at);
+"#,
+    },
+    Migration {
+        version: 3,
+        name: "matches_and_results",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS matches (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  season_id TEXT,
+  participant_a_id TEXT NOT NULL,
+  participant_b_id TEXT NOT NULL,
+  winner_id TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (season_id) REFERENCES seasons(id) ON DELETE SET NULL,
+  FOREIGN KEY (participant_a_id) REFERENCES participants(id) ON DELETE RESTRICT,
+  FOREIGN KEY (participant_b_id) REFERENCES participants(id) ON DELETE RESTRICT,
+  FOREIGN KEY (winner_id) REFERENCES participants(id) ON DELETE SET NULL,
+  CHECK (participant_a_id <> participant_b_id),
+  CHECK (winner_id IS NULL OR winner_id = participant_a_id OR winner_id = participant_b_id),
+  CHECK (status IN ('pending', 'completed', 'voided'))
+);
+
+CREATE INDEX IF NOT EXISTS matches_project_idx
+  ON matches(project_id, created_at);
+
+CREATE INDEX IF NOT EXISTS matches_season_idx
+  ON matches(season_id, created_at);
+"#,
+    },
+    Migration {
+        version: 4,
+        name: "match_result_kinds",
+        sql: r#"
+ALTER TABLE matches ADD COLUMN result_type TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE matches ADD COLUMN forfeit_participant_id TEXT;
+
+UPDATE matches
+SET result_type = CASE
+  WHEN status = 'completed' AND winner_id IS NOT NULL THEN 'win'
+  WHEN status = 'completed' AND winner_id IS NULL THEN 'draw'
+  WHEN status = 'voided' THEN 'voided'
+  ELSE 'pending'
+END
+WHERE result_type = 'pending';
+"#,
+    },
+    Migration {
+        version: 5,
+        name: "automation_rules",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS automation_rules (
+  id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  trigger TEXT NOT NULL,
+  actions_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, id),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  CHECK (enabled IN (0, 1)),
+  CHECK (trigger IN ('manual', 'participation.joined', 'draw.completed', 'match.result.recorded'))
+);
+
+CREATE INDEX IF NOT EXISTS automation_rules_project_trigger_idx
+  ON automation_rules(project_id, trigger, enabled);
+"#,
+    },
+];
+
+#[derive(Debug)]
+pub enum StorageError {
+    Io(std::io::Error),
+    Sql(rusqlite::Error),
+    Path(String),
+    Json(serde_json::Error),
+    NotFound(String),
+    InvalidExport(String),
+    InvalidInput(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "filesystem error: {error}"),
+            Self::Sql(error) => write!(formatter, "sqlite error: {error}"),
+            Self::Path(error) => write!(formatter, "path error: {error}"),
+            Self::Json(error) => write!(formatter, "json error: {error}"),
+            Self::NotFound(error) => write!(formatter, "not found: {error}"),
+            Self::InvalidExport(error) => write!(formatter, "invalid export: {error}"),
+            Self::InvalidInput(error) => write!(formatter, "invalid input: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<std::io::Error> for StorageError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+impl From<serde_json::Error> for StorageError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+type StorageResult<T> = Result<T, StorageError>;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseHealth {
+    pub path: String,
+    pub schema_version: i64,
+    pub latest_schema_version: i64,
+    pub journal_mode: String,
+    pub project_count: i64,
+    pub season_count: i64,
+    pub participant_count: i64,
+    pub event_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedSummary {
+    pub project_id: String,
+    pub season_id: String,
+    pub participant_count: i64,
+    pub event_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub local_state: String,
+    pub sync_mode: String,
+    pub updated_at: String,
+    pub season_count: i64,
+    pub participant_count: i64,
+    pub event_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSummary {
+    pub project_id: String,
+    pub project_name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub participant_count: usize,
+    pub event_count: usize,
+    pub exported_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOfficialDrawAuditSummary {
+    pub project_id: String,
+    pub snapshot_id: String,
+    pub event_id: Option<String>,
+    pub path: String,
+    pub bytes: u64,
+    pub selected_count: usize,
+    pub exported_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadOfficialDrawAuditExportSummary {
+    pub file_name: String,
+    pub path: String,
+    pub exported_at: String,
+    pub format_version: i64,
+    pub project_id: String,
+    pub season_id: Option<String>,
+    pub snapshot_id: String,
+    pub event_id: Option<String>,
+    pub created_at: String,
+    pub actor_id: String,
+    pub installation_id: String,
+    pub seed: Option<String>,
+    pub selected_count: usize,
+    pub selected_participant_ids: Vec<String>,
+    pub audit: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalExportSummary {
+    pub file_name: String,
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSummary {
+    pub project_id: String,
+    pub project_name: String,
+    pub status: String,
+    pub participant_count: usize,
+    pub event_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticipantSummary {
+    pub id: String,
+    pub project_id: String,
+    pub display_name: String,
+    pub normalized_game_name: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub identity_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueEntrySummary {
+    pub id: String,
+    pub queue_id: String,
+    pub project_id: String,
+    pub season_id: String,
+    pub participant_id: String,
+    pub participant_display_name: String,
+    pub state: String,
+    pub joined_at: String,
+    pub left_at: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateParticipantSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub event_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateParticipantStatusSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub previous_status: String,
+    pub event_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameParticipantSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub previous_display_name: Option<String>,
+    pub previous_normalized_game_name: Option<String>,
+    pub event_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteParticipantSummary {
+    pub status: String,
+    pub participant: Option<ParticipantSummary>,
+    pub event_id: Option<String>,
+    pub related_activity_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchSummary {
+    pub id: String,
+    pub project_id: String,
+    pub season_id: Option<String>,
+    pub participant_a_id: String,
+    pub participant_a_display_name: String,
+    pub participant_b_id: String,
+    pub participant_b_display_name: String,
+    pub winner_id: Option<String>,
+    pub winner_display_name: Option<String>,
+    pub result_type: String,
+    pub forfeit_participant_id: Option<String>,
+    pub forfeit_participant_display_name: Option<String>,
+    pub status: String,
+    pub source: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordMatchResultSummary {
+    pub status: String,
+    pub match_summary: MatchSummary,
+    pub previous_winner_id: Option<String>,
+    pub previous_status: String,
+    pub previous_result_type: String,
+    pub previous_forfeit_participant_id: Option<String>,
+    pub undo_of_event_id: Option<String>,
+    pub event_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsvParticipantPreviewRow {
+    pub row_number: usize,
+    pub display_name: String,
+    pub normalized_game_name: Option<String>,
+    pub status: String,
+    pub reason: Option<String>,
+    pub existing_participant: Option<ParticipantSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsvParticipantPreviewSummary {
+    pub total_rows: usize,
+    pub creatable_count: usize,
+    pub duplicate_count: usize,
+    pub invalid_count: usize,
+    pub rows: Vec<CsvParticipantPreviewRow>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportParticipantCsvSummary {
+    pub status: String,
+    pub import_batch_id: Option<String>,
+    pub created_count: usize,
+    pub skipped_count: usize,
+    pub event_ids: Vec<String>,
+    pub participants: Vec<ParticipantSummary>,
+    pub preview: CsvParticipantPreviewSummary,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackParticipantCsvImportSummary {
+    pub status: String,
+    pub import_batch_id: String,
+    pub removed_count: usize,
+    pub blocked_participants: Vec<ParticipantSummary>,
+    pub event_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordOfficialDrawSummary {
+    pub status: String,
+    pub event_id: String,
+    pub snapshot_id: String,
+    pub selected_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialDrawAuditSummary {
+    pub snapshot_id: String,
+    pub event_id: Option<String>,
+    pub project_id: String,
+    pub season_id: Option<String>,
+    pub created_at: String,
+    pub actor_id: String,
+    pub installation_id: String,
+    pub seed: Option<String>,
+    pub selected_count: usize,
+    pub selected_participant_ids: Vec<String>,
+    pub audit: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityLinkRequestSummary {
+    pub id: String,
+    pub project_id: String,
+    pub participant_id: String,
+    pub participant_display_name: String,
+    pub platform: String,
+    pub stable_platform_id: String,
+    pub display_name: String,
+    pub normalized_game_name: String,
+    pub status: String,
+    pub requested_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestIdentityLinkSummary {
+    pub status: String,
+    pub participant: Option<ParticipantSummary>,
+    pub request: Option<IdentityLinkRequestSummary>,
+    pub identity_id: Option<String>,
+    pub event_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveIdentityLinkRequestSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub request: IdentityLinkRequestSummary,
+    pub identity_id: Option<String>,
+    pub event_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyChatCommandSummary {
+    pub status: String,
+    pub command_kind: String,
+    pub participant: Option<ParticipantSummary>,
+    pub queue_entry: Option<QueueEntrySummary>,
+    pub request: Option<IdentityLinkRequestSummary>,
+    pub event_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameNameNormalizationSettings {
+    pub case_sensitive: bool,
+    pub trim_whitespace: bool,
+    pub unicode: String,
+    pub ignored_separators: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizationConflictSummary {
+    pub normalized_game_name: String,
+    pub participants: Vec<ParticipantSummary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNormalizationSettingsSummary {
+    pub status: String,
+    pub settings: GameNameNormalizationSettings,
+    pub conflicts: Vec<NormalizationConflictSummary>,
+    pub event_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaderboardSettings {
+    pub tie_breakers: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLeaderboardSettingsSummary {
+    pub status: String,
+    pub settings: LeaderboardSettings,
+    pub event_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRuleConfig {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub trigger: String,
+    pub actions: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAutomationRulesSummary {
+    pub project_id: String,
+    pub rule_count: usize,
+    pub enabled_count: usize,
+    pub updated_at: Option<String>,
+    pub rules: Vec<AutomationRuleConfig>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAutomationRulesSummary {
+    pub status: String,
+    pub rule_count: usize,
+    pub enabled_count: usize,
+    pub event_id: Option<String>,
+    pub rules: Vec<AutomationRuleConfig>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectExport {
+    format: String,
+    format_version: i64,
+    exported_at: String,
+    app: String,
+    schema_version: i64,
+    contains_secrets: bool,
+    redactions: Vec<String>,
+    project: ProjectRecord,
+    seasons: Vec<SeasonRecord>,
+    participants: Vec<ParticipantRecord>,
+    platform_identities: Vec<PlatformIdentityRecord>,
+    #[serde(default)]
+    identity_link_requests: Vec<IdentityLinkRequestRecord>,
+    participation_queues: Vec<ParticipationQueueRecord>,
+    queue_entries: Vec<QueueEntryRecord>,
+    #[serde(default)]
+    matches: Vec<MatchRecord>,
+    #[serde(default)]
+    automation_rules: Vec<AutomationRuleRecord>,
+    domain_events: Vec<DomainEventRecord>,
+    snapshots: Vec<SnapshotRecord>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OfficialDrawAuditExport {
+    format: String,
+    format_version: i64,
+    exported_at: String,
+    app: String,
+    schema_version: i64,
+    contains_secrets: bool,
+    redactions: Vec<String>,
+    project_id: String,
+    season_id: Option<String>,
+    snapshot_id: String,
+    event_id: Option<String>,
+    created_at: String,
+    actor_id: String,
+    installation_id: String,
+    seed: Option<String>,
+    selected_count: usize,
+    selected_participant_ids: Vec<String>,
+    audit: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectRecord {
+    id: String,
+    name: String,
+    local_state: String,
+    sync_mode: String,
+    configuration: serde_json::Value,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonRecord {
+    id: String,
+    project_id: String,
+    name: String,
+    status: String,
+    starts_at: Option<String>,
+    ends_at: Option<String>,
+    configuration: serde_json::Value,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParticipantRecord {
+    id: String,
+    project_id: String,
+    display_name: String,
+    normalized_game_name: String,
+    status: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformIdentityRecord {
+    id: String,
+    project_id: String,
+    participant_id: String,
+    platform: String,
+    stable_platform_id: String,
+    display_name: String,
+    linked_at: String,
+    revoked_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdentityLinkRequestRecord {
+    id: String,
+    project_id: String,
+    participant_id: String,
+    platform: String,
+    stable_platform_id: String,
+    display_name: String,
+    normalized_game_name: String,
+    status: String,
+    requested_at: String,
+    resolved_at: Option<String>,
+    actor_id: String,
+    installation_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParticipationQueueRecord {
+    id: String,
+    project_id: String,
+    season_id: String,
+    label: String,
+    state: String,
+    snapshot: Option<serde_json::Value>,
+    opened_at: Option<String>,
+    closed_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueEntryRecord {
+    id: String,
+    queue_id: String,
+    participant_id: String,
+    state: String,
+    joined_at: String,
+    left_at: Option<String>,
+    source: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchRecord {
+    id: String,
+    project_id: String,
+    season_id: Option<String>,
+    participant_a_id: String,
+    participant_b_id: String,
+    winner_id: Option<String>,
+    #[serde(default = "default_match_result_type")]
+    result_type: String,
+    #[serde(default)]
+    forfeit_participant_id: Option<String>,
+    status: String,
+    source: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomationRuleRecord {
+    id: String,
+    project_id: String,
+    label: String,
+    enabled: bool,
+    trigger: String,
+    actions: Vec<serde_json::Value>,
+    created_at: String,
+    updated_at: String,
+}
+
+struct NormalizedMatchOutcome {
+    result_type: String,
+    status: String,
+    winner_id: Option<String>,
+    forfeit_participant_id: Option<String>,
+}
+
+struct MatchResultEventRecord {
+    id: String,
+    previous_winner_id: Option<String>,
+    previous_result_type: String,
+    previous_forfeit_participant_id: Option<String>,
+}
+
+struct ChatParticipantResolution {
+    status: String,
+    participant: Option<ParticipantSummary>,
+    request: Option<IdentityLinkRequestSummary>,
+    event_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainEventRecord {
+    id: String,
+    event_type: String,
+    project_id: String,
+    season_id: Option<String>,
+    actor_id: String,
+    installation_id: String,
+    occurred_at: String,
+    payload: serde_json::Value,
+    sync_state: String,
+    created_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotRecord {
+    id: String,
+    project_id: String,
+    season_id: Option<String>,
+    reason: String,
+    payload: serde_json::Value,
+    created_at: String,
+    actor_id: String,
+    installation_id: String,
+}
+
+pub fn app_database_path(app: &AppHandle) -> StorageResult<PathBuf> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| StorageError::Path(error.to_string()))?;
+
+    fs::create_dir_all(&app_data_dir)?;
+    Ok(app_data_dir.join(DATABASE_FILE_NAME))
+}
+
+pub fn database_health(path: &Path) -> StorageResult<DatabaseHealth> {
+    let connection = open_initialized_connection(path)?;
+    collect_health(path, &connection)
+}
+
+pub fn list_projects(path: &Path) -> StorageResult<Vec<ProjectSummary>> {
+    let connection = open_initialized_connection(path)?;
+    let mut statement = connection.prepare(
+        "
+        SELECT
+          p.id,
+          p.name,
+          p.local_state,
+          p.sync_mode,
+          p.updated_at,
+          (SELECT COUNT(*) FROM seasons s WHERE s.project_id = p.id) AS season_count,
+          (SELECT COUNT(*) FROM participants pp WHERE pp.project_id = p.id) AS participant_count,
+          (SELECT COUNT(*) FROM domain_events e WHERE e.project_id = p.id) AS event_count
+        FROM projects p
+        ORDER BY p.updated_at DESC, p.name ASC
+        ",
+    )?;
+
+    let rows = statement.query_map([], |row| {
+        Ok(ProjectSummary {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            local_state: row.get(2)?,
+            sync_mode: row.get(3)?,
+            updated_at: row.get(4)?,
+            season_count: row.get(5)?,
+            participant_count: row.get(6)?,
+            event_count: row.get(7)?,
+        })
+    })?;
+
+    let mut projects = Vec::new();
+    for row in rows {
+        projects.push(row?);
+    }
+
+    Ok(projects)
+}
+
+pub fn list_project_participants(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<ParticipantSummary>> {
+    let connection = open_initialized_connection(path)?;
+    query_participant_summaries(&connection, project_id)
+}
+
+pub fn list_project_queue_entries(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<QueueEntrySummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    query_queue_entry_summaries(&connection, project_id)
+}
+
+pub fn list_project_matches(path: &Path, project_id: &str) -> StorageResult<Vec<MatchSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    query_match_summaries(&connection, project_id)
+}
+
+pub fn record_match_result(
+    path: &Path,
+    project_id: &str,
+    match_id: &str,
+    result_type: Option<String>,
+    winner_id: Option<String>,
+    forfeit_participant_id: Option<String>,
+) -> StorageResult<RecordMatchResultSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let match_summary = find_match_summary_by_id(&connection, match_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("match {match_id}")))?;
+
+    if match_summary.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "match does not belong to project".to_string(),
+        ));
+    }
+
+    let next_outcome = normalize_match_outcome(
+        &match_summary,
+        result_type,
+        winner_id,
+        forfeit_participant_id,
+    )?;
+
+    if match_summary.winner_id == next_outcome.winner_id
+        && match_summary.status == next_outcome.status
+        && match_summary.result_type == next_outcome.result_type
+        && match_summary.forfeit_participant_id == next_outcome.forfeit_participant_id
+    {
+        return Ok(RecordMatchResultSummary {
+            status: "unchanged".to_string(),
+            previous_winner_id: match_summary.winner_id.clone(),
+            previous_status: match_summary.status.clone(),
+            previous_result_type: match_summary.result_type.clone(),
+            previous_forfeit_participant_id: match_summary.forfeit_participant_id.clone(),
+            undo_of_event_id: None,
+            match_summary,
+            event_id: None,
+        });
+    }
+
+    apply_match_result_change(
+        &mut connection,
+        project_id,
+        match_id,
+        match_summary,
+        next_outcome,
+        "recorded",
+        None,
+    )
+}
+
+pub fn undo_match_result(
+    path: &Path,
+    project_id: &str,
+    match_id: &str,
+) -> StorageResult<RecordMatchResultSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let match_summary = find_match_summary_by_id(&connection, match_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("match {match_id}")))?;
+
+    if match_summary.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "match does not belong to project".to_string(),
+        ));
+    }
+
+    let latest_event = find_latest_match_result_event(&connection, project_id, match_id)?
+        .ok_or_else(|| {
+            StorageError::NotFound(format!("match result event for match {match_id}"))
+        })?;
+    let next_outcome = normalize_match_outcome(
+        &match_summary,
+        Some(latest_event.previous_result_type.clone()),
+        latest_event.previous_winner_id.clone(),
+        latest_event.previous_forfeit_participant_id.clone(),
+    )?;
+
+    apply_match_result_change(
+        &mut connection,
+        project_id,
+        match_id,
+        match_summary,
+        next_outcome,
+        "undone",
+        Some(latest_event.id),
+    )
+}
+
+fn apply_match_result_change(
+    connection: &mut Connection,
+    project_id: &str,
+    match_id: &str,
+    match_summary: MatchSummary,
+    next_outcome: NormalizedMatchOutcome,
+    summary_status: &str,
+    undo_of_event_id: Option<String>,
+) -> StorageResult<RecordMatchResultSummary> {
+    let now = current_timestamp(connection)?;
+    let previous_winner_id = match_summary.winner_id.clone();
+    let previous_status = match_summary.status.clone();
+    let previous_result_type = match_summary.result_type.clone();
+    let previous_forfeit_participant_id = match_summary.forfeit_participant_id.clone();
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let undo_of_event_id_for_payload = undo_of_event_id.clone();
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE matches
+         SET winner_id = ?1, status = ?2, result_type = ?3, forfeit_participant_id = ?4, updated_at = ?5
+         WHERE id = ?6 AND project_id = ?7",
+        params![
+            next_outcome.winner_id,
+            next_outcome.status,
+            next_outcome.result_type,
+            next_outcome.forfeit_participant_id,
+            now,
+            match_id,
+            project_id
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'match.result.recorded', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            project_id,
+            match_summary.season_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "matchId": match_id,
+                "participantAId": match_summary.participant_a_id,
+                "participantBId": match_summary.participant_b_id,
+                "previousWinnerId": previous_winner_id,
+                "winnerId": next_outcome.winner_id,
+                "previousStatus": previous_status,
+                "status": next_outcome.status,
+                "previousResultType": previous_result_type,
+                "resultType": next_outcome.result_type,
+                "previousForfeitParticipantId": previous_forfeit_participant_id,
+                "forfeitParticipantId": next_outcome.forfeit_participant_id,
+                "undoOfEventId": undo_of_event_id_for_payload
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    let updated = find_match_summary_by_id(connection, match_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("match {match_id} after result update")))?;
+
+    Ok(RecordMatchResultSummary {
+        status: summary_status.to_string(),
+        match_summary: updated,
+        previous_winner_id,
+        previous_status,
+        previous_result_type,
+        previous_forfeit_participant_id,
+        undo_of_event_id,
+        event_id: Some(event_id),
+    })
+}
+
+pub fn record_official_draw(
+    path: &Path,
+    project_id: &str,
+    audit: serde_json::Value,
+) -> StorageResult<RecordOfficialDrawSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let selected_participant_ids = audit
+        .get("selectedParticipantIds")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            StorageError::InvalidInput("draw audit must include selectedParticipantIds".to_string())
+        })?;
+
+    if selected_participant_ids.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "official draw must select at least one participant".to_string(),
+        ));
+    }
+
+    if audit
+        .get("seed")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        return Err(StorageError::InvalidInput(
+            "draw audit must include a seed".to_string(),
+        ));
+    }
+
+    let selected_count = selected_participant_ids.len();
+    let season_id = find_primary_season_id(&connection, project_id)?;
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let snapshot_id = format!("snapshot_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'draw.completed', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            project_id,
+            season_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "snapshotId": snapshot_id.as_str(),
+                "audit": audit.clone()
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO snapshots
+          (id, project_id, season_id, reason, payload_json, created_at, actor_id, installation_id)
+         VALUES (?1, ?2, ?3, 'draw.official', ?4, ?5, ?6, ?7)",
+        params![
+            snapshot_id,
+            project_id,
+            season_id,
+            json_string(json!({
+                "eventId": event_id.as_str(),
+                "audit": audit
+            }))?,
+            now,
+            actor_id,
+            installation_id
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    Ok(RecordOfficialDrawSummary {
+        status: "recorded".to_string(),
+        event_id,
+        snapshot_id,
+        selected_count,
+    })
+}
+
+pub fn list_official_draw_audits(
+    path: &Path,
+    project_id: &str,
+    limit: u32,
+) -> StorageResult<Vec<OfficialDrawAuditSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let limit = i64::from(limit.clamp(1, 50));
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, season_id, payload_json, created_at, actor_id, installation_id
+        FROM snapshots
+        WHERE project_id = ?1
+          AND reason = 'draw.official'
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?2
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id, limit], |row| {
+        let payload_json: String = row.get(3)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            payload_json,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+        ))
+    })?;
+
+    let mut summaries = Vec::new();
+    for row in rows {
+        let (
+            snapshot_id,
+            project_id,
+            season_id,
+            payload_json,
+            created_at,
+            actor_id,
+            installation_id,
+        ) = row?;
+        summaries.push(official_draw_audit_summary_from_parts(
+            snapshot_id,
+            project_id,
+            season_id,
+            payload_json,
+            created_at,
+            actor_id,
+            installation_id,
+        )?);
+    }
+
+    Ok(summaries)
+}
+
+pub fn export_official_draw_audit_to_directory(
+    path: &Path,
+    export_dir: &Path,
+    project_id: &str,
+    snapshot_id: &str,
+) -> StorageResult<ExportOfficialDrawAuditSummary> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let audit =
+        query_official_draw_audit(&connection, project_id, snapshot_id)?.ok_or_else(|| {
+            StorageError::NotFound(format!("official draw audit snapshot {snapshot_id}"))
+        })?;
+    let exported_at = current_timestamp(&connection)?;
+    let schema_version = connection.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    let export = OfficialDrawAuditExport {
+        format: "poolaupot.official-draw-audit.export".to_string(),
+        format_version: 1,
+        exported_at,
+        app: "PoolAuPot".to_string(),
+        schema_version,
+        contains_secrets: false,
+        redactions: vec![
+            "oauth_tokens".to_string(),
+            "obs_credentials".to_string(),
+            "streamerbot_credentials".to_string(),
+            "mixitup_credentials".to_string(),
+            "local_logs".to_string(),
+        ],
+        project_id: audit.project_id,
+        season_id: audit.season_id,
+        snapshot_id: audit.snapshot_id,
+        event_id: audit.event_id,
+        created_at: audit.created_at,
+        actor_id: audit.actor_id,
+        installation_id: audit.installation_id,
+        seed: audit.seed,
+        selected_count: audit.selected_count,
+        selected_participant_ids: audit.selected_participant_ids,
+        audit: audit.audit,
+    };
+
+    fs::create_dir_all(export_dir)?;
+    let file_name = format!(
+        "poolaupot-draw-{}-{}-{}.poolaupot.draw-audit.json",
+        sanitize_file_name(project_id),
+        sanitize_file_name(&export.snapshot_id),
+        sanitize_file_name(&export.exported_at)
+    );
+    let export_path = export_dir.join(file_name);
+    let payload = serde_json::to_vec_pretty(&export)?;
+    fs::write(&export_path, &payload)?;
+
+    Ok(ExportOfficialDrawAuditSummary {
+        project_id: export.project_id,
+        snapshot_id: export.snapshot_id,
+        event_id: export.event_id,
+        path: export_path.display().to_string(),
+        bytes: payload.len() as u64,
+        selected_count: export.selected_count,
+        exported_at: export.exported_at,
+    })
+}
+
+pub fn list_official_draw_audit_exports(
+    export_dir: &Path,
+) -> StorageResult<Vec<LocalExportSummary>> {
+    list_exports_with_suffix(export_dir, ".poolaupot.draw-audit.json")
+}
+
+pub fn read_official_draw_audit_export_from_directory(
+    export_dir: &Path,
+    file_name: &str,
+) -> StorageResult<ReadOfficialDrawAuditExportSummary> {
+    let export_path =
+        safe_export_path_with_suffix(export_dir, file_name, ".poolaupot.draw-audit.json")?;
+    let payload = fs::read_to_string(&export_path)?;
+    let export: OfficialDrawAuditExport = serde_json::from_str(&payload)?;
+    validate_official_draw_audit_export(&export)?;
+
+    Ok(ReadOfficialDrawAuditExportSummary {
+        file_name: file_name.to_string(),
+        path: export_path.display().to_string(),
+        exported_at: export.exported_at,
+        format_version: export.format_version,
+        project_id: export.project_id,
+        season_id: export.season_id,
+        snapshot_id: export.snapshot_id,
+        event_id: export.event_id,
+        created_at: export.created_at,
+        actor_id: export.actor_id,
+        installation_id: export.installation_id,
+        seed: export.seed,
+        selected_count: export.selected_count,
+        selected_participant_ids: export.selected_participant_ids,
+        audit: export.audit,
+    })
+}
+
+pub fn get_project_normalization_settings(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<GameNameNormalizationSettings> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    project_normalization_settings(&connection, project_id)
+}
+
+pub fn update_project_normalization_settings(
+    path: &Path,
+    project_id: &str,
+    settings: GameNameNormalizationSettings,
+) -> StorageResult<UpdateNormalizationSettingsSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let next_settings = validate_game_name_normalization_settings(settings)?;
+    let current_settings = project_normalization_settings(&connection, project_id)?;
+    let participants = query_participant_summaries(&connection, project_id)?;
+    let normalized_names =
+        participant_normalized_names_for_settings(&participants, &next_settings)?;
+    let conflicts = normalization_conflicts(&participants, &normalized_names);
+
+    if !conflicts.is_empty() {
+        return Ok(UpdateNormalizationSettingsSummary {
+            status: "conflict".to_string(),
+            settings: next_settings,
+            conflicts,
+            event_id: None,
+        });
+    }
+
+    if current_settings == next_settings {
+        return Ok(UpdateNormalizationSettingsSummary {
+            status: "unchanged".to_string(),
+            settings: next_settings,
+            conflicts: Vec::new(),
+            event_id: None,
+        });
+    }
+
+    let configuration_json: String = connection.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+    let mut configuration = json_value(&configuration_json)?;
+    if !configuration.is_object() {
+        configuration = json!({});
+    }
+    let configuration_object = configuration.as_object_mut().ok_or_else(|| {
+        StorageError::InvalidInput("project configuration must be an object".to_string())
+    })?;
+    configuration_object.insert(
+        "gameNameNormalization".to_string(),
+        serde_json::to_value(&next_settings)?,
+    );
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    for participant in &participants {
+        transaction.execute(
+            "UPDATE participants SET normalized_game_name = ?1 WHERE id = ?2 AND project_id = ?3",
+            params![
+                format!("__poolaupot_reindex_{}", participant.id),
+                participant.id,
+                project_id
+            ],
+        )?;
+    }
+
+    for participant in &participants {
+        let next_normalized_name = normalized_names.get(&participant.id).ok_or_else(|| {
+            StorageError::NotFound(format!("normalized name for {}", participant.id))
+        })?;
+        transaction.execute(
+            "UPDATE participants SET normalized_game_name = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
+            params![next_normalized_name, now, participant.id, project_id],
+        )?;
+    }
+
+    transaction.execute(
+        "UPDATE projects SET configuration_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![json_string(configuration)?, now, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'configuration.changed', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "scope": "gameNameNormalization",
+                "previous": current_settings,
+                "next": next_settings.clone(),
+                "renormalizedParticipantCount": participants.len()
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(UpdateNormalizationSettingsSummary {
+        status: "updated".to_string(),
+        settings: next_settings,
+        conflicts: Vec::new(),
+        event_id: Some(event_id),
+    })
+}
+
+pub fn get_project_leaderboard_settings(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<LeaderboardSettings> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    project_leaderboard_settings(&connection, project_id)
+}
+
+pub fn update_project_leaderboard_settings(
+    path: &Path,
+    project_id: &str,
+    settings: LeaderboardSettings,
+) -> StorageResult<UpdateLeaderboardSettingsSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let next_settings = validate_leaderboard_settings(settings)?;
+    let current_settings = project_leaderboard_settings(&connection, project_id)?;
+
+    if current_settings == next_settings {
+        return Ok(UpdateLeaderboardSettingsSummary {
+            status: "unchanged".to_string(),
+            settings: next_settings,
+            event_id: None,
+        });
+    }
+
+    let configuration_json: String = connection.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+    let mut configuration = json_value(&configuration_json)?;
+    if !configuration.is_object() {
+        configuration = json!({});
+    }
+    let configuration_object = configuration.as_object_mut().ok_or_else(|| {
+        StorageError::InvalidInput("project configuration must be an object".to_string())
+    })?;
+    configuration_object.insert(
+        "leaderboard".to_string(),
+        serde_json::to_value(&next_settings)?,
+    );
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET configuration_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![json_string(configuration)?, now, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'configuration.changed', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "scope": "leaderboard",
+                "previous": current_settings,
+                "next": next_settings.clone()
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(UpdateLeaderboardSettingsSummary {
+        status: "updated".to_string(),
+        settings: next_settings,
+        event_id: Some(event_id),
+    })
+}
+
+pub fn get_project_automation_rules(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<ProjectAutomationRulesSummary> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let records = query_automation_rule_records(&connection, project_id)?;
+    Ok(project_automation_rules_summary(
+        project_id,
+        automation_configs_from_records(&records),
+        latest_automation_rule_update(&records),
+    ))
+}
+
+pub fn update_project_automation_rules(
+    path: &Path,
+    project_id: &str,
+    rules: Vec<AutomationRuleConfig>,
+) -> StorageResult<UpdateAutomationRulesSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let next_rules = validate_automation_rule_configs(rules)?;
+    let current_records = query_automation_rule_records(&connection, project_id)?;
+    let current_rules = automation_configs_from_records(&current_records);
+
+    if current_rules == next_rules {
+        return Ok(UpdateAutomationRulesSummary {
+            status: "unchanged".to_string(),
+            rule_count: next_rules.len(),
+            enabled_count: automation_enabled_count(&next_rules),
+            event_id: None,
+            rules: next_rules,
+        });
+    }
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+
+    transaction.execute(
+        "DELETE FROM automation_rules WHERE project_id = ?1",
+        params![project_id],
+    )?;
+
+    for rule in &next_rules {
+        transaction.execute(
+            "INSERT INTO automation_rules
+              (id, project_id, label, enabled, trigger, actions_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                rule.id,
+                project_id,
+                rule.label,
+                if rule.enabled { 1_i64 } else { 0_i64 },
+                rule.trigger,
+                json_string(serde_json::Value::Array(rule.actions.clone()))?,
+                now
+            ],
+        )?;
+    }
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'automation.rules.changed', ?2, 'user_creator', 'install_local', ?3, ?4)",
+        params![
+            event_id,
+            project_id,
+            now,
+            json_string(json!({
+                "previousRuleCount": current_rules.len(),
+                "nextRuleCount": next_rules.len(),
+                "enabledRuleCount": automation_enabled_count(&next_rules),
+                "ruleIds": next_rules
+                    .iter()
+                    .map(|rule| rule.id.as_str())
+                    .collect::<Vec<_>>()
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(UpdateAutomationRulesSummary {
+        status: "updated".to_string(),
+        rule_count: next_rules.len(),
+        enabled_count: automation_enabled_count(&next_rules),
+        event_id: Some(event_id),
+        rules: next_rules,
+    })
+}
+
+pub fn create_manual_participant(
+    path: &Path,
+    project_id: &str,
+    display_name: &str,
+) -> StorageResult<CreateParticipantSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let display_name = display_name.trim();
+
+    if display_name.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "display name cannot be empty".to_string(),
+        ));
+    }
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let normalization_settings = project_normalization_settings(&connection, project_id)?;
+    let normalized_game_name = normalize_game_name(display_name, &normalization_settings)?;
+
+    if let Some(participant) =
+        find_participant_by_normalized_name(&connection, project_id, &normalized_game_name)?
+    {
+        return Ok(CreateParticipantSummary {
+            status: "duplicate".to_string(),
+            participant,
+            event_id: None,
+        });
+    }
+
+    let participant_id = format!("participant_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO participants
+          (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+        params![
+            participant_id,
+            project_id,
+            display_name,
+            normalized_game_name,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.registered', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "displayName": display_name,
+                "normalizedGameName": normalized_game_name,
+                "source": "manual"
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    let participant = find_participant_by_id(&connection, &participant_id)?.ok_or_else(|| {
+        StorageError::NotFound(format!("participant {participant_id} after insert"))
+    })?;
+
+    Ok(CreateParticipantSummary {
+        status: "created".to_string(),
+        participant,
+        event_id: Some(event_id),
+    })
+}
+
+pub fn preview_participant_csv(
+    path: &Path,
+    project_id: &str,
+    csv_text: &str,
+) -> StorageResult<CsvParticipantPreviewSummary> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    build_participant_csv_preview(&connection, project_id, csv_text)
+}
+
+pub fn import_participant_csv(
+    path: &Path,
+    project_id: &str,
+    csv_text: &str,
+) -> StorageResult<ImportParticipantCsvSummary> {
+    let mut connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let preview = build_participant_csv_preview(&connection, project_id, csv_text)?;
+    let now = current_timestamp(&connection)?;
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let import_batch_id = format!("csv_import_{}", uuid::Uuid::new_v4());
+    let mut created_ids = Vec::new();
+    let mut event_ids = Vec::new();
+
+    if preview.creatable_count > 0 {
+        let transaction = connection.transaction()?;
+
+        transaction.execute(
+            "INSERT INTO installations (id, label, created_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+            params![installation_id, "Installation locale", now],
+        )?;
+
+        for row in preview.rows.iter().filter(|row| row.status == "create") {
+            let participant_id = format!("participant_{}", uuid::Uuid::new_v4());
+            let event_id = format!("event_{}", uuid::Uuid::new_v4());
+            let normalized_game_name = row.normalized_game_name.as_ref().ok_or_else(|| {
+                StorageError::InvalidInput("missing normalized CSV name".to_string())
+            })?;
+
+            transaction.execute(
+                "INSERT INTO participants
+                  (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+                params![
+                    participant_id,
+                    project_id,
+                    row.display_name.as_str(),
+                    normalized_game_name.as_str(),
+                    now
+                ],
+            )?;
+
+            transaction.execute(
+                "INSERT INTO domain_events
+                  (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+                 VALUES (?1, 'participant.registered', ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    event_id,
+                    project_id,
+                    actor_id,
+                    installation_id,
+                    now,
+                    json_string(json!({
+                        "participantId": participant_id,
+                        "displayName": row.display_name.as_str(),
+                        "normalizedGameName": normalized_game_name.as_str(),
+                        "source": "csv",
+                        "importBatchId": import_batch_id.as_str(),
+                        "csvRowNumber": row.row_number
+                    }))?
+                ],
+            )?;
+
+            created_ids.push(participant_id);
+            event_ids.push(event_id);
+        }
+
+        transaction.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![now, project_id],
+        )?;
+        transaction.commit()?;
+    }
+
+    let mut participants = Vec::new();
+    for participant_id in &created_ids {
+        let participant =
+            find_participant_by_id(&connection, participant_id)?.ok_or_else(|| {
+                StorageError::NotFound(format!("participant {participant_id} after CSV import"))
+            })?;
+        participants.push(participant);
+    }
+
+    Ok(ImportParticipantCsvSummary {
+        status: if participants.is_empty() {
+            "noChanges".to_string()
+        } else {
+            "imported".to_string()
+        },
+        import_batch_id: if participants.is_empty() {
+            None
+        } else {
+            Some(import_batch_id)
+        },
+        created_count: participants.len(),
+        skipped_count: preview.total_rows.saturating_sub(participants.len()),
+        event_ids,
+        participants,
+        preview,
+    })
+}
+
+pub fn rollback_participant_csv_import(
+    path: &Path,
+    project_id: &str,
+    import_batch_id: &str,
+) -> StorageResult<RollbackParticipantCsvImportSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let import_batch_id = import_batch_id.trim();
+
+    if import_batch_id.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "CSV import batch id cannot be empty".to_string(),
+        ));
+    }
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let participants =
+        query_csv_import_batch_participants(&connection, project_id, import_batch_id)?;
+
+    if participants.is_empty() {
+        return Ok(RollbackParticipantCsvImportSummary {
+            status: "alreadyRolledBack".to_string(),
+            import_batch_id: import_batch_id.to_string(),
+            removed_count: 0,
+            blocked_participants: Vec::new(),
+            event_id: None,
+        });
+    }
+
+    let mut blocked_participants = Vec::new();
+    for participant in &participants {
+        if participant_has_csv_rollback_blockers(&connection, &participant.id, import_batch_id)? {
+            blocked_participants.push(participant.clone());
+        }
+    }
+
+    if !blocked_participants.is_empty() {
+        return Ok(RollbackParticipantCsvImportSummary {
+            status: "blocked".to_string(),
+            import_batch_id: import_batch_id.to_string(),
+            removed_count: 0,
+            blocked_participants,
+            event_id: None,
+        });
+    }
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let participant_ids: Vec<String> = participants
+        .iter()
+        .map(|participant| participant.id.clone())
+        .collect();
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    for participant_id in &participant_ids {
+        transaction.execute(
+            "DELETE FROM participants WHERE id = ?1 AND project_id = ?2",
+            params![participant_id, project_id],
+        )?;
+    }
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.csv_import.rolled_back', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "importBatchId": import_batch_id,
+                "participantIds": participant_ids,
+                "removedCount": participants.len()
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    Ok(RollbackParticipantCsvImportSummary {
+        status: "rolledBack".to_string(),
+        import_batch_id: import_batch_id.to_string(),
+        removed_count: participants.len(),
+        blocked_participants: Vec::new(),
+        event_id: Some(event_id),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_chat_command(
+    path: &Path,
+    project_id: &str,
+    platform: &str,
+    stable_platform_id: &str,
+    display_name: &str,
+    command_kind: &str,
+    game_name: Option<String>,
+    raw_text: &str,
+    message_id: &str,
+    received_at: &str,
+) -> StorageResult<ApplyChatCommandSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let occurred_at = if received_at.trim().is_empty() {
+        now.clone()
+    } else {
+        received_at.trim().to_string()
+    };
+    let platform = validate_chat_platform(platform)?;
+    let command_kind = validate_chat_command_kind(command_kind)?;
+    let stable_platform_id = stable_platform_id.trim();
+    let display_name = display_name.trim();
+    let game_name = game_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(display_name);
+
+    if stable_platform_id.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "stable platform id cannot be empty".to_string(),
+        ));
+    }
+
+    if display_name.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "display name cannot be empty".to_string(),
+        ));
+    }
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    if command_kind == "leave" {
+        let Some(participant) =
+            find_participant_by_identity(&connection, project_id, &platform, stable_platform_id)?
+        else {
+            return Ok(ApplyChatCommandSummary {
+                status: "notRegistered".to_string(),
+                command_kind,
+                participant: None,
+                queue_entry: None,
+                request: None,
+                event_ids: Vec::new(),
+            });
+        };
+        let Some((queue_id, season_id)) = find_open_participation_queue(&connection, project_id)?
+        else {
+            return Ok(ApplyChatCommandSummary {
+                status: "notQueued".to_string(),
+                command_kind,
+                participant: Some(participant),
+                queue_entry: None,
+                request: None,
+                event_ids: Vec::new(),
+            });
+        };
+        let Some(active_entry) =
+            find_active_queue_entry_summary(&connection, &queue_id, &participant.id)?
+        else {
+            return Ok(ApplyChatCommandSummary {
+                status: "notQueued".to_string(),
+                command_kind,
+                participant: Some(participant),
+                queue_entry: None,
+                request: None,
+                event_ids: Vec::new(),
+            });
+        };
+
+        let event_id = format!("event_{}", uuid::Uuid::new_v4());
+        let transaction = connection.transaction()?;
+
+        upsert_local_installation(&transaction, &now)?;
+        transaction.execute(
+            "UPDATE queue_entries
+             SET state = 'left', left_at = ?1
+             WHERE id = ?2",
+            params![occurred_at, active_entry.id],
+        )?;
+        transaction.execute(
+            "INSERT INTO domain_events
+              (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+             VALUES (?1, 'participation.left', ?2, ?3, 'chat_mock', 'install_local', ?4, ?5)",
+            params![
+                event_id,
+                project_id,
+                season_id,
+                occurred_at,
+                json_string(json!({
+                    "participantId": participant.id,
+                    "queueId": queue_id,
+                    "platform": platform,
+                    "stablePlatformId": stable_platform_id,
+                    "displayName": display_name,
+                    "messageId": message_id,
+                    "rawText": raw_text,
+                    "source": "chat.mock"
+                }))?
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE participation_queues SET updated_at = ?1 WHERE id = ?2",
+            params![occurred_at, queue_id],
+        )?;
+        transaction.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![occurred_at, project_id],
+        )?;
+        transaction.commit()?;
+
+        let queue_entry = find_queue_entry_summary_by_id(&connection, &active_entry.id)?;
+
+        return Ok(ApplyChatCommandSummary {
+            status: "left".to_string(),
+            command_kind,
+            participant: Some(participant),
+            queue_entry,
+            request: None,
+            event_ids: vec![event_id],
+        });
+    }
+
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+    let mut resolution = resolve_chat_participant_for_command(
+        &transaction,
+        project_id,
+        &platform,
+        stable_platform_id,
+        display_name,
+        game_name,
+        &occurred_at,
+        raw_text,
+        message_id,
+    )?;
+
+    if command_kind == "register" {
+        transaction.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![occurred_at, project_id],
+        )?;
+        transaction.commit()?;
+
+        let status = if resolution.status == "createdAndLinked" {
+            "registered".to_string()
+        } else {
+            resolution.status
+        };
+
+        return Ok(ApplyChatCommandSummary {
+            status,
+            command_kind,
+            participant: resolution.participant,
+            queue_entry: None,
+            request: resolution.request,
+            event_ids: resolution.event_ids,
+        });
+    }
+
+    if resolution.status == "pendingReview" || resolution.status == "pendingExisting" {
+        transaction.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![occurred_at, project_id],
+        )?;
+        transaction.commit()?;
+
+        return Ok(ApplyChatCommandSummary {
+            status: "pendingReview".to_string(),
+            command_kind,
+            participant: resolution.participant,
+            queue_entry: None,
+            request: resolution.request,
+            event_ids: resolution.event_ids,
+        });
+    }
+
+    let participant = resolution
+        .participant
+        .clone()
+        .ok_or_else(|| StorageError::NotFound("chat participant".to_string()))?;
+
+    if participant.status != "active" {
+        return Ok(ApplyChatCommandSummary {
+            status: "participantBlocked".to_string(),
+            command_kind,
+            participant: Some(participant),
+            queue_entry: None,
+            request: None,
+            event_ids: resolution.event_ids,
+        });
+    }
+
+    let (queue_id, season_id) =
+        find_or_create_open_participation_queue(&transaction, project_id, &occurred_at)?;
+
+    if let Some(queue_entry) =
+        find_active_queue_entry_summary(&transaction, &queue_id, &participant.id)?
+    {
+        transaction.commit()?;
+
+        return Ok(ApplyChatCommandSummary {
+            status: "alreadyQueued".to_string(),
+            command_kind,
+            participant: Some(participant),
+            queue_entry: Some(queue_entry),
+            request: None,
+            event_ids: resolution.event_ids,
+        });
+    }
+
+    let queue_entry_id = format!("queue_entry_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+
+    transaction.execute(
+        "INSERT INTO queue_entries
+          (id, queue_id, participant_id, state, joined_at, source)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
+        params![
+            queue_entry_id,
+            queue_id,
+            participant.id,
+            occurred_at,
+            format!("chat.{platform}")
+        ],
+    )?;
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participation.joined', ?2, ?3, 'chat_mock', 'install_local', ?4, ?5)",
+        params![
+            event_id,
+            project_id,
+            season_id,
+            occurred_at,
+            json_string(json!({
+                "participantId": participant.id,
+                "queueId": queue_id,
+                "platform": platform,
+                "stablePlatformId": stable_platform_id,
+                "displayName": display_name,
+                "messageId": message_id,
+                "rawText": raw_text,
+                "source": "chat.mock"
+            }))?
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE participation_queues SET updated_at = ?1 WHERE id = ?2",
+        params![occurred_at, queue_id],
+    )?;
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![occurred_at, project_id],
+    )?;
+    resolution.event_ids.push(event_id);
+    transaction.commit()?;
+
+    Ok(ApplyChatCommandSummary {
+        status: "joined".to_string(),
+        command_kind,
+        participant: Some(participant),
+        queue_entry: find_queue_entry_summary_by_id(&connection, &queue_entry_id)?,
+        request: None,
+        event_ids: resolution.event_ids,
+    })
+}
+
+pub fn request_identity_link(
+    path: &Path,
+    project_id: &str,
+    platform: &str,
+    stable_platform_id: &str,
+    display_name: &str,
+) -> StorageResult<RequestIdentityLinkSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let platform = validate_identity_platform(platform)?;
+    let stable_platform_id = stable_platform_id.trim();
+    let display_name = display_name.trim();
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+
+    if stable_platform_id.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "stable platform id cannot be empty".to_string(),
+        ));
+    }
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let normalization_settings = project_normalization_settings(&connection, project_id)?;
+    let normalized_game_name = normalize_game_name(display_name, &normalization_settings)?;
+
+    if let Some(participant) =
+        find_participant_by_identity(&connection, project_id, &platform, stable_platform_id)?
+    {
+        return Ok(RequestIdentityLinkSummary {
+            status: "alreadyLinked".to_string(),
+            participant: Some(participant),
+            request: None,
+            identity_id: None,
+            event_ids: Vec::new(),
+        });
+    }
+
+    if let Some(request) =
+        find_pending_identity_link_request(&connection, project_id, &platform, stable_platform_id)?
+    {
+        let participant = find_participant_by_id(&connection, &request.participant_id)?
+            .ok_or_else(|| {
+                StorageError::NotFound(format!("participant {}", request.participant_id))
+            })?;
+
+        return Ok(RequestIdentityLinkSummary {
+            status: "pendingExisting".to_string(),
+            participant: Some(participant),
+            request: Some(request),
+            identity_id: None,
+            event_ids: Vec::new(),
+        });
+    }
+
+    if let Some(participant) =
+        find_participant_by_normalized_name(&connection, project_id, &normalized_game_name)?
+    {
+        let request_id = format!("identity_request_{}", uuid::Uuid::new_v4());
+        let event_id = format!("event_{}", uuid::Uuid::new_v4());
+        let transaction = connection.transaction()?;
+
+        transaction.execute(
+            "INSERT INTO installations (id, label, created_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+            params![installation_id, "Installation locale", now],
+        )?;
+
+        transaction.execute(
+            "INSERT INTO identity_link_requests
+              (id, project_id, participant_id, platform, stable_platform_id, display_name, normalized_game_name, status, requested_at, actor_id, installation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10)",
+            params![
+                request_id,
+                project_id,
+                participant.id,
+                platform,
+                stable_platform_id,
+                display_name,
+                normalized_game_name,
+                now,
+                actor_id,
+                installation_id
+            ],
+        )?;
+
+        transaction.execute(
+            "INSERT INTO domain_events
+              (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+             VALUES (?1, 'identity.link.requested', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event_id,
+                project_id,
+                actor_id,
+                installation_id,
+                now,
+                json_string(json!({
+                    "requestId": request_id,
+                    "participantId": participant.id,
+                    "platform": platform,
+                    "stablePlatformId": stable_platform_id,
+                    "displayName": display_name,
+                    "normalizedGameName": normalized_game_name
+                }))?
+            ],
+        )?;
+
+        transaction.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![now, project_id],
+        )?;
+        transaction.commit()?;
+
+        let request =
+            find_identity_link_request_by_id(&connection, &request_id)?.ok_or_else(|| {
+                StorageError::NotFound(format!("identity link request {request_id} after insert"))
+            })?;
+
+        return Ok(RequestIdentityLinkSummary {
+            status: "pendingReview".to_string(),
+            participant: Some(participant),
+            request: Some(request),
+            identity_id: None,
+            event_ids: vec![event_id],
+        });
+    }
+
+    let participant_id = format!("participant_{}", uuid::Uuid::new_v4());
+    let identity_id = format!("identity_{}", uuid::Uuid::new_v4());
+    let participant_event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let identity_event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO participants
+          (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+        params![
+            participant_id,
+            project_id,
+            display_name,
+            normalized_game_name,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO platform_identities
+          (id, project_id, participant_id, platform, stable_platform_id, display_name, linked_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            identity_id,
+            project_id,
+            participant_id,
+            platform,
+            stable_platform_id,
+            display_name,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.registered', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            participant_event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "displayName": display_name,
+                "normalizedGameName": normalized_game_name,
+                "source": platform
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'identity.linked', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            identity_event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "identityId": identity_id,
+                "platform": platform,
+                "stablePlatformId": stable_platform_id,
+                "displayName": display_name
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    let participant = find_participant_by_id(&connection, &participant_id)?.ok_or_else(|| {
+        StorageError::NotFound(format!(
+            "participant {participant_id} after identity insert"
+        ))
+    })?;
+
+    Ok(RequestIdentityLinkSummary {
+        status: "createdAndLinked".to_string(),
+        participant: Some(participant),
+        request: None,
+        identity_id: Some(identity_id),
+        event_ids: vec![participant_event_id, identity_event_id],
+    })
+}
+
+pub fn list_identity_link_requests(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<IdentityLinkRequestSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    query_pending_identity_link_request_summaries(&connection, project_id)
+}
+
+pub fn resolve_identity_link_request(
+    path: &Path,
+    project_id: &str,
+    request_id: &str,
+    decision: &str,
+) -> StorageResult<ResolveIdentityLinkRequestSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let decision = validate_identity_link_decision(decision)?;
+    let request = find_identity_link_request_by_id(&connection, request_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("identity link request {request_id}")))?;
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+
+    if request.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "identity link request does not belong to project".to_string(),
+        ));
+    }
+
+    let participant = find_participant_by_id(&connection, &request.participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {}", request.participant_id)))?;
+
+    if request.status != "pending" {
+        return Ok(ResolveIdentityLinkRequestSummary {
+            status: "alreadyResolved".to_string(),
+            participant,
+            request,
+            identity_id: None,
+            event_id: None,
+        });
+    }
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let identity_id = if decision == "approve" {
+        Some(format!("identity_{}", uuid::Uuid::new_v4()))
+    } else {
+        None
+    };
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    if let Some(identity_id) = &identity_id {
+        transaction.execute(
+            "INSERT INTO platform_identities
+              (id, project_id, participant_id, platform, stable_platform_id, display_name, linked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                identity_id,
+                project_id,
+                request.participant_id,
+                request.platform,
+                request.stable_platform_id,
+                request.display_name,
+                now
+            ],
+        )?;
+    }
+
+    let next_status = if decision == "approve" {
+        "approved"
+    } else {
+        "rejected"
+    };
+    transaction.execute(
+        "UPDATE identity_link_requests
+         SET status = ?1, resolved_at = ?2
+         WHERE id = ?3 AND project_id = ?4",
+        params![next_status, now, request_id, project_id],
+    )?;
+
+    let event_type = if decision == "approve" {
+        "identity.link.approved"
+    } else {
+        "identity.link.rejected"
+    };
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            event_type,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "requestId": request.id,
+                "participantId": request.participant_id,
+                "identityId": identity_id,
+                "platform": request.platform,
+                "stablePlatformId": request.stable_platform_id,
+                "displayName": request.display_name,
+                "decision": decision
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    let resolved_request =
+        find_identity_link_request_by_id(&connection, request_id)?.ok_or_else(|| {
+            StorageError::NotFound(format!("identity link request {request_id} after resolve"))
+        })?;
+    let participant =
+        find_participant_by_id(&connection, &request.participant_id)?.ok_or_else(|| {
+            StorageError::NotFound(format!(
+                "participant {} after resolve",
+                request.participant_id
+            ))
+        })?;
+
+    Ok(ResolveIdentityLinkRequestSummary {
+        status: next_status.to_string(),
+        participant,
+        request: resolved_request,
+        identity_id,
+        event_id: Some(event_id),
+    })
+}
+
+pub fn update_participant_status(
+    path: &Path,
+    project_id: &str,
+    participant_id: &str,
+    next_status: &str,
+) -> StorageResult<UpdateParticipantStatusSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let next_status = validate_participant_status(next_status)?;
+    let participant = find_participant_by_id(&connection, participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_id}")))?;
+
+    if participant.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "participant does not belong to project".to_string(),
+        ));
+    }
+
+    if participant.status == next_status {
+        return Ok(UpdateParticipantStatusSummary {
+            status: "unchanged".to_string(),
+            previous_status: participant.status.clone(),
+            participant,
+            event_id: None,
+        });
+    }
+
+    let previous_status = participant.status;
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE participants SET status = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
+        params![next_status, now, participant_id, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.status.changed', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "displayName": participant.display_name,
+                "previousStatus": previous_status,
+                "nextStatus": next_status
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    let updated = find_participant_by_id(&connection, participant_id)?.ok_or_else(|| {
+        StorageError::NotFound(format!("participant {participant_id} after status update"))
+    })?;
+
+    Ok(UpdateParticipantStatusSummary {
+        status: "updated".to_string(),
+        participant: updated,
+        previous_status,
+        event_id: Some(event_id),
+    })
+}
+
+pub fn rename_participant(
+    path: &Path,
+    project_id: &str,
+    participant_id: &str,
+    display_name: &str,
+) -> StorageResult<RenameParticipantSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let next_display_name = display_name.trim();
+    let participant = find_participant_by_id(&connection, participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_id}")))?;
+
+    if participant.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "participant does not belong to project".to_string(),
+        ));
+    }
+
+    let normalization_settings = project_normalization_settings(&connection, project_id)?;
+    let next_normalized_game_name = normalize_game_name(display_name, &normalization_settings)?;
+
+    if participant.display_name == next_display_name
+        && participant.normalized_game_name == next_normalized_game_name
+    {
+        return Ok(RenameParticipantSummary {
+            status: "unchanged".to_string(),
+            participant,
+            previous_display_name: None,
+            previous_normalized_game_name: None,
+            event_id: None,
+        });
+    }
+
+    if let Some(existing) =
+        find_participant_by_normalized_name(&connection, project_id, &next_normalized_game_name)?
+    {
+        if existing.id != participant_id {
+            return Ok(RenameParticipantSummary {
+                status: "duplicate".to_string(),
+                participant: existing,
+                previous_display_name: None,
+                previous_normalized_game_name: None,
+                event_id: None,
+            });
+        }
+    }
+
+    let previous_display_name = participant.display_name;
+    let previous_normalized_game_name = participant.normalized_game_name;
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE participants
+         SET display_name = ?1, normalized_game_name = ?2, updated_at = ?3
+         WHERE id = ?4 AND project_id = ?5",
+        params![
+            next_display_name,
+            next_normalized_game_name,
+            now,
+            participant_id,
+            project_id
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.display_name.changed', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "previousDisplayName": previous_display_name,
+                "nextDisplayName": next_display_name,
+                "previousNormalizedGameName": previous_normalized_game_name,
+                "nextNormalizedGameName": next_normalized_game_name
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    let updated = find_participant_by_id(&connection, participant_id)?.ok_or_else(|| {
+        StorageError::NotFound(format!("participant {participant_id} after rename"))
+    })?;
+
+    Ok(RenameParticipantSummary {
+        status: "updated".to_string(),
+        participant: updated,
+        previous_display_name: Some(previous_display_name),
+        previous_normalized_game_name: Some(previous_normalized_game_name),
+        event_id: Some(event_id),
+    })
+}
+
+pub fn delete_or_archive_participant(
+    path: &Path,
+    project_id: &str,
+    participant_id: &str,
+) -> StorageResult<DeleteParticipantSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let participant = find_participant_by_id(&connection, participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_id}")))?;
+
+    if participant.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "participant does not belong to project".to_string(),
+        ));
+    }
+
+    let related_activity_count = participant_related_activity_count(&connection, participant_id)?;
+    if related_activity_count > 0 && participant.status == "archived" {
+        return Ok(DeleteParticipantSummary {
+            status: "alreadyArchived".to_string(),
+            participant: Some(participant),
+            event_id: None,
+            related_activity_count,
+        });
+    }
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    if related_activity_count > 0 {
+        transaction.execute(
+            "UPDATE participants SET status = 'archived', updated_at = ?1 WHERE id = ?2 AND project_id = ?3",
+            params![now, participant_id, project_id],
+        )?;
+
+        transaction.execute(
+            "INSERT INTO domain_events
+              (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+             VALUES (?1, 'participant.archived_for_deletion', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                event_id,
+                project_id,
+                actor_id,
+                installation_id,
+                now,
+                json_string(json!({
+                    "participantId": participant_id,
+                    "displayName": participant.display_name,
+                    "previousStatus": participant.status,
+                    "nextStatus": "archived",
+                    "relatedActivityCount": related_activity_count
+                }))?
+            ],
+        )?;
+
+        transaction.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![now, project_id],
+        )?;
+        transaction.commit()?;
+
+        let archived = find_participant_by_id(&connection, participant_id)?.ok_or_else(|| {
+            StorageError::NotFound(format!("participant {participant_id} after archive"))
+        })?;
+
+        return Ok(DeleteParticipantSummary {
+            status: "archived".to_string(),
+            participant: Some(archived),
+            event_id: Some(event_id),
+            related_activity_count,
+        });
+    }
+
+    transaction.execute(
+        "DELETE FROM participants WHERE id = ?1 AND project_id = ?2",
+        params![participant_id, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.deleted', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "displayName": participant.display_name,
+                "relatedActivityCountBeforeDelete": related_activity_count
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    Ok(DeleteParticipantSummary {
+        status: "deleted".to_string(),
+        participant: None,
+        event_id: Some(event_id),
+        related_activity_count,
+    })
+}
+
+pub fn export_project_to_directory(
+    path: &Path,
+    export_dir: &Path,
+    project_id: &str,
+) -> StorageResult<ExportSummary> {
+    let connection = open_initialized_connection(path)?;
+    let export = build_project_export(&connection, project_id)?;
+    fs::create_dir_all(export_dir)?;
+
+    let file_name = format!(
+        "{}-{}-{}.poolaupot.json",
+        sanitize_file_name(&export.project.name),
+        export.project.id,
+        sanitize_file_name(&export.exported_at)
+    );
+    let export_path = export_dir.join(file_name);
+    let payload = serde_json::to_vec_pretty(&export)?;
+    fs::write(&export_path, &payload)?;
+
+    Ok(ExportSummary {
+        project_id: export.project.id,
+        project_name: export.project.name,
+        path: export_path.display().to_string(),
+        bytes: payload.len() as u64,
+        participant_count: export.participants.len(),
+        event_count: export.domain_events.len(),
+        exported_at: export.exported_at,
+    })
+}
+
+pub fn list_project_exports(export_dir: &Path) -> StorageResult<Vec<LocalExportSummary>> {
+    list_exports_with_suffix(export_dir, ".poolaupot.json")
+}
+
+fn list_exports_with_suffix(
+    export_dir: &Path,
+    suffix: &str,
+) -> StorageResult<Vec<LocalExportSummary>> {
+    fs::create_dir_all(export_dir)?;
+    let mut exports = Vec::new();
+
+    for entry in fs::read_dir(export_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if !path.is_file() {
+            continue;
+        }
+
+        let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+
+        if !file_name.ends_with(suffix) {
+            continue;
+        }
+
+        exports.push(LocalExportSummary {
+            file_name: file_name.to_string(),
+            path: path.display().to_string(),
+            bytes: entry.metadata()?.len(),
+        });
+    }
+
+    exports.sort_by(|left, right| right.file_name.cmp(&left.file_name));
+    Ok(exports)
+}
+
+pub fn import_project_export_from_directory(
+    path: &Path,
+    export_dir: &Path,
+    file_name: &str,
+) -> StorageResult<ImportSummary> {
+    let export_path = safe_export_path(export_dir, file_name)?;
+    let payload = fs::read_to_string(export_path)?;
+    let export: ProjectExport = serde_json::from_str(&payload)?;
+    validate_project_export(&export)?;
+
+    let mut connection = open_initialized_connection(path)?;
+
+    if project_exists(&connection, &export.project.id)? {
+        return Ok(ImportSummary {
+            project_id: export.project.id,
+            project_name: export.project.name,
+            status: "alreadyPresent".to_string(),
+            participant_count: export.participants.len(),
+            event_count: export.domain_events.len(),
+        });
+    }
+
+    let participant_count = export.participants.len();
+    let event_count = export.domain_events.len();
+    let transaction = connection.transaction()?;
+    insert_project_export(&transaction, &export)?;
+    transaction.commit()?;
+
+    Ok(ImportSummary {
+        project_id: export.project.id,
+        project_name: export.project.name,
+        status: "imported".to_string(),
+        participant_count,
+        event_count,
+    })
+}
+
+pub fn seed_sample_project(path: &Path) -> StorageResult<SeedSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let transaction = connection.transaction()?;
+    let now = "2026-08-15T01:00:00.000Z";
+    let project_id = "project_poolaupot";
+    let season_id = "season_ygo_2026";
+    let installation_id = "install_local";
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO projects
+          (id, name, local_state, sync_mode, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, 'active', 'manual', ?3, ?4, ?4)",
+        params![
+            project_id,
+            "PoolAuPot",
+            json_string(json!({
+                "projectType": "leaderboard",
+                "sources": ["manual", "csv", "twitch", "youtube"],
+                "localFirst": true,
+                "leaderboard": default_leaderboard_settings()
+            }))?,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO seasons
+          (id, project_id, name, status, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?5)",
+        params![
+            season_id,
+            project_id,
+            "Championnat ouvert Yu-Gi-Oh! 2026",
+            json_string(json!({
+                "registration": "open",
+                "joinCommand": "!join",
+                "leaveCommand": "!leave"
+            }))?,
+            now
+        ],
+    )?;
+
+    let participants = [
+        (
+            "participant_dragonygo",
+            "DragonYGO",
+            "dragonygo",
+            "active",
+            "twitch",
+            "tw_dragon",
+        ),
+        (
+            "participant_mistral",
+            "Mistral",
+            "mistral",
+            "active",
+            "youtube",
+            "yt_mistral",
+        ),
+        (
+            "participant_nova",
+            "Nova",
+            "nova",
+            "active",
+            "twitch",
+            "tw_nova",
+        ),
+        (
+            "participant_rook",
+            "Rook",
+            "rook",
+            "active",
+            "manual",
+            "manual_rook",
+        ),
+        (
+            "participant_iris",
+            "Iris",
+            "iris",
+            "active",
+            "csv",
+            "csv_iris",
+        ),
+        (
+            "participant_vega",
+            "Vega",
+            "vega",
+            "banned",
+            "twitch",
+            "tw_vega",
+        ),
+        (
+            "participant_orion",
+            "Orion",
+            "orion",
+            "active",
+            "youtube",
+            "yt_orion",
+        ),
+        (
+            "participant_lumen",
+            "Lumen",
+            "lumen",
+            "active",
+            "manual",
+            "manual_lumen",
+        ),
+    ];
+
+    for (participant_id, display_name, normalized, status, platform, platform_id) in participants {
+        transaction.execute(
+            "INSERT OR IGNORE INTO participants
+              (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![
+                participant_id,
+                project_id,
+                display_name,
+                normalized,
+                status,
+                now
+            ],
+        )?;
+
+        transaction.execute(
+            "INSERT OR IGNORE INTO platform_identities
+              (id, project_id, participant_id, platform, stable_platform_id, display_name, linked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                format!("identity_{platform_id}"),
+                project_id,
+                participant_id,
+                platform,
+                platform_id,
+                display_name,
+                now
+            ],
+        )?;
+    }
+
+    let seeded_matches = [
+        (
+            "match_001",
+            "participant_dragonygo",
+            "participant_rook",
+            Some("participant_dragonygo"),
+            "win",
+            None::<&str>,
+            "completed",
+            "2026-08-15T01:10:00.000Z",
+        ),
+        (
+            "match_002",
+            "participant_mistral",
+            "participant_iris",
+            None,
+            "pending",
+            None::<&str>,
+            "pending",
+            "2026-08-15T01:18:00.000Z",
+        ),
+        (
+            "match_003",
+            "participant_nova",
+            "participant_orion",
+            Some("participant_orion"),
+            "win",
+            None::<&str>,
+            "completed",
+            "2026-08-15T01:26:00.000Z",
+        ),
+    ];
+
+    for (
+        match_id,
+        participant_a_id,
+        participant_b_id,
+        winner_id,
+        result_type,
+        forfeit_participant_id,
+        status,
+        created_at,
+    ) in seeded_matches
+    {
+        transaction.execute(
+            "INSERT OR IGNORE INTO matches
+              (id, project_id, season_id, participant_a_id, participant_b_id, winner_id, result_type, forfeit_participant_id, status, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'seed', ?10, ?10)",
+            params![
+                match_id,
+                project_id,
+                season_id,
+                participant_a_id,
+                participant_b_id,
+                winner_id,
+                result_type,
+                forfeit_participant_id,
+                status,
+                created_at
+            ],
+        )?;
+    }
+
+    let seeded_automation_rules = [
+        (
+            "chat-join-overlay",
+            "Overlay join chat",
+            true,
+            "participation.joined",
+            json!([
+                {
+                    "id": "set-last-participant",
+                    "kind": "variable.set",
+                    "variableName": "lastParticipant",
+                    "value": "{{participant.displayName}}"
+                },
+                {
+                    "id": "show-chat",
+                    "kind": "obs.source.show",
+                    "sceneName": "Stream principal",
+                    "sourceName": "Chat"
+                },
+                {
+                    "id": "ding",
+                    "kind": "media.play",
+                    "mediaId": "ding",
+                    "motion": "subtle"
+                }
+            ]),
+        ),
+        (
+            "draw-reveal",
+            "Révélation tirage",
+            true,
+            "draw.completed",
+            json!([
+                {
+                    "id": "switch-draw-scene",
+                    "kind": "obs.scene.switch",
+                    "sceneName": "Tirage live"
+                },
+                {
+                    "id": "set-draw-seed",
+                    "kind": "variable.set",
+                    "variableName": "drawSeed",
+                    "value": "{{draw.seed}}"
+                }
+            ]),
+        ),
+        (
+            "match-result-lower-third",
+            "Lower third résultat",
+            true,
+            "match.result.recorded",
+            json!([
+                {
+                    "id": "set-winner-name",
+                    "kind": "variable.set",
+                    "variableName": "winnerName",
+                    "value": "{{match.winner}}"
+                },
+                {
+                    "id": "wait-short",
+                    "kind": "wait",
+                    "durationMs": 2500
+                }
+            ]),
+        ),
+        (
+            "loop-a",
+            "Boucle A",
+            false,
+            "manual",
+            json!([
+                {
+                    "id": "run-loop-b",
+                    "kind": "automation.run",
+                    "ruleId": "loop-b"
+                }
+            ]),
+        ),
+        (
+            "loop-b",
+            "Boucle B",
+            false,
+            "manual",
+            json!([
+                {
+                    "id": "run-loop-a",
+                    "kind": "automation.run",
+                    "ruleId": "loop-a"
+                }
+            ]),
+        ),
+    ];
+
+    for (rule_id, label, enabled, trigger, actions) in seeded_automation_rules {
+        transaction.execute(
+            "INSERT OR IGNORE INTO automation_rules
+              (id, project_id, label, enabled, trigger, actions_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                rule_id,
+                project_id,
+                label,
+                if enabled { 1_i64 } else { 0_i64 },
+                trigger,
+                json_string(actions)?,
+                now
+            ],
+        )?;
+    }
+
+    let event_payload = json_string(json!({ "name": "PoolAuPot", "seeded": true }))?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'project.created', ?2, 'user_creator', ?3, ?4, ?5)",
+        params![
+            "event_seed_project_created",
+            project_id,
+            installation_id,
+            "2026-08-15T00:55:00.000Z",
+            event_payload
+        ],
+    )?;
+
+    let season_payload = json_string(json!({ "name": "Championnat ouvert Yu-Gi-Oh! 2026" }))?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'season.created', ?2, ?3, 'user_creator', ?4, ?5, ?6)",
+        params![
+            "event_seed_season_created",
+            project_id,
+            season_id,
+            installation_id,
+            "2026-08-15T00:56:00.000Z",
+            season_payload
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    let connection = open_initialized_connection(path)?;
+    Ok(SeedSummary {
+        project_id: project_id.to_string(),
+        season_id: season_id.to_string(),
+        participant_count: count_rows(&connection, "participants")?,
+        event_count: count_rows(&connection, "domain_events")?,
+    })
+}
+
+fn open_initialized_connection(path: &Path) -> StorageResult<Connection> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut connection = Connection::open(path)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.execute_batch(
+        "
+        PRAGMA foreign_keys = ON;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
+        ",
+    )?;
+    apply_migrations(&mut connection)?;
+    Ok(connection)
+}
+
+fn apply_migrations(connection: &mut Connection) -> StorageResult<()> {
+    let transaction = connection.transaction()?;
+
+    for migration in MIGRATIONS {
+        let already_applied: Option<i64> = transaction
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = ?1",
+                params![migration.version],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if already_applied.is_some() {
+            continue;
+        }
+
+        transaction.execute_batch(migration.sql)?;
+        transaction.execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",
+            params![migration.version, migration.name],
+        )?;
+    }
+
+    transaction.commit()?;
+    Ok(())
+}
+
+fn collect_health(path: &Path, connection: &Connection) -> StorageResult<DatabaseHealth> {
+    let schema_version = connection.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    let journal_mode = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+
+    Ok(DatabaseHealth {
+        path: path.display().to_string(),
+        schema_version,
+        latest_schema_version: LATEST_SCHEMA_VERSION,
+        journal_mode,
+        project_count: count_rows(connection, "projects")?,
+        season_count: count_rows(connection, "seasons")?,
+        participant_count: count_rows(connection, "participants")?,
+        event_count: count_rows(connection, "domain_events")?,
+    })
+}
+
+fn build_project_export(connection: &Connection, project_id: &str) -> StorageResult<ProjectExport> {
+    let project = query_project_record(connection, project_id)?;
+    let exported_at = current_timestamp(connection)?;
+    let schema_version = connection.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+
+    Ok(ProjectExport {
+        format: "poolaupot.project.export".to_string(),
+        format_version: 1,
+        exported_at,
+        app: "PoolAuPot".to_string(),
+        schema_version,
+        contains_secrets: false,
+        redactions: vec![
+            "oauth_tokens".to_string(),
+            "obs_credentials".to_string(),
+            "streamerbot_credentials".to_string(),
+            "mixitup_credentials".to_string(),
+            "local_logs".to_string(),
+        ],
+        seasons: query_seasons(connection, project_id)?,
+        participants: query_participants(connection, project_id)?,
+        platform_identities: query_platform_identities(connection, project_id)?,
+        identity_link_requests: query_identity_link_request_records(connection, project_id)?,
+        participation_queues: query_participation_queues(connection, project_id)?,
+        queue_entries: query_queue_entries(connection, project_id)?,
+        matches: query_matches(connection, project_id)?,
+        automation_rules: query_automation_rule_records(connection, project_id)?,
+        domain_events: query_domain_events(connection, project_id)?,
+        snapshots: query_snapshots(connection, project_id)?,
+        project,
+    })
+}
+
+fn validate_project_export(export: &ProjectExport) -> StorageResult<()> {
+    if export.format != "poolaupot.project.export" {
+        return Err(StorageError::InvalidExport(format!(
+            "unsupported format {}",
+            export.format
+        )));
+    }
+
+    if export.format_version != 1 {
+        return Err(StorageError::InvalidExport(format!(
+            "unsupported format version {}",
+            export.format_version
+        )));
+    }
+
+    if export.schema_version > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::InvalidExport(format!(
+            "export schema {} is newer than local schema {}",
+            export.schema_version, LATEST_SCHEMA_VERSION
+        )));
+    }
+
+    if export.contains_secrets {
+        return Err(StorageError::InvalidExport(
+            "exports containing secrets are refused".to_string(),
+        ));
+    }
+
+    validate_project_references(export)?;
+    Ok(())
+}
+
+fn validate_official_draw_audit_export(export: &OfficialDrawAuditExport) -> StorageResult<()> {
+    if export.format != "poolaupot.official-draw-audit.export" {
+        return Err(StorageError::InvalidExport(format!(
+            "unsupported draw audit export format {}",
+            export.format
+        )));
+    }
+
+    if export.format_version != 1 {
+        return Err(StorageError::InvalidExport(format!(
+            "unsupported draw audit export version {}",
+            export.format_version
+        )));
+    }
+
+    if export.contains_secrets {
+        return Err(StorageError::InvalidExport(
+            "draw audit exports containing secrets are refused".to_string(),
+        ));
+    }
+
+    if export.selected_count != export.selected_participant_ids.len() {
+        return Err(StorageError::InvalidExport(
+            "draw audit export selected count does not match selected participant ids".to_string(),
+        ));
+    }
+
+    let audit_selected_participant_ids = selected_participant_ids_from_audit(&export.audit);
+    if audit_selected_participant_ids != export.selected_participant_ids {
+        return Err(StorageError::InvalidExport(
+            "draw audit export selection does not match audit payload".to_string(),
+        ));
+    }
+
+    if export.seed.is_none()
+        || export
+            .audit
+            .get("seed")
+            .and_then(serde_json::Value::as_str)
+            .is_none()
+    {
+        return Err(StorageError::InvalidExport(
+            "draw audit export must include a seed".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_project_references(export: &ProjectExport) -> StorageResult<()> {
+    let project_id = &export.project.id;
+
+    if export
+        .seasons
+        .iter()
+        .any(|season| season.project_id != *project_id)
+        || export
+            .participants
+            .iter()
+            .any(|participant| participant.project_id != *project_id)
+        || export
+            .platform_identities
+            .iter()
+            .any(|identity| identity.project_id != *project_id)
+        || export
+            .identity_link_requests
+            .iter()
+            .any(|request| request.project_id != *project_id)
+        || export
+            .participation_queues
+            .iter()
+            .any(|queue| queue.project_id != *project_id)
+        || export
+            .matches
+            .iter()
+            .any(|match_record| match_record.project_id != *project_id)
+        || export
+            .automation_rules
+            .iter()
+            .any(|rule| rule.project_id != *project_id)
+        || export
+            .domain_events
+            .iter()
+            .any(|event| event.project_id != *project_id)
+        || export
+            .snapshots
+            .iter()
+            .any(|snapshot| snapshot.project_id != *project_id)
+    {
+        return Err(StorageError::InvalidExport(
+            "one or more records reference another project".to_string(),
+        ));
+    }
+
+    let season_ids: BTreeSet<&str> = export
+        .seasons
+        .iter()
+        .map(|season| season.id.as_str())
+        .collect();
+    let participant_ids: BTreeSet<&str> = export
+        .participants
+        .iter()
+        .map(|participant| participant.id.as_str())
+        .collect();
+
+    for match_record in &export.matches {
+        if let Some(season_id) = &match_record.season_id {
+            if !season_ids.contains(season_id.as_str()) {
+                return Err(StorageError::InvalidExport(
+                    "match references an unknown season".to_string(),
+                ));
+            }
+        }
+
+        if !participant_ids.contains(match_record.participant_a_id.as_str())
+            || !participant_ids.contains(match_record.participant_b_id.as_str())
+        {
+            return Err(StorageError::InvalidExport(
+                "match references an unknown participant".to_string(),
+            ));
+        }
+
+        if match_record.participant_a_id == match_record.participant_b_id {
+            return Err(StorageError::InvalidExport(
+                "match cannot use the same participant twice".to_string(),
+            ));
+        }
+
+        if let Some(winner_id) = &match_record.winner_id {
+            if winner_id != &match_record.participant_a_id
+                && winner_id != &match_record.participant_b_id
+            {
+                return Err(StorageError::InvalidExport(
+                    "match winner must be one of match participants".to_string(),
+                ));
+            }
+        }
+
+        if let Some(forfeit_participant_id) = &match_record.forfeit_participant_id {
+            if forfeit_participant_id != &match_record.participant_a_id
+                && forfeit_participant_id != &match_record.participant_b_id
+            {
+                return Err(StorageError::InvalidExport(
+                    "match forfeit participant must be one of match participants".to_string(),
+                ));
+            }
+        }
+
+        if !matches!(
+            match_record.status.as_str(),
+            "pending" | "completed" | "voided"
+        ) {
+            return Err(StorageError::InvalidExport(format!(
+                "unsupported match status {}",
+                match_record.status
+            )));
+        }
+
+        match normalized_match_record_result_type(match_record).as_str() {
+            "pending" => {
+                if match_record.status != "pending"
+                    || match_record.winner_id.is_some()
+                    || match_record.forfeit_participant_id.is_some()
+                {
+                    return Err(StorageError::InvalidExport(
+                        "pending matches cannot include result values".to_string(),
+                    ));
+                }
+            }
+            "win" => {
+                if match_record.status != "completed" || match_record.winner_id.is_none() {
+                    return Err(StorageError::InvalidExport(
+                        "win matches must be completed with a winner".to_string(),
+                    ));
+                }
+            }
+            "draw" => {
+                if match_record.status != "completed"
+                    || match_record.winner_id.is_some()
+                    || match_record.forfeit_participant_id.is_some()
+                {
+                    return Err(StorageError::InvalidExport(
+                        "draw matches must be completed without winner or forfeit participant"
+                            .to_string(),
+                    ));
+                }
+            }
+            "forfeit" => {
+                if match_record.status != "completed"
+                    || match_record.winner_id.is_none()
+                    || match_record.forfeit_participant_id.is_none()
+                    || match_record.winner_id == match_record.forfeit_participant_id
+                {
+                    return Err(StorageError::InvalidExport(
+                        "forfeit matches must be completed with distinct winner and forfeiting participant"
+                            .to_string(),
+                    ));
+                }
+            }
+            "voided" => {
+                if match_record.status != "voided"
+                    || match_record.winner_id.is_some()
+                    || match_record.forfeit_participant_id.is_some()
+                {
+                    return Err(StorageError::InvalidExport(
+                        "voided matches cannot include result values".to_string(),
+                    ));
+                }
+            }
+            other => {
+                return Err(StorageError::InvalidExport(format!(
+                    "unsupported match result type {other}"
+                )));
+            }
+        }
+    }
+
+    validate_automation_rule_configs(
+        export
+            .automation_rules
+            .iter()
+            .map(AutomationRuleConfig::from)
+            .collect(),
+    )?;
+
+    Ok(())
+}
+
+fn insert_project_export(
+    transaction: &rusqlite::Transaction<'_>,
+    export: &ProjectExport,
+) -> StorageResult<()> {
+    let installation_ids: BTreeSet<&str> = export
+        .domain_events
+        .iter()
+        .map(|event| event.installation_id.as_str())
+        .chain(
+            export
+                .identity_link_requests
+                .iter()
+                .map(|request| request.installation_id.as_str()),
+        )
+        .chain(
+            export
+                .snapshots
+                .iter()
+                .map(|snapshot| snapshot.installation_id.as_str()),
+        )
+        .collect();
+
+    for installation_id in installation_ids {
+        transaction.execute(
+            "INSERT INTO installations (id, label, created_at, last_seen_at)
+             VALUES (?1, ?1, ?2, ?2)
+             ON CONFLICT(id) DO NOTHING",
+            params![installation_id, export.exported_at],
+        )?;
+    }
+
+    transaction.execute(
+        "INSERT INTO projects
+          (id, name, local_state, sync_mode, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            export.project.id,
+            export.project.name,
+            export.project.local_state,
+            export.project.sync_mode,
+            json_string(export.project.configuration.clone())?,
+            export.project.created_at,
+            export.project.updated_at
+        ],
+    )?;
+
+    for season in &export.seasons {
+        transaction.execute(
+            "INSERT INTO seasons
+              (id, project_id, name, status, starts_at, ends_at, configuration_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                season.id,
+                season.project_id,
+                season.name,
+                season.status,
+                season.starts_at,
+                season.ends_at,
+                json_string(season.configuration.clone())?,
+                season.created_at,
+                season.updated_at
+            ],
+        )?;
+    }
+
+    for participant in &export.participants {
+        transaction.execute(
+            "INSERT INTO participants
+              (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                participant.id,
+                participant.project_id,
+                participant.display_name,
+                participant.normalized_game_name,
+                participant.status,
+                participant.created_at,
+                participant.updated_at
+            ],
+        )?;
+    }
+
+    for identity in &export.platform_identities {
+        transaction.execute(
+            "INSERT INTO platform_identities
+              (id, project_id, participant_id, platform, stable_platform_id, display_name, linked_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                identity.id,
+                identity.project_id,
+                identity.participant_id,
+                identity.platform,
+                identity.stable_platform_id,
+                identity.display_name,
+                identity.linked_at,
+                identity.revoked_at
+            ],
+        )?;
+    }
+
+    for request in &export.identity_link_requests {
+        transaction.execute(
+            "INSERT INTO identity_link_requests
+              (id, project_id, participant_id, platform, stable_platform_id, display_name, normalized_game_name, status, requested_at, resolved_at, actor_id, installation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                request.id,
+                request.project_id,
+                request.participant_id,
+                request.platform,
+                request.stable_platform_id,
+                request.display_name,
+                request.normalized_game_name,
+                request.status,
+                request.requested_at,
+                request.resolved_at,
+                request.actor_id,
+                request.installation_id
+            ],
+        )?;
+    }
+
+    for queue in &export.participation_queues {
+        transaction.execute(
+            "INSERT INTO participation_queues
+              (id, project_id, season_id, label, state, snapshot_json, opened_at, closed_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                queue.id,
+                queue.project_id,
+                queue.season_id,
+                queue.label,
+                queue.state,
+                optional_json_string(&queue.snapshot)?,
+                queue.opened_at,
+                queue.closed_at,
+                queue.created_at,
+                queue.updated_at
+            ],
+        )?;
+    }
+
+    for entry in &export.queue_entries {
+        transaction.execute(
+            "INSERT INTO queue_entries
+              (id, queue_id, participant_id, state, joined_at, left_at, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                entry.id,
+                entry.queue_id,
+                entry.participant_id,
+                entry.state,
+                entry.joined_at,
+                entry.left_at,
+                entry.source
+            ],
+        )?;
+    }
+
+    for match_record in &export.matches {
+        transaction.execute(
+            "INSERT INTO matches
+              (id, project_id, season_id, participant_a_id, participant_b_id, winner_id, result_type, forfeit_participant_id, status, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                match_record.id,
+                match_record.project_id,
+                match_record.season_id,
+                match_record.participant_a_id,
+                match_record.participant_b_id,
+                match_record.winner_id,
+                normalized_match_record_result_type(match_record),
+                match_record.forfeit_participant_id,
+                match_record.status,
+                match_record.source,
+                match_record.created_at,
+                match_record.updated_at
+            ],
+        )?;
+    }
+
+    for rule in &export.automation_rules {
+        transaction.execute(
+            "INSERT INTO automation_rules
+              (id, project_id, label, enabled, trigger, actions_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rule.id,
+                rule.project_id,
+                rule.label,
+                if rule.enabled { 1_i64 } else { 0_i64 },
+                rule.trigger,
+                json_string(serde_json::Value::Array(rule.actions.clone()))?,
+                rule.created_at,
+                rule.updated_at
+            ],
+        )?;
+    }
+
+    for event in &export.domain_events {
+        transaction.execute(
+            "INSERT INTO domain_events
+              (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json, sync_state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.id,
+                event.event_type,
+                event.project_id,
+                event.season_id,
+                event.actor_id,
+                event.installation_id,
+                event.occurred_at,
+                json_string(event.payload.clone())?,
+                event.sync_state,
+                event.created_at
+            ],
+        )?;
+    }
+
+    for snapshot in &export.snapshots {
+        transaction.execute(
+            "INSERT INTO snapshots
+              (id, project_id, season_id, reason, payload_json, created_at, actor_id, installation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                snapshot.id,
+                snapshot.project_id,
+                snapshot.season_id,
+                snapshot.reason,
+                json_string(snapshot.payload.clone())?,
+                snapshot.created_at,
+                snapshot.actor_id,
+                snapshot.installation_id
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn project_exists(connection: &Connection, project_id: &str) -> StorageResult<bool> {
+    let existing: Option<String> = connection
+        .query_row(
+            "SELECT id FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(existing.is_some())
+}
+
+fn upsert_local_installation(
+    transaction: &rusqlite::Transaction<'_>,
+    now: &str,
+) -> StorageResult<()> {
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES ('install_local', 'Installation locale', ?1, ?1)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![now],
+    )?;
+    Ok(())
+}
+
+fn find_primary_season_id(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Option<String>> {
+    connection
+        .query_row(
+            "
+            SELECT id
+            FROM seasons
+            WHERE project_id = ?1
+            ORDER BY
+              CASE status WHEN 'active' THEN 0 ELSE 1 END,
+              created_at DESC
+            LIMIT 1
+            ",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn find_open_participation_queue(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Option<(String, String)>> {
+    connection
+        .query_row(
+            "
+            SELECT id, season_id
+            FROM participation_queues
+            WHERE project_id = ?1 AND state = 'open'
+            ORDER BY opened_at DESC, created_at DESC
+            LIMIT 1
+            ",
+            params![project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn find_or_create_open_participation_queue(
+    connection: &Connection,
+    project_id: &str,
+    now: &str,
+) -> StorageResult<(String, String)> {
+    if let Some(queue) = find_open_participation_queue(connection, project_id)? {
+        return Ok(queue);
+    }
+
+    let season_id = find_primary_season_id(connection, project_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("active season for project {project_id}")))?;
+    let queue_id = format!("queue_{}", uuid::Uuid::new_v4());
+
+    connection.execute(
+        "INSERT INTO participation_queues
+          (id, project_id, season_id, label, state, snapshot_json, opened_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'File chat', 'open', ?4, ?5, ?5, ?5)",
+        params![
+            queue_id,
+            project_id,
+            season_id,
+            json_string(json!({
+                "source": "chat.mock",
+                "createdBy": "apply_chat_command"
+            }))?,
+            now
+        ],
+    )?;
+
+    Ok((queue_id, season_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_chat_participant_for_command(
+    transaction: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    platform: &str,
+    stable_platform_id: &str,
+    display_name: &str,
+    game_name: &str,
+    occurred_at: &str,
+    raw_text: &str,
+    message_id: &str,
+) -> StorageResult<ChatParticipantResolution> {
+    if let Some(participant) =
+        find_participant_by_identity(transaction, project_id, platform, stable_platform_id)?
+    {
+        return Ok(ChatParticipantResolution {
+            status: "alreadyRegistered".to_string(),
+            participant: Some(participant),
+            request: None,
+            event_ids: Vec::new(),
+        });
+    }
+
+    if let Some(request) =
+        find_pending_identity_link_request(transaction, project_id, platform, stable_platform_id)?
+    {
+        let participant = find_participant_by_id(transaction, &request.participant_id)?
+            .ok_or_else(|| {
+                StorageError::NotFound(format!("participant {}", request.participant_id))
+            })?;
+
+        return Ok(ChatParticipantResolution {
+            status: "pendingExisting".to_string(),
+            participant: Some(participant),
+            request: Some(request),
+            event_ids: Vec::new(),
+        });
+    }
+
+    let normalization_settings = project_normalization_settings(transaction, project_id)?;
+    let normalized_game_name = normalize_game_name(game_name, &normalization_settings)?;
+
+    if let Some(participant) =
+        find_participant_by_normalized_name(transaction, project_id, &normalized_game_name)?
+    {
+        let request_id = format!("identity_request_{}", uuid::Uuid::new_v4());
+        let event_id = format!("event_{}", uuid::Uuid::new_v4());
+
+        transaction.execute(
+            "INSERT INTO identity_link_requests
+              (id, project_id, participant_id, platform, stable_platform_id, display_name, normalized_game_name, status, requested_at, actor_id, installation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, 'chat_mock', 'install_local')",
+            params![
+                request_id,
+                project_id,
+                participant.id,
+                platform,
+                stable_platform_id,
+                display_name,
+                normalized_game_name,
+                occurred_at
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO domain_events
+              (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+             VALUES (?1, 'identity.link.requested', ?2, 'chat_mock', 'install_local', ?3, ?4)",
+            params![
+                event_id,
+                project_id,
+                occurred_at,
+                json_string(json!({
+                    "requestId": request_id,
+                    "participantId": participant.id.as_str(),
+                    "platform": platform,
+                    "stablePlatformId": stable_platform_id,
+                    "displayName": display_name,
+                    "normalizedGameName": normalized_game_name,
+                    "messageId": message_id,
+                    "rawText": raw_text,
+                    "source": "chat.mock"
+                }))?
+            ],
+        )?;
+
+        let request =
+            find_identity_link_request_by_id(transaction, &request_id)?.ok_or_else(|| {
+                StorageError::NotFound(format!("identity link request {request_id} after insert"))
+            })?;
+
+        return Ok(ChatParticipantResolution {
+            status: "pendingReview".to_string(),
+            participant: Some(participant),
+            request: Some(request),
+            event_ids: vec![event_id],
+        });
+    }
+
+    let participant_id = format!("participant_{}", uuid::Uuid::new_v4());
+    let identity_id = format!("identity_{}", uuid::Uuid::new_v4());
+    let participant_event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let identity_event_id = format!("event_{}", uuid::Uuid::new_v4());
+
+    transaction.execute(
+        "INSERT INTO participants
+          (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+        params![
+            participant_id,
+            project_id,
+            game_name,
+            normalized_game_name,
+            occurred_at
+        ],
+    )?;
+    transaction.execute(
+        "INSERT INTO platform_identities
+          (id, project_id, participant_id, platform, stable_platform_id, display_name, linked_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            identity_id,
+            project_id,
+            participant_id,
+            platform,
+            stable_platform_id,
+            display_name,
+            occurred_at
+        ],
+    )?;
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.registered', ?2, 'chat_mock', 'install_local', ?3, ?4)",
+        params![
+            participant_event_id,
+            project_id,
+            occurred_at,
+            json_string(json!({
+                "participantId": participant_id,
+                "displayName": game_name,
+                "normalizedGameName": normalized_game_name,
+                "platform": platform,
+                "stablePlatformId": stable_platform_id,
+                "messageId": message_id,
+                "rawText": raw_text,
+                "source": "chat.mock"
+            }))?
+        ],
+    )?;
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'identity.linked', ?2, 'chat_mock', 'install_local', ?3, ?4)",
+        params![
+            identity_event_id,
+            project_id,
+            occurred_at,
+            json_string(json!({
+                "participantId": participant_id,
+                "identityId": identity_id,
+                "platform": platform,
+                "stablePlatformId": stable_platform_id,
+                "displayName": display_name,
+                "messageId": message_id,
+                "source": "chat.mock"
+            }))?
+        ],
+    )?;
+
+    let participant = find_participant_by_id(transaction, &participant_id)?.ok_or_else(|| {
+        StorageError::NotFound(format!(
+            "participant {participant_id} after chat identity insert"
+        ))
+    })?;
+
+    Ok(ChatParticipantResolution {
+        status: "createdAndLinked".to_string(),
+        participant: Some(participant),
+        request: None,
+        event_ids: vec![participant_event_id, identity_event_id],
+    })
+}
+
+fn query_pending_identity_link_request_summaries(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<IdentityLinkRequestSummary>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT
+          r.id,
+          r.project_id,
+          r.participant_id,
+          p.display_name,
+          r.platform,
+          r.stable_platform_id,
+          r.display_name,
+          r.normalized_game_name,
+          r.status,
+          r.requested_at,
+          r.resolved_at
+        FROM identity_link_requests r
+        JOIN participants p ON p.id = r.participant_id
+        WHERE r.project_id = ?1 AND r.status = 'pending'
+        ORDER BY r.requested_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], identity_link_request_summary_from_row)?;
+    collect_mapped_rows(rows)
+}
+
+fn find_pending_identity_link_request(
+    connection: &Connection,
+    project_id: &str,
+    platform: &str,
+    stable_platform_id: &str,
+) -> StorageResult<Option<IdentityLinkRequestSummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              r.id,
+              r.project_id,
+              r.participant_id,
+              p.display_name,
+              r.platform,
+              r.stable_platform_id,
+              r.display_name,
+              r.normalized_game_name,
+              r.status,
+              r.requested_at,
+              r.resolved_at
+            FROM identity_link_requests r
+            JOIN participants p ON p.id = r.participant_id
+            WHERE r.project_id = ?1
+              AND r.platform = ?2
+              AND r.stable_platform_id = ?3
+              AND r.status = 'pending'
+            ",
+            params![project_id, platform, stable_platform_id],
+            identity_link_request_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn find_identity_link_request_by_id(
+    connection: &Connection,
+    request_id: &str,
+) -> StorageResult<Option<IdentityLinkRequestSummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              r.id,
+              r.project_id,
+              r.participant_id,
+              p.display_name,
+              r.platform,
+              r.stable_platform_id,
+              r.display_name,
+              r.normalized_game_name,
+              r.status,
+              r.requested_at,
+              r.resolved_at
+            FROM identity_link_requests r
+            JOIN participants p ON p.id = r.participant_id
+            WHERE r.id = ?1
+            ",
+            params![request_id],
+            identity_link_request_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn identity_link_request_summary_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<IdentityLinkRequestSummary> {
+    Ok(IdentityLinkRequestSummary {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        participant_id: row.get(2)?,
+        participant_display_name: row.get(3)?,
+        platform: row.get(4)?,
+        stable_platform_id: row.get(5)?,
+        display_name: row.get(6)?,
+        normalized_game_name: row.get(7)?,
+        status: row.get(8)?,
+        requested_at: row.get(9)?,
+        resolved_at: row.get(10)?,
+    })
+}
+
+struct ParsedCsvParticipantRow {
+    row_number: usize,
+    display_name: String,
+}
+
+fn participant_normalized_names_for_settings(
+    participants: &[ParticipantSummary],
+    settings: &GameNameNormalizationSettings,
+) -> StorageResult<BTreeMap<String, String>> {
+    let mut normalized_names = BTreeMap::new();
+
+    for participant in participants {
+        normalized_names.insert(
+            participant.id.clone(),
+            normalize_game_name(&participant.display_name, settings)?,
+        );
+    }
+
+    Ok(normalized_names)
+}
+
+fn normalization_conflicts(
+    participants: &[ParticipantSummary],
+    normalized_names: &BTreeMap<String, String>,
+) -> Vec<NormalizationConflictSummary> {
+    let mut grouped_participants: BTreeMap<String, Vec<ParticipantSummary>> = BTreeMap::new();
+
+    for participant in participants {
+        if let Some(normalized_name) = normalized_names.get(&participant.id) {
+            grouped_participants
+                .entry(normalized_name.clone())
+                .or_default()
+                .push(participant.clone());
+        }
+    }
+
+    grouped_participants
+        .into_iter()
+        .filter_map(|(normalized_game_name, participants)| {
+            if participants.len() > 1 {
+                Some(NormalizationConflictSummary {
+                    normalized_game_name,
+                    participants,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn query_csv_import_batch_participants(
+    connection: &Connection,
+    project_id: &str,
+    import_batch_id: &str,
+) -> StorageResult<Vec<ParticipantSummary>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT DISTINCT
+          p.id,
+          p.project_id,
+          p.display_name,
+          p.normalized_game_name,
+          p.status,
+          p.created_at,
+          p.updated_at,
+          (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+        FROM domain_events e
+        JOIN participants p ON p.id = json_extract(e.payload_json, '$.participantId')
+        WHERE e.project_id = ?1
+          AND e.event_type = 'participant.registered'
+          AND json_extract(e.payload_json, '$.source') = 'csv'
+          AND json_extract(e.payload_json, '$.importBatchId') = ?2
+        ORDER BY p.created_at ASC, p.display_name ASC
+        ",
+    )?;
+    let rows = statement.query_map(
+        params![project_id, import_batch_id],
+        participant_summary_from_row,
+    )?;
+    collect_mapped_rows(rows)
+}
+
+fn participant_has_csv_rollback_blockers(
+    connection: &Connection,
+    participant_id: &str,
+    import_batch_id: &str,
+) -> StorageResult<bool> {
+    let identity_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM platform_identities WHERE participant_id = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let queue_entry_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM queue_entries WHERE participant_id = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let identity_request_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM identity_link_requests WHERE participant_id = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let snapshot_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM snapshots WHERE json_extract(payload_json, '$.participantId') = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let event_count: i64 = connection.query_row(
+        "
+        SELECT COUNT(*)
+        FROM domain_events
+        WHERE json_extract(payload_json, '$.participantId') = ?1
+          AND NOT (
+            event_type = 'participant.registered'
+            AND json_extract(payload_json, '$.source') = 'csv'
+            AND json_extract(payload_json, '$.importBatchId') = ?2
+          )
+        ",
+        params![participant_id, import_batch_id],
+        |row| row.get(0),
+    )?;
+
+    Ok(
+        identity_count + queue_entry_count + identity_request_count + snapshot_count + event_count
+            > 0,
+    )
+}
+
+fn build_participant_csv_preview(
+    connection: &Connection,
+    project_id: &str,
+    csv_text: &str,
+) -> StorageResult<CsvParticipantPreviewSummary> {
+    let parsed_rows = parse_participant_csv_rows(csv_text)?;
+    let normalization_settings = project_normalization_settings(connection, project_id)?;
+    let mut seen_in_csv = BTreeMap::new();
+    let mut preview_rows = Vec::new();
+    let mut creatable_count = 0;
+    let mut duplicate_count = 0;
+    let mut invalid_count = 0;
+
+    for parsed_row in parsed_rows {
+        let display_name = parsed_row.display_name.trim().to_string();
+        let row = if display_name.is_empty() {
+            CsvParticipantPreviewRow {
+                row_number: parsed_row.row_number,
+                display_name,
+                normalized_game_name: None,
+                status: "invalid".to_string(),
+                reason: Some("missing display name".to_string()),
+                existing_participant: None,
+            }
+        } else if has_unsafe_csv_prefix(&display_name) {
+            CsvParticipantPreviewRow {
+                row_number: parsed_row.row_number,
+                display_name,
+                normalized_game_name: None,
+                status: "invalid".to_string(),
+                reason: Some(
+                    "display name starts with a spreadsheet formula character (=, +, -, @)"
+                        .to_string(),
+                ),
+                existing_participant: None,
+            }
+        } else {
+            match normalize_game_name(&display_name, &normalization_settings) {
+                Ok(normalized_game_name) => {
+                    if let Some(existing_participant) = find_participant_by_normalized_name(
+                        connection,
+                        project_id,
+                        &normalized_game_name,
+                    )? {
+                        CsvParticipantPreviewRow {
+                            row_number: parsed_row.row_number,
+                            display_name,
+                            normalized_game_name: Some(normalized_game_name),
+                            status: "duplicateExisting".to_string(),
+                            reason: Some("already exists in project".to_string()),
+                            existing_participant: Some(existing_participant),
+                        }
+                    } else if let Some(first_row_number) =
+                        seen_in_csv.get(&normalized_game_name).copied()
+                    {
+                        CsvParticipantPreviewRow {
+                            row_number: parsed_row.row_number,
+                            display_name,
+                            normalized_game_name: Some(normalized_game_name),
+                            status: "duplicateCsv".to_string(),
+                            reason: Some(format!("duplicate of CSV row {first_row_number}")),
+                            existing_participant: None,
+                        }
+                    } else {
+                        seen_in_csv.insert(normalized_game_name.clone(), parsed_row.row_number);
+                        CsvParticipantPreviewRow {
+                            row_number: parsed_row.row_number,
+                            display_name,
+                            normalized_game_name: Some(normalized_game_name),
+                            status: "create".to_string(),
+                            reason: None,
+                            existing_participant: None,
+                        }
+                    }
+                }
+                Err(error) => CsvParticipantPreviewRow {
+                    row_number: parsed_row.row_number,
+                    display_name,
+                    normalized_game_name: None,
+                    status: "invalid".to_string(),
+                    reason: Some(error.to_string()),
+                    existing_participant: None,
+                },
+            }
+        };
+
+        match row.status.as_str() {
+            "create" => creatable_count += 1,
+            "duplicateExisting" | "duplicateCsv" => duplicate_count += 1,
+            "invalid" => invalid_count += 1,
+            _ => {}
+        }
+
+        preview_rows.push(row);
+    }
+
+    Ok(CsvParticipantPreviewSummary {
+        total_rows: preview_rows.len(),
+        creatable_count,
+        duplicate_count,
+        invalid_count,
+        rows: preview_rows,
+    })
+}
+
+fn parse_participant_csv_rows(csv_text: &str) -> StorageResult<Vec<ParsedCsvParticipantRow>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(csv_text.as_bytes());
+    let mut records = Vec::new();
+
+    for (index, record) in reader.records().enumerate() {
+        let record =
+            record.map_err(|error| StorageError::InvalidInput(format!("invalid CSV: {error}")))?;
+        if !is_blank_csv_record(&record) {
+            records.push((index + 1, record));
+        }
+    }
+
+    let Some((_, first_record)) = records.first() else {
+        return Ok(Vec::new());
+    };
+    let (start_index, name_column_index) =
+        if let Some(header_column_index) = participant_csv_name_column_index(first_record) {
+            (1, header_column_index)
+        } else {
+            (0, 0)
+        };
+
+    Ok(records
+        .into_iter()
+        .skip(start_index)
+        .map(|(row_number, record)| ParsedCsvParticipantRow {
+            row_number,
+            display_name: record
+                .get(name_column_index)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        })
+        .collect())
+}
+
+fn is_blank_csv_record(record: &csv::StringRecord) -> bool {
+    record.iter().all(|field| field.trim().is_empty())
+}
+
+fn participant_csv_name_column_index(record: &csv::StringRecord) -> Option<usize> {
+    record.iter().position(|field| {
+        matches!(
+            normalize_csv_header(field).as_str(),
+            "pseudo"
+                | "pseudoingame"
+                | "displayname"
+                | "gamename"
+                | "name"
+                | "nom"
+                | "participant"
+                | "player"
+                | "joueur"
+        )
+    })
+}
+
+fn normalize_csv_header(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn query_participant_summaries(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<ParticipantSummary>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT
+          p.id,
+          p.project_id,
+          p.display_name,
+          p.normalized_game_name,
+          p.status,
+          p.created_at,
+          p.updated_at,
+          (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+        FROM participants p
+        WHERE p.project_id = ?1
+        ORDER BY p.display_name ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], participant_summary_from_row)?;
+    collect_mapped_rows(rows)
+}
+
+fn find_participant_by_normalized_name(
+    connection: &Connection,
+    project_id: &str,
+    normalized_game_name: &str,
+) -> StorageResult<Option<ParticipantSummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              p.id,
+              p.project_id,
+              p.display_name,
+              p.normalized_game_name,
+              p.status,
+              p.created_at,
+              p.updated_at,
+              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+            FROM participants p
+            WHERE p.project_id = ?1 AND p.normalized_game_name = ?2
+            ",
+            params![project_id, normalized_game_name],
+            participant_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn find_participant_by_identity(
+    connection: &Connection,
+    project_id: &str,
+    platform: &str,
+    stable_platform_id: &str,
+) -> StorageResult<Option<ParticipantSummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              p.id,
+              p.project_id,
+              p.display_name,
+              p.normalized_game_name,
+              p.status,
+              p.created_at,
+              p.updated_at,
+              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+            FROM participants p
+            JOIN platform_identities identity ON identity.participant_id = p.id
+            WHERE identity.project_id = ?1
+              AND identity.platform = ?2
+              AND identity.stable_platform_id = ?3
+              AND identity.revoked_at IS NULL
+            ",
+            params![project_id, platform, stable_platform_id],
+            participant_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn find_participant_by_id(
+    connection: &Connection,
+    participant_id: &str,
+) -> StorageResult<Option<ParticipantSummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              p.id,
+              p.project_id,
+              p.display_name,
+              p.normalized_game_name,
+              p.status,
+              p.created_at,
+              p.updated_at,
+              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+            FROM participants p
+            WHERE p.id = ?1
+            ",
+            params![participant_id],
+            participant_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn participant_related_activity_count(
+    connection: &Connection,
+    participant_id: &str,
+) -> StorageResult<i64> {
+    let identity_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM platform_identities WHERE participant_id = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let queue_entry_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM queue_entries WHERE participant_id = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let event_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM domain_events WHERE json_extract(payload_json, '$.participantId') = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let snapshot_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM snapshots WHERE json_extract(payload_json, '$.participantId') = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let identity_request_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM identity_link_requests WHERE participant_id = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+    let match_count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM matches
+         WHERE participant_a_id = ?1 OR participant_b_id = ?1 OR winner_id = ?1",
+        params![participant_id],
+        |row| row.get(0),
+    )?;
+
+    Ok(identity_count
+        + queue_entry_count
+        + event_count
+        + snapshot_count
+        + identity_request_count
+        + match_count)
+}
+
+fn participant_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ParticipantSummary> {
+    Ok(ParticipantSummary {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        display_name: row.get(2)?,
+        normalized_game_name: row.get(3)?,
+        status: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        identity_count: row.get(7)?,
+    })
+}
+
+fn query_project_record(connection: &Connection, project_id: &str) -> StorageResult<ProjectRecord> {
+    let row = connection
+        .query_row(
+            "
+            SELECT id, name, local_state, sync_mode, configuration_json, created_at, updated_at
+            FROM projects
+            WHERE id = ?1
+            ",
+            params![project_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StorageError::NotFound(format!("project {project_id}")))?;
+
+    let (id, name, local_state, sync_mode, configuration_json, created_at, updated_at) = row;
+
+    Ok(ProjectRecord {
+        id,
+        name,
+        local_state,
+        sync_mode,
+        configuration: json_value(&configuration_json)?,
+        created_at,
+        updated_at,
+    })
+}
+
+fn query_seasons(connection: &Connection, project_id: &str) -> StorageResult<Vec<SeasonRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, name, status, starts_at, ends_at, configuration_json, created_at, updated_at
+        FROM seasons
+        WHERE project_id = ?1
+        ORDER BY created_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        let configuration_json: String = row.get(6)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            configuration_json,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+        ))
+    })?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        let (
+            id,
+            project_id,
+            name,
+            status,
+            starts_at,
+            ends_at,
+            configuration_json,
+            created_at,
+            updated_at,
+        ) = row?;
+        records.push(SeasonRecord {
+            id,
+            project_id,
+            name,
+            status,
+            starts_at,
+            ends_at,
+            configuration: json_value(&configuration_json)?,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(records)
+}
+
+fn query_participants(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<ParticipantRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, display_name, normalized_game_name, status, created_at, updated_at
+        FROM participants
+        WHERE project_id = ?1
+        ORDER BY display_name ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(ParticipantRecord {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            display_name: row.get(2)?,
+            normalized_game_name: row.get(3)?,
+            status: row.get(4)?,
+            created_at: row.get(5)?,
+            updated_at: row.get(6)?,
+        })
+    })?;
+    collect_mapped_rows(rows)
+}
+
+fn query_platform_identities(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<PlatformIdentityRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, participant_id, platform, stable_platform_id, display_name, linked_at, revoked_at
+        FROM platform_identities
+        WHERE project_id = ?1
+        ORDER BY linked_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(PlatformIdentityRecord {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            participant_id: row.get(2)?,
+            platform: row.get(3)?,
+            stable_platform_id: row.get(4)?,
+            display_name: row.get(5)?,
+            linked_at: row.get(6)?,
+            revoked_at: row.get(7)?,
+        })
+    })?;
+    collect_mapped_rows(rows)
+}
+
+fn query_identity_link_request_records(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<IdentityLinkRequestRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, participant_id, platform, stable_platform_id, display_name,
+               normalized_game_name, status, requested_at, resolved_at, actor_id, installation_id
+        FROM identity_link_requests
+        WHERE project_id = ?1
+        ORDER BY requested_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(IdentityLinkRequestRecord {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            participant_id: row.get(2)?,
+            platform: row.get(3)?,
+            stable_platform_id: row.get(4)?,
+            display_name: row.get(5)?,
+            normalized_game_name: row.get(6)?,
+            status: row.get(7)?,
+            requested_at: row.get(8)?,
+            resolved_at: row.get(9)?,
+            actor_id: row.get(10)?,
+            installation_id: row.get(11)?,
+        })
+    })?;
+    collect_mapped_rows(rows)
+}
+
+fn query_participation_queues(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<ParticipationQueueRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, season_id, label, state, snapshot_json, opened_at, closed_at, created_at, updated_at
+        FROM participation_queues
+        WHERE project_id = ?1
+        ORDER BY created_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        let snapshot_json: Option<String> = row.get(5)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            snapshot_json,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+        ))
+    })?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        let (
+            id,
+            project_id,
+            season_id,
+            label,
+            state,
+            snapshot_json,
+            opened_at,
+            closed_at,
+            created_at,
+            updated_at,
+        ) = row?;
+        records.push(ParticipationQueueRecord {
+            id,
+            project_id,
+            season_id,
+            label,
+            state,
+            snapshot: optional_json_value(snapshot_json)?,
+            opened_at,
+            closed_at,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(records)
+}
+
+fn query_queue_entries(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<QueueEntryRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT qe.id, qe.queue_id, qe.participant_id, qe.state, qe.joined_at, qe.left_at, qe.source
+        FROM queue_entries qe
+        INNER JOIN participation_queues q ON q.id = qe.queue_id
+        WHERE q.project_id = ?1
+        ORDER BY qe.joined_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(QueueEntryRecord {
+            id: row.get(0)?,
+            queue_id: row.get(1)?,
+            participant_id: row.get(2)?,
+            state: row.get(3)?,
+            joined_at: row.get(4)?,
+            left_at: row.get(5)?,
+            source: row.get(6)?,
+        })
+    })?;
+    collect_mapped_rows(rows)
+}
+
+fn query_queue_entry_summaries(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<QueueEntrySummary>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT
+          qe.id,
+          qe.queue_id,
+          q.project_id,
+          q.season_id,
+          qe.participant_id,
+          p.display_name,
+          qe.state,
+          qe.joined_at,
+          qe.left_at,
+          qe.source
+        FROM queue_entries qe
+        INNER JOIN participation_queues q ON q.id = qe.queue_id
+        INNER JOIN participants p ON p.id = qe.participant_id
+        WHERE q.project_id = ?1
+        ORDER BY
+          CASE WHEN qe.left_at IS NULL THEN 0 ELSE 1 END,
+          qe.joined_at DESC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], queue_entry_summary_from_row)?;
+    collect_mapped_rows(rows)
+}
+
+fn find_active_queue_entry_summary(
+    connection: &Connection,
+    queue_id: &str,
+    participant_id: &str,
+) -> StorageResult<Option<QueueEntrySummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              qe.id,
+              qe.queue_id,
+              q.project_id,
+              q.season_id,
+              qe.participant_id,
+              p.display_name,
+              qe.state,
+              qe.joined_at,
+              qe.left_at,
+              qe.source
+            FROM queue_entries qe
+            INNER JOIN participation_queues q ON q.id = qe.queue_id
+            INNER JOIN participants p ON p.id = qe.participant_id
+            WHERE qe.queue_id = ?1
+              AND qe.participant_id = ?2
+              AND qe.left_at IS NULL
+            LIMIT 1
+            ",
+            params![queue_id, participant_id],
+            queue_entry_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn find_queue_entry_summary_by_id(
+    connection: &Connection,
+    entry_id: &str,
+) -> StorageResult<Option<QueueEntrySummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              qe.id,
+              qe.queue_id,
+              q.project_id,
+              q.season_id,
+              qe.participant_id,
+              p.display_name,
+              qe.state,
+              qe.joined_at,
+              qe.left_at,
+              qe.source
+            FROM queue_entries qe
+            INNER JOIN participation_queues q ON q.id = qe.queue_id
+            INNER JOIN participants p ON p.id = qe.participant_id
+            WHERE qe.id = ?1
+            ",
+            params![entry_id],
+            queue_entry_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn queue_entry_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntrySummary> {
+    Ok(QueueEntrySummary {
+        id: row.get(0)?,
+        queue_id: row.get(1)?,
+        project_id: row.get(2)?,
+        season_id: row.get(3)?,
+        participant_id: row.get(4)?,
+        participant_display_name: row.get(5)?,
+        state: row.get(6)?,
+        joined_at: row.get(7)?,
+        left_at: row.get(8)?,
+        source: row.get(9)?,
+    })
+}
+
+fn query_matches(connection: &Connection, project_id: &str) -> StorageResult<Vec<MatchRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, season_id, participant_a_id, participant_b_id, winner_id,
+               result_type, forfeit_participant_id, status, source, created_at, updated_at
+        FROM matches
+        WHERE project_id = ?1
+        ORDER BY created_at ASC, id ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(MatchRecord {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            season_id: row.get(2)?,
+            participant_a_id: row.get(3)?,
+            participant_b_id: row.get(4)?,
+            winner_id: row.get(5)?,
+            result_type: row.get(6)?,
+            forfeit_participant_id: row.get(7)?,
+            status: row.get(8)?,
+            source: row.get(9)?,
+            created_at: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    })?;
+    collect_mapped_rows(rows)
+}
+
+fn query_automation_rule_records(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<AutomationRuleRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, label, enabled, trigger, actions_json, created_at, updated_at
+        FROM automation_rules
+        WHERE project_id = ?1
+        ORDER BY created_at ASC, id ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        let actions_json: String = row.get(5)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            actions_json,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+        ))
+    })?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        let (id, project_id, label, enabled, trigger, actions_json, created_at, updated_at) = row?;
+        let actions_value = json_value(&actions_json)?;
+        let actions = actions_value.as_array().cloned().ok_or_else(|| {
+            StorageError::InvalidInput(
+                "automation rule actions must be stored as an array".to_string(),
+            )
+        })?;
+
+        records.push(AutomationRuleRecord {
+            id,
+            project_id,
+            label,
+            enabled: enabled != 0,
+            trigger,
+            actions,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(records)
+}
+
+fn query_match_summaries(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<MatchSummary>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT
+          m.id,
+          m.project_id,
+          m.season_id,
+          m.participant_a_id,
+          participant_a.display_name,
+          m.participant_b_id,
+          participant_b.display_name,
+          m.winner_id,
+          winner.display_name,
+          m.result_type,
+          m.forfeit_participant_id,
+          forfeit_participant.display_name,
+          m.status,
+          m.source,
+          m.created_at,
+          m.updated_at
+        FROM matches m
+        JOIN participants participant_a ON participant_a.id = m.participant_a_id
+        JOIN participants participant_b ON participant_b.id = m.participant_b_id
+        LEFT JOIN participants winner ON winner.id = m.winner_id
+        LEFT JOIN participants forfeit_participant ON forfeit_participant.id = m.forfeit_participant_id
+        WHERE m.project_id = ?1
+        ORDER BY m.created_at ASC, m.id ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], match_summary_from_row)?;
+    collect_mapped_rows(rows)
+}
+
+fn find_match_summary_by_id(
+    connection: &Connection,
+    match_id: &str,
+) -> StorageResult<Option<MatchSummary>> {
+    connection
+        .query_row(
+            "
+            SELECT
+              m.id,
+              m.project_id,
+              m.season_id,
+              m.participant_a_id,
+              participant_a.display_name,
+              m.participant_b_id,
+              participant_b.display_name,
+              m.winner_id,
+              winner.display_name,
+              m.result_type,
+              m.forfeit_participant_id,
+              forfeit_participant.display_name,
+              m.status,
+              m.source,
+              m.created_at,
+              m.updated_at
+            FROM matches m
+            JOIN participants participant_a ON participant_a.id = m.participant_a_id
+            JOIN participants participant_b ON participant_b.id = m.participant_b_id
+            LEFT JOIN participants winner ON winner.id = m.winner_id
+            LEFT JOIN participants forfeit_participant ON forfeit_participant.id = m.forfeit_participant_id
+            WHERE m.id = ?1
+            ",
+            params![match_id],
+            match_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+fn find_latest_match_result_event(
+    connection: &Connection,
+    project_id: &str,
+    match_id: &str,
+) -> StorageResult<Option<MatchResultEventRecord>> {
+    let row = connection
+        .query_row(
+            "
+            SELECT id, payload_json
+            FROM domain_events
+            WHERE project_id = ?1
+              AND event_type = 'match.result.recorded'
+              AND json_extract(payload_json, '$.matchId') = ?2
+            ORDER BY occurred_at DESC, created_at DESC, id DESC
+            LIMIT 1
+            ",
+            params![project_id, match_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+
+    row.map(|(id, payload_json)| match_result_event_record_from_payload(id, &payload_json))
+        .transpose()
+}
+
+fn match_result_event_record_from_payload(
+    id: String,
+    payload_json: &str,
+) -> StorageResult<MatchResultEventRecord> {
+    let payload = json_value(payload_json)?;
+    let previous_winner_id = optional_json_string_field(&payload, "previousWinnerId");
+    let previous_status =
+        json_string_field(&payload, "previousStatus").unwrap_or_else(|| "pending".to_string());
+    let previous_forfeit_participant_id =
+        optional_json_string_field(&payload, "previousForfeitParticipantId");
+    let previous_result_type = optional_json_string_field(&payload, "previousResultType")
+        .unwrap_or_else(|| {
+            infer_match_result_type(
+                &previous_status,
+                previous_winner_id.as_deref(),
+                previous_forfeit_participant_id.as_deref(),
+            )
+        });
+
+    Ok(MatchResultEventRecord {
+        id,
+        previous_winner_id,
+        previous_result_type,
+        previous_forfeit_participant_id,
+    })
+}
+
+fn match_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MatchSummary> {
+    Ok(MatchSummary {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        season_id: row.get(2)?,
+        participant_a_id: row.get(3)?,
+        participant_a_display_name: row.get(4)?,
+        participant_b_id: row.get(5)?,
+        participant_b_display_name: row.get(6)?,
+        winner_id: row.get(7)?,
+        winner_display_name: row.get(8)?,
+        result_type: row.get(9)?,
+        forfeit_participant_id: row.get(10)?,
+        forfeit_participant_display_name: row.get(11)?,
+        status: row.get(12)?,
+        source: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+fn query_domain_events(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<DomainEventRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json, sync_state, created_at
+        FROM domain_events
+        WHERE project_id = ?1
+        ORDER BY occurred_at ASC, created_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        let payload_json: String = row.get(7)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            payload_json,
+            row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+        ))
+    })?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        let (
+            id,
+            event_type,
+            project_id,
+            season_id,
+            actor_id,
+            installation_id,
+            occurred_at,
+            payload_json,
+            sync_state,
+            created_at,
+        ) = row?;
+        records.push(DomainEventRecord {
+            id,
+            event_type,
+            project_id,
+            season_id,
+            actor_id,
+            installation_id,
+            occurred_at,
+            payload: json_value(&payload_json)?,
+            sync_state,
+            created_at,
+        });
+    }
+    Ok(records)
+}
+
+fn query_snapshots(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Vec<SnapshotRecord>> {
+    let mut statement = connection.prepare(
+        "
+        SELECT id, project_id, season_id, reason, payload_json, created_at, actor_id, installation_id
+        FROM snapshots
+        WHERE project_id = ?1
+        ORDER BY created_at ASC
+        ",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        let payload_json: String = row.get(4)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+            payload_json,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+        ))
+    })?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        let (
+            id,
+            project_id,
+            season_id,
+            reason,
+            payload_json,
+            created_at,
+            actor_id,
+            installation_id,
+        ) = row?;
+        records.push(SnapshotRecord {
+            id,
+            project_id,
+            season_id,
+            reason,
+            payload: json_value(&payload_json)?,
+            created_at,
+            actor_id,
+            installation_id,
+        });
+    }
+    Ok(records)
+}
+
+fn query_official_draw_audit(
+    connection: &Connection,
+    project_id: &str,
+    snapshot_id: &str,
+) -> StorageResult<Option<OfficialDrawAuditSummary>> {
+    let row = connection
+        .query_row(
+            "
+            SELECT id, project_id, season_id, payload_json, created_at, actor_id, installation_id
+            FROM snapshots
+            WHERE project_id = ?1
+              AND id = ?2
+              AND reason = 'draw.official'
+            LIMIT 1
+            ",
+            params![project_id, snapshot_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    row.map(
+        |(
+            snapshot_id,
+            project_id,
+            season_id,
+            payload_json,
+            created_at,
+            actor_id,
+            installation_id,
+        )| {
+            official_draw_audit_summary_from_parts(
+                snapshot_id,
+                project_id,
+                season_id,
+                payload_json,
+                created_at,
+                actor_id,
+                installation_id,
+            )
+        },
+    )
+    .transpose()
+}
+
+fn official_draw_audit_summary_from_parts(
+    snapshot_id: String,
+    project_id: String,
+    season_id: Option<String>,
+    payload_json: String,
+    created_at: String,
+    actor_id: String,
+    installation_id: String,
+) -> StorageResult<OfficialDrawAuditSummary> {
+    let payload = json_value(&payload_json)?;
+    let event_id = payload
+        .get("eventId")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let audit = payload
+        .get("audit")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    let selected_participant_ids = selected_participant_ids_from_audit(&audit);
+    let selected_count = selected_participant_ids.len();
+    let seed = audit
+        .get("seed")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+
+    Ok(OfficialDrawAuditSummary {
+        snapshot_id,
+        event_id,
+        project_id,
+        season_id,
+        created_at,
+        actor_id,
+        installation_id,
+        seed,
+        selected_count,
+        selected_participant_ids,
+        audit,
+    })
+}
+
+fn collect_mapped_rows<T>(
+    rows: rusqlite::MappedRows<'_, impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>>,
+) -> StorageResult<Vec<T>> {
+    let mut records = Vec::new();
+    for row in rows {
+        records.push(row?);
+    }
+    Ok(records)
+}
+
+fn count_rows(connection: &Connection, table: &str) -> StorageResult<i64> {
+    let query = format!("SELECT COUNT(*) FROM {table}");
+    Ok(connection.query_row(&query, [], |row| row.get(0))?)
+}
+
+fn json_string(value: serde_json::Value) -> StorageResult<String> {
+    Ok(serde_json::to_string(&value)?)
+}
+
+fn optional_json_string(value: &Option<serde_json::Value>) -> StorageResult<Option<String>> {
+    value.clone().map(json_string).transpose()
+}
+
+fn json_value(value: &str) -> StorageResult<serde_json::Value> {
+    Ok(serde_json::from_str(value)?)
+}
+
+fn json_string_field(value: &serde_json::Value, field: &str) -> Option<String> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn optional_json_string_field(value: &serde_json::Value, field: &str) -> Option<String> {
+    value.get(field).and_then(|item| {
+        if item.is_null() {
+            None
+        } else {
+            item.as_str().map(ToOwned::to_owned)
+        }
+    })
+}
+
+fn selected_participant_ids_from_audit(audit: &serde_json::Value) -> Vec<String> {
+    audit
+        .get("selectedParticipantIds")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn optional_json_value(value: Option<String>) -> StorageResult<Option<serde_json::Value>> {
+    value.map(|item| json_value(&item)).transpose()
+}
+
+fn current_timestamp(connection: &Connection) -> StorageResult<String> {
+    Ok(
+        connection.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+fn has_unsafe_csv_prefix(value: &str) -> bool {
+    matches!(
+        value.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    )
+}
+
+fn sanitize_file_name(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+
+    sanitized.trim_matches('-').to_string()
+}
+
+fn default_game_name_normalization_settings() -> GameNameNormalizationSettings {
+    GameNameNormalizationSettings {
+        case_sensitive: false,
+        trim_whitespace: true,
+        unicode: "NFKC".to_string(),
+        ignored_separators: Vec::new(),
+    }
+}
+
+fn default_leaderboard_settings() -> LeaderboardSettings {
+    LeaderboardSettings {
+        tie_breakers: vec![
+            "points".to_string(),
+            "wins".to_string(),
+            "winRate".to_string(),
+            "played".to_string(),
+            "name".to_string(),
+        ],
+    }
+}
+
+fn project_normalization_settings(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<GameNameNormalizationSettings> {
+    let configuration_json: String = connection.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+    let configuration = json_value(&configuration_json)?;
+    normalization_settings_from_configuration(&configuration)
+}
+
+fn project_leaderboard_settings(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<LeaderboardSettings> {
+    let configuration_json: String = connection.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+    let configuration = json_value(&configuration_json)?;
+    leaderboard_settings_from_configuration(&configuration)
+}
+
+fn normalization_settings_from_configuration(
+    configuration: &serde_json::Value,
+) -> StorageResult<GameNameNormalizationSettings> {
+    let Some(value) = configuration.get("gameNameNormalization") else {
+        return Ok(default_game_name_normalization_settings());
+    };
+
+    let settings: GameNameNormalizationSettings = serde_json::from_value(value.clone())?;
+    validate_game_name_normalization_settings(settings)
+}
+
+fn leaderboard_settings_from_configuration(
+    configuration: &serde_json::Value,
+) -> StorageResult<LeaderboardSettings> {
+    let Some(value) = configuration.get("leaderboard") else {
+        return Ok(default_leaderboard_settings());
+    };
+
+    let settings: LeaderboardSettings = serde_json::from_value(value.clone())?;
+    validate_leaderboard_settings(settings)
+}
+
+fn validate_game_name_normalization_settings(
+    settings: GameNameNormalizationSettings,
+) -> StorageResult<GameNameNormalizationSettings> {
+    let unicode = match settings.unicode.as_str() {
+        "none" | "NFC" | "NFD" | "NFKC" | "NFKD" => settings.unicode,
+        _ => {
+            return Err(StorageError::InvalidInput(format!(
+                "unknown unicode normalization {}",
+                settings.unicode
+            )));
+        }
+    };
+
+    let mut ignored_separators = Vec::new();
+    for separator in settings.ignored_separators {
+        let separator = separator.trim().to_string();
+        if separator.is_empty() {
+            continue;
+        }
+
+        if separator.chars().count() > 8 {
+            return Err(StorageError::InvalidInput(
+                "ignored separators must be 8 characters or fewer".to_string(),
+            ));
+        }
+
+        if !ignored_separators.contains(&separator) {
+            ignored_separators.push(separator);
+        }
+    }
+
+    if ignored_separators.len() > 16 {
+        return Err(StorageError::InvalidInput(
+            "ignored separator list cannot exceed 16 items".to_string(),
+        ));
+    }
+
+    Ok(GameNameNormalizationSettings {
+        case_sensitive: settings.case_sensitive,
+        trim_whitespace: settings.trim_whitespace,
+        unicode,
+        ignored_separators,
+    })
+}
+
+fn validate_leaderboard_settings(
+    settings: LeaderboardSettings,
+) -> StorageResult<LeaderboardSettings> {
+    let mut tie_breakers = Vec::new();
+
+    for tie_breaker in settings.tie_breakers {
+        let normalized = validate_leaderboard_tie_breaker(&tie_breaker)?;
+        if !tie_breakers.contains(&normalized) {
+            tie_breakers.push(normalized);
+        }
+    }
+
+    if tie_breakers.is_empty() {
+        tie_breakers = default_leaderboard_settings().tie_breakers;
+    }
+
+    for tie_breaker in default_leaderboard_settings().tie_breakers {
+        if !tie_breakers.contains(&tie_breaker) {
+            tie_breakers.push(tie_breaker);
+        }
+    }
+
+    if tie_breakers.len() > 8 {
+        return Err(StorageError::InvalidInput(
+            "leaderboard tie-breaker list cannot exceed 8 items".to_string(),
+        ));
+    }
+
+    Ok(LeaderboardSettings { tie_breakers })
+}
+
+fn validate_leaderboard_tie_breaker(value: &str) -> StorageResult<String> {
+    match value.trim() {
+        "points" => Ok("points".to_string()),
+        "wins" => Ok("wins".to_string()),
+        "winRate" | "winrate" | "win_rate" => Ok("winRate".to_string()),
+        "played" => Ok("played".to_string()),
+        "draws" => Ok("draws".to_string()),
+        "losses" => Ok("losses".to_string()),
+        "name" => Ok("name".to_string()),
+        other => Err(StorageError::InvalidInput(format!(
+            "unknown leaderboard tie-breaker {other}"
+        ))),
+    }
+}
+
+impl From<&AutomationRuleRecord> for AutomationRuleConfig {
+    fn from(record: &AutomationRuleRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            label: record.label.clone(),
+            enabled: record.enabled,
+            trigger: record.trigger.clone(),
+            actions: record.actions.clone(),
+        }
+    }
+}
+
+fn project_automation_rules_summary(
+    project_id: &str,
+    rules: Vec<AutomationRuleConfig>,
+    updated_at: Option<String>,
+) -> ProjectAutomationRulesSummary {
+    ProjectAutomationRulesSummary {
+        project_id: project_id.to_string(),
+        rule_count: rules.len(),
+        enabled_count: automation_enabled_count(&rules),
+        updated_at,
+        rules,
+    }
+}
+
+fn automation_configs_from_records(records: &[AutomationRuleRecord]) -> Vec<AutomationRuleConfig> {
+    records.iter().map(AutomationRuleConfig::from).collect()
+}
+
+fn latest_automation_rule_update(records: &[AutomationRuleRecord]) -> Option<String> {
+    records.iter().map(|record| record.updated_at.clone()).max()
+}
+
+fn automation_enabled_count(rules: &[AutomationRuleConfig]) -> usize {
+    rules.iter().filter(|rule| rule.enabled).count()
+}
+
+fn validate_automation_rule_configs(
+    rules: Vec<AutomationRuleConfig>,
+) -> StorageResult<Vec<AutomationRuleConfig>> {
+    if rules.len() > 64 {
+        return Err(StorageError::InvalidInput(
+            "automation rule list cannot exceed 64 items".to_string(),
+        ));
+    }
+
+    let mut rule_ids = BTreeSet::new();
+    let mut normalized_rules = Vec::new();
+
+    for rule in rules {
+        let id = validate_automation_identifier(&rule.id, "automation rule id")?;
+        let label = rule.label.trim().to_string();
+        if label.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "automation rule label is required".to_string(),
+            ));
+        }
+        if label.chars().count() > 100 {
+            return Err(StorageError::InvalidInput(
+                "automation rule label cannot exceed 100 characters".to_string(),
+            ));
+        }
+        if !rule_ids.insert(id.clone()) {
+            return Err(StorageError::InvalidInput(format!(
+                "duplicate automation rule id {id}"
+            )));
+        }
+
+        if rule.actions.len() > 32 {
+            return Err(StorageError::InvalidInput(format!(
+                "automation rule {id} cannot exceed 32 actions"
+            )));
+        }
+
+        let trigger = validate_automation_trigger(&rule.trigger)?;
+        let mut action_ids = BTreeSet::new();
+        let mut actions = Vec::new();
+
+        for action in rule.actions {
+            let action = validate_automation_action_value(action)?;
+            let action_id = json_string_field(&action, "id").ok_or_else(|| {
+                StorageError::InvalidInput(format!(
+                    "automation rule {id} contains an action without an id"
+                ))
+            })?;
+
+            if !action_ids.insert(action_id.clone()) {
+                return Err(StorageError::InvalidInput(format!(
+                    "duplicate automation action id {action_id} in rule {id}"
+                )));
+            }
+
+            actions.push(action);
+        }
+
+        normalized_rules.push(AutomationRuleConfig {
+            id,
+            label,
+            enabled: rule.enabled,
+            trigger,
+            actions,
+        });
+    }
+
+    Ok(normalized_rules)
+}
+
+fn validate_automation_trigger(trigger: &str) -> StorageResult<String> {
+    match trigger.trim() {
+        "manual" => Ok("manual".to_string()),
+        "participation.joined" => Ok("participation.joined".to_string()),
+        "draw.completed" => Ok("draw.completed".to_string()),
+        "match.result.recorded" => Ok("match.result.recorded".to_string()),
+        other => Err(StorageError::InvalidInput(format!(
+            "unknown automation trigger {other}"
+        ))),
+    }
+}
+
+fn validate_automation_action_value(action: serde_json::Value) -> StorageResult<serde_json::Value> {
+    let mut object = match action {
+        serde_json::Value::Object(object) => object,
+        _ => {
+            return Err(StorageError::InvalidInput(
+                "automation actions must be objects".to_string(),
+            ));
+        }
+    };
+
+    let id = required_automation_action_string(&mut object, "id", "automation action")?;
+    let id = validate_automation_identifier(&id, "automation action id")?;
+    object.insert("id".to_string(), serde_json::Value::String(id));
+
+    let kind = required_automation_action_string(&mut object, "kind", "automation action")?;
+    let kind = validate_automation_action_kind(&kind)?;
+    object.insert("kind".to_string(), serde_json::Value::String(kind.clone()));
+
+    match kind.as_str() {
+        "obs.scene.switch" => {
+            required_automation_action_string(&mut object, "sceneName", &kind)?;
+        }
+        "obs.source.show" => {
+            required_automation_action_string(&mut object, "sceneName", &kind)?;
+            required_automation_action_string(&mut object, "sourceName", &kind)?;
+        }
+        "media.play" => {
+            required_automation_action_string(&mut object, "mediaId", &kind)?;
+            let motion = required_automation_action_string(&mut object, "motion", &kind)?;
+            match motion.as_str() {
+                "none" | "subtle" | "high" => {}
+                other => {
+                    return Err(StorageError::InvalidInput(format!(
+                        "unknown media motion {other}"
+                    )));
+                }
+            }
+        }
+        "wait" => {
+            let duration_ms = object
+                .get("durationMs")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| {
+                    StorageError::InvalidInput(
+                        "wait actions require a numeric durationMs".to_string(),
+                    )
+                })?;
+
+            if !(0..=600_000).contains(&duration_ms) {
+                return Err(StorageError::InvalidInput(
+                    "wait duration must be between 0 ms and 10 minutes".to_string(),
+                ));
+            }
+
+            object.insert("durationMs".to_string(), json!(duration_ms));
+        }
+        "variable.set" => {
+            required_automation_action_string(&mut object, "variableName", &kind)?;
+            required_automation_action_string(&mut object, "value", &kind)?;
+        }
+        "automation.run" => {
+            let rule_id = required_automation_action_string(&mut object, "ruleId", &kind)?;
+            let rule_id = validate_automation_identifier(&rule_id, "automation target rule id")?;
+            object.insert("ruleId".to_string(), serde_json::Value::String(rule_id));
+        }
+        _ => unreachable!("automation action kind is validated before matching"),
+    }
+
+    let value = serde_json::Value::Object(object);
+    if automation_json_contains_secret_key(&value) {
+        return Err(StorageError::InvalidInput(
+            "automation rules cannot contain secret-like fields".to_string(),
+        ));
+    }
+
+    Ok(value)
+}
+
+fn validate_automation_action_kind(kind: &str) -> StorageResult<String> {
+    match kind.trim() {
+        "obs.scene.switch" => Ok("obs.scene.switch".to_string()),
+        "obs.source.show" => Ok("obs.source.show".to_string()),
+        "media.play" => Ok("media.play".to_string()),
+        "wait" => Ok("wait".to_string()),
+        "variable.set" => Ok("variable.set".to_string()),
+        "automation.run" => Ok("automation.run".to_string()),
+        other => Err(StorageError::InvalidInput(format!(
+            "unknown automation action kind {other}"
+        ))),
+    }
+}
+
+fn validate_automation_identifier(value: &str, label: &str) -> StorageResult<String> {
+    let value = value.trim();
+
+    if value.is_empty() {
+        return Err(StorageError::InvalidInput(format!("{label} is required")));
+    }
+
+    if value.chars().count() > 96 {
+        return Err(StorageError::InvalidInput(format!(
+            "{label} cannot exceed 96 characters"
+        )));
+    }
+
+    if !value.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':')
+    }) {
+        return Err(StorageError::InvalidInput(format!(
+            "{label} can only contain letters, numbers, dash, underscore, dot or colon"
+        )));
+    }
+
+    Ok(value.to_string())
+}
+
+fn required_automation_action_string(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    action_kind: &str,
+) -> StorageResult<String> {
+    let value = object
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            StorageError::InvalidInput(format!("{action_kind} actions require {field}"))
+        })?;
+
+    if value.chars().count() > 240 {
+        return Err(StorageError::InvalidInput(format!(
+            "automation action field {field} cannot exceed 240 characters"
+        )));
+    }
+
+    let value = value.to_string();
+    object.insert(field.to_string(), serde_json::Value::String(value.clone()));
+    Ok(value)
+}
+
+fn automation_json_contains_secret_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => object.iter().any(|(key, child)| {
+            automation_key_is_secret(key) || automation_json_contains_secret_key(child)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(automation_json_contains_secret_key),
+        _ => false,
+    }
+}
+
+fn automation_key_is_secret(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "credential",
+        "password",
+        "oauth",
+        "api_key",
+        "apikey",
+    ]
+    .iter()
+    .any(|marker| key.contains(marker))
+}
+
+fn normalize_game_name(
+    value: &str,
+    settings: &GameNameNormalizationSettings,
+) -> StorageResult<String> {
+    let base = if settings.trim_whitespace {
+        value.trim()
+    } else {
+        value
+    };
+    let mut normalized = match settings.unicode.as_str() {
+        "none" => base.to_string(),
+        "NFC" => base.nfc().collect(),
+        "NFD" => base.nfd().collect(),
+        "NFKC" => base.nfkc().collect(),
+        "NFKD" => base.nfkd().collect(),
+        _ => {
+            return Err(StorageError::InvalidInput(format!(
+                "unknown unicode normalization {}",
+                settings.unicode
+            )));
+        }
+    };
+
+    if !settings.case_sensitive {
+        normalized = normalized.to_lowercase();
+    }
+
+    for separator in &settings.ignored_separators {
+        normalized = normalized.replace(separator, "");
+    }
+
+    if normalized.trim().is_empty() {
+        return Err(StorageError::InvalidInput(
+            "display name cannot be empty".to_string(),
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn validate_participant_status(status: &str) -> StorageResult<String> {
+    match status {
+        "active" | "deregistered" | "banned" | "archived" => Ok(status.to_string()),
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown participant status {status}"
+        ))),
+    }
+}
+
+fn validate_identity_platform(platform: &str) -> StorageResult<String> {
+    match platform.trim().to_lowercase().as_str() {
+        "twitch" => Ok("twitch".to_string()),
+        "youtube" => Ok("youtube".to_string()),
+        "manual" => Ok("manual".to_string()),
+        "csv" => Ok("csv".to_string()),
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown identity platform {platform}"
+        ))),
+    }
+}
+
+fn validate_chat_platform(platform: &str) -> StorageResult<String> {
+    match platform.trim().to_lowercase().as_str() {
+        "twitch" => Ok("twitch".to_string()),
+        "youtube" => Ok("youtube".to_string()),
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown chat platform {platform}"
+        ))),
+    }
+}
+
+fn validate_chat_command_kind(command_kind: &str) -> StorageResult<String> {
+    match command_kind.trim().to_lowercase().as_str() {
+        "register" => Ok("register".to_string()),
+        "join" => Ok("join".to_string()),
+        "leave" => Ok("leave".to_string()),
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown chat command {command_kind}"
+        ))),
+    }
+}
+
+fn validate_identity_link_decision(decision: &str) -> StorageResult<String> {
+    match decision {
+        "approve" | "reject" => Ok(decision.to_string()),
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown identity link decision {decision}"
+        ))),
+    }
+}
+
+fn normalize_match_outcome(
+    match_summary: &MatchSummary,
+    result_type: Option<String>,
+    winner_id: Option<String>,
+    forfeit_participant_id: Option<String>,
+) -> StorageResult<NormalizedMatchOutcome> {
+    let winner_id = normalize_optional_id(winner_id);
+    let forfeit_participant_id = normalize_optional_id(forfeit_participant_id);
+    let result_type = result_type
+        .and_then(|value| {
+            let trimmed = value.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        })
+        .unwrap_or_else(|| {
+            if winner_id.is_some() {
+                "win".to_string()
+            } else {
+                "pending".to_string()
+            }
+        });
+
+    match result_type.as_str() {
+        "pending" => Ok(NormalizedMatchOutcome {
+            result_type,
+            status: "pending".to_string(),
+            winner_id: None,
+            forfeit_participant_id: None,
+        }),
+        "voided" => Ok(NormalizedMatchOutcome {
+            result_type,
+            status: "voided".to_string(),
+            winner_id: None,
+            forfeit_participant_id: None,
+        }),
+        "draw" => Ok(NormalizedMatchOutcome {
+            result_type,
+            status: "completed".to_string(),
+            winner_id: None,
+            forfeit_participant_id: None,
+        }),
+        "win" => {
+            let winner_id = winner_id.ok_or_else(|| {
+                StorageError::InvalidInput("winner is required for a win result".to_string())
+            })?;
+            validate_match_participant_id(match_summary, &winner_id, "winner")?;
+            Ok(NormalizedMatchOutcome {
+                result_type,
+                status: "completed".to_string(),
+                winner_id: Some(winner_id),
+                forfeit_participant_id: None,
+            })
+        }
+        "forfeit" => {
+            let (forfeit_participant_id, winner_id) = match (forfeit_participant_id, winner_id) {
+                (Some(forfeit_participant_id), Some(winner_id)) => {
+                    (forfeit_participant_id, winner_id)
+                }
+                (Some(forfeit_participant_id), None) => {
+                    validate_match_participant_id(
+                        match_summary,
+                        &forfeit_participant_id,
+                        "forfeit participant",
+                    )?;
+                    let winner_id =
+                        other_match_participant_id(match_summary, &forfeit_participant_id)?;
+                    (forfeit_participant_id, winner_id)
+                }
+                (None, Some(winner_id)) => {
+                    validate_match_participant_id(match_summary, &winner_id, "winner")?;
+                    let forfeit_participant_id =
+                        other_match_participant_id(match_summary, &winner_id)?;
+                    (forfeit_participant_id, winner_id)
+                }
+                (None, None) => {
+                    return Err(StorageError::InvalidInput(
+                        "forfeit participant or winner is required for a forfeit result"
+                            .to_string(),
+                    ));
+                }
+            };
+
+            validate_match_participant_id(match_summary, &winner_id, "winner")?;
+            validate_match_participant_id(
+                match_summary,
+                &forfeit_participant_id,
+                "forfeit participant",
+            )?;
+
+            if winner_id == forfeit_participant_id {
+                return Err(StorageError::InvalidInput(
+                    "forfeit winner and forfeiting participant must be different".to_string(),
+                ));
+            }
+
+            Ok(NormalizedMatchOutcome {
+                result_type,
+                status: "completed".to_string(),
+                winner_id: Some(winner_id),
+                forfeit_participant_id: Some(forfeit_participant_id),
+            })
+        }
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown match result type {result_type}"
+        ))),
+    }
+}
+
+fn normalize_optional_id(value: Option<String>) -> Option<String> {
+    value.and_then(|item| {
+        let trimmed = item.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })
+}
+
+fn infer_match_result_type(
+    status: &str,
+    winner_id: Option<&str>,
+    forfeit_participant_id: Option<&str>,
+) -> String {
+    match (status, winner_id, forfeit_participant_id) {
+        ("voided", _, _) => "voided".to_string(),
+        ("completed", Some(_), Some(_)) => "forfeit".to_string(),
+        ("completed", Some(_), None) => "win".to_string(),
+        ("completed", None, None) => "draw".to_string(),
+        _ => "pending".to_string(),
+    }
+}
+
+fn validate_match_participant_id(
+    match_summary: &MatchSummary,
+    participant_id: &str,
+    label: &str,
+) -> StorageResult<()> {
+    if participant_id == match_summary.participant_a_id
+        || participant_id == match_summary.participant_b_id
+    {
+        return Ok(());
+    }
+
+    Err(StorageError::InvalidInput(format!(
+        "{label} must be one of match participants"
+    )))
+}
+
+fn other_match_participant_id(
+    match_summary: &MatchSummary,
+    participant_id: &str,
+) -> StorageResult<String> {
+    validate_match_participant_id(match_summary, participant_id, "participant")?;
+
+    if participant_id == match_summary.participant_a_id {
+        Ok(match_summary.participant_b_id.clone())
+    } else {
+        Ok(match_summary.participant_a_id.clone())
+    }
+}
+
+fn default_match_result_type() -> String {
+    "pending".to_string()
+}
+
+fn normalized_match_record_result_type(match_record: &MatchRecord) -> String {
+    let result_type = match_record.result_type.trim().to_ascii_lowercase();
+
+    if result_type == "pending" {
+        match (
+            match_record.status.as_str(),
+            match_record.winner_id.as_ref(),
+        ) {
+            ("completed", Some(_)) => "win".to_string(),
+            ("completed", None) => "draw".to_string(),
+            ("voided", _) => "voided".to_string(),
+            _ => result_type,
+        }
+    } else {
+        result_type
+    }
+}
+
+fn safe_export_path(export_dir: &Path, file_name: &str) -> StorageResult<PathBuf> {
+    safe_export_path_with_suffix(export_dir, file_name, ".poolaupot.json")
+}
+
+fn safe_export_path_with_suffix(
+    export_dir: &Path,
+    file_name: &str,
+    suffix: &str,
+) -> StorageResult<PathBuf> {
+    let file_name_path = Path::new(file_name);
+
+    if file_name_path.components().count() != 1 || !file_name.ends_with(suffix) {
+        return Err(StorageError::Path(format!(
+            "export file name must be a local {suffix} file"
+        )));
+    }
+
+    Ok(export_dir.join(file_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_are_idempotent() {
+        let path = test_database_path("migrations_are_idempotent");
+
+        let first = database_health(&path).expect("first migration should pass");
+        let second = database_health(&path).expect("second migration should pass");
+
+        assert_eq!(first.schema_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(second.schema_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(second.project_count, 0);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn sample_seed_is_idempotent() {
+        let path = test_database_path("sample_seed_is_idempotent");
+
+        let first = seed_sample_project(&path).expect("sample seed should pass");
+        let second = seed_sample_project(&path).expect("sample seed should be idempotent");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(first.participant_count, 8);
+        assert_eq!(second.participant_count, 8);
+        assert_eq!(health.project_count, 1);
+        assert_eq!(health.season_count, 1);
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_list_reports_seeded_counts() {
+        let path = test_database_path("project_list_reports_seeded_counts");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let projects = list_projects(&path).expect("project listing should pass");
+
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "PoolAuPot");
+        assert_eq!(projects[0].season_count, 1);
+        assert_eq!(projects[0].participant_count, 8);
+        assert_eq!(projects[0].event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn matches_can_be_listed_and_results_recorded_with_audit_event() {
+        let path = test_database_path("matches_can_record_results");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let matches =
+            list_project_matches(&path, "project_poolaupot").expect("matches should list");
+        let pending = matches
+            .iter()
+            .find(|match_summary| match_summary.id == "match_002")
+            .expect("pending match should exist");
+
+        assert_eq!(matches.len(), 3);
+        assert_eq!(pending.status, "pending");
+        assert!(pending.winner_id.is_none());
+
+        let recorded = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("win".to_string()),
+            Some("participant_mistral".to_string()),
+            None,
+        )
+        .expect("result should record");
+        let unchanged = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("win".to_string()),
+            Some("participant_mistral".to_string()),
+            None,
+        )
+        .expect("same result should be idempotent");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(recorded.status, "recorded");
+        assert_eq!(recorded.previous_winner_id, None);
+        assert_eq!(recorded.match_summary.status, "completed");
+        assert_eq!(recorded.match_summary.result_type, "win");
+        assert_eq!(
+            recorded.match_summary.winner_id.as_deref(),
+            Some("participant_mistral")
+        );
+        assert!(recorded.event_id.is_some());
+        assert_eq!(unchanged.status, "unchanged");
+        assert!(unchanged.event_id.is_none());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn match_result_rejects_non_participant_winner() {
+        let path = test_database_path("match_result_rejects_non_participant_winner");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("win".to_string()),
+            Some("participant_dragonygo".to_string()),
+            None,
+        )
+        .expect_err("winner outside the match should fail");
+        let health = database_health(&path).expect("health should pass");
+
+        assert!(error
+            .to_string()
+            .contains("winner must be one of match participants"));
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn match_results_support_draws_forfeits_and_voiding() {
+        let path = test_database_path("match_results_support_draws_forfeits_and_voiding");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let draw = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("draw".to_string()),
+            None,
+            None,
+        )
+        .expect("draw should record");
+        let forfeit = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_001",
+            Some("forfeit".to_string()),
+            None,
+            Some("participant_rook".to_string()),
+        )
+        .expect("forfeit should record");
+        let voided = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_003",
+            Some("voided".to_string()),
+            None,
+            None,
+        )
+        .expect("void should record");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(draw.match_summary.status, "completed");
+        assert_eq!(draw.match_summary.result_type, "draw");
+        assert!(draw.match_summary.winner_id.is_none());
+        assert_eq!(forfeit.match_summary.status, "completed");
+        assert_eq!(forfeit.match_summary.result_type, "forfeit");
+        assert_eq!(
+            forfeit.match_summary.winner_id.as_deref(),
+            Some("participant_dragonygo")
+        );
+        assert_eq!(
+            forfeit.match_summary.forfeit_participant_id.as_deref(),
+            Some("participant_rook")
+        );
+        assert_eq!(voided.match_summary.status, "voided");
+        assert_eq!(voided.match_summary.result_type, "voided");
+        assert!(voided.match_summary.winner_id.is_none());
+        assert_eq!(health.event_count, 5);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn match_result_rejects_non_participant_forfeit() {
+        let path = test_database_path("match_result_rejects_non_participant_forfeit");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("forfeit".to_string()),
+            None,
+            Some("participant_dragonygo".to_string()),
+        )
+        .expect_err("forfeit participant outside the match should fail");
+        let health = database_health(&path).expect("health should pass");
+
+        assert!(error
+            .to_string()
+            .contains("forfeit participant must be one of match participants"));
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn match_result_can_be_undone_from_latest_audit_event() {
+        let path = test_database_path("match_result_can_be_undone");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let recorded = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("win".to_string()),
+            Some("participant_mistral".to_string()),
+            None,
+        )
+        .expect("result should record");
+        let undone =
+            undo_match_result(&path, "project_poolaupot", "match_002").expect("result should undo");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(undone.status, "undone");
+        assert_eq!(undone.undo_of_event_id, recorded.event_id);
+        assert_eq!(undone.match_summary.status, "pending");
+        assert_eq!(undone.match_summary.result_type, "pending");
+        assert!(undone.match_summary.winner_id.is_none());
+        assert!(undone.event_id.is_some());
+        assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn match_result_undo_restores_previous_forfeit_state() {
+        let path = test_database_path("match_result_undo_restores_forfeit");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("forfeit".to_string()),
+            Some("participant_mistral".to_string()),
+            Some("participant_iris".to_string()),
+        )
+        .expect("forfeit should record");
+        let second = record_match_result(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            Some("draw".to_string()),
+            None,
+            None,
+        )
+        .expect("draw should record");
+        let undone =
+            undo_match_result(&path, "project_poolaupot", "match_002").expect("draw should undo");
+
+        assert_eq!(undone.undo_of_event_id, second.event_id);
+        assert_eq!(undone.match_summary.status, "completed");
+        assert_eq!(undone.match_summary.result_type, "forfeit");
+        assert_eq!(
+            undone.match_summary.winner_id.as_deref(),
+            Some("participant_mistral")
+        );
+        assert_eq!(
+            undone.match_summary.forfeit_participant_id.as_deref(),
+            Some("participant_iris")
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn match_result_undo_requires_prior_audit_event() {
+        let path = test_database_path("match_result_undo_requires_event");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = undo_match_result(&path, "project_poolaupot", "match_001")
+            .expect_err("seeded result has no correction event to undo");
+
+        assert!(error
+            .to_string()
+            .contains("match result event for match match_001"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_normalization_settings_default_to_nfkc_lowercase() {
+        let path = test_database_path("normalization_settings_default");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let settings = get_project_normalization_settings(&path, "project_poolaupot")
+            .expect("settings should load");
+
+        assert_eq!(settings.unicode, "NFKC");
+        assert!(!settings.case_sensitive);
+        assert!(settings.trim_whitespace);
+        assert!(settings.ignored_separators.is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_leaderboard_settings_default_to_standard_order() {
+        let path = test_database_path("leaderboard_settings_default");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let settings = get_project_leaderboard_settings(&path, "project_poolaupot")
+            .expect("leaderboard settings should load");
+
+        assert_eq!(
+            settings.tie_breakers,
+            vec!["points", "wins", "winRate", "played", "name"]
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_leaderboard_settings_update_is_audited_and_normalized() {
+        let path = test_database_path("leaderboard_settings_update");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let updated = update_project_leaderboard_settings(
+            &path,
+            "project_poolaupot",
+            LeaderboardSettings {
+                tie_breakers: vec![
+                    "losses".to_string(),
+                    "points".to_string(),
+                    "losses".to_string(),
+                ],
+            },
+        )
+        .expect("leaderboard settings should update");
+        let loaded = get_project_leaderboard_settings(&path, "project_poolaupot")
+            .expect("leaderboard settings should reload");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(updated.status, "updated");
+        assert_eq!(loaded.tie_breakers[0], "losses");
+        assert_eq!(loaded.tie_breakers[1], "points");
+        assert_eq!(loaded.tie_breakers.last().map(String::as_str), Some("name"));
+        assert!(updated.event_id.is_some());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_leaderboard_settings_reject_unknown_tie_breakers() {
+        let path = test_database_path("leaderboard_settings_reject_unknown");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = update_project_leaderboard_settings(
+            &path,
+            "project_poolaupot",
+            LeaderboardSettings {
+                tie_breakers: vec!["coinFlip".to_string()],
+            },
+        )
+        .expect_err("unknown tie-breaker should fail");
+        let health = database_health(&path).expect("health should pass");
+
+        assert!(error
+            .to_string()
+            .contains("unknown leaderboard tie-breaker coinFlip"));
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_automation_rules_are_seeded_and_listed() {
+        let path = test_database_path("automation_rules_seeded");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let rules = get_project_automation_rules(&path, "project_poolaupot")
+            .expect("automation rules should load");
+
+        assert_eq!(rules.project_id, "project_poolaupot");
+        assert_eq!(rules.rule_count, 5);
+        assert_eq!(rules.enabled_count, 3);
+        assert_eq!(rules.rules[0].id, "chat-join-overlay");
+        assert_eq!(rules.rules[0].actions.len(), 3);
+        assert!(rules.updated_at.is_some());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_automation_rules_update_is_audited() {
+        let path = test_database_path("automation_rules_update");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let updated = update_project_automation_rules(
+            &path,
+            "project_poolaupot",
+            vec![AutomationRuleConfig {
+                id: "manual-break".to_string(),
+                label: "Pause stream".to_string(),
+                enabled: true,
+                trigger: "manual".to_string(),
+                actions: vec![json!({
+                    "id": "wait-break",
+                    "kind": "wait",
+                    "durationMs": 1500
+                })],
+            }],
+        )
+        .expect("automation rules should update");
+        let loaded = get_project_automation_rules(&path, "project_poolaupot")
+            .expect("automation rules should reload");
+        let connection = database_connection(&path);
+        let event_type: String = connection
+            .query_row(
+                "SELECT event_type FROM domain_events WHERE id = ?1",
+                params![updated.event_id.as_deref().expect("event id")],
+                |row| row.get(0),
+            )
+            .expect("event should exist");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(updated.status, "updated");
+        assert_eq!(updated.rule_count, 1);
+        assert_eq!(updated.enabled_count, 1);
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(loaded.rules[0].id, "manual-break");
+        assert_eq!(event_type, "automation.rules.changed");
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_automation_rules_reject_secret_payloads() {
+        let path = test_database_path("automation_rules_reject_secret");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = update_project_automation_rules(
+            &path,
+            "project_poolaupot",
+            vec![AutomationRuleConfig {
+                id: "secret-obs".to_string(),
+                label: "Secret OBS".to_string(),
+                enabled: true,
+                trigger: "manual".to_string(),
+                actions: vec![json!({
+                    "id": "switch",
+                    "kind": "obs.scene.switch",
+                    "sceneName": "Stream principal",
+                    "accessToken": "should-not-be-here"
+                })],
+            }],
+        )
+        .expect_err("secret-like payload should fail");
+        let loaded = get_project_automation_rules(&path, "project_poolaupot")
+            .expect("automation rules should remain unchanged");
+        let health = database_health(&path).expect("health should pass");
+
+        assert!(error.to_string().contains("secret-like fields"));
+        assert_eq!(loaded.rule_count, 5);
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_normalization_settings_update_reindexes_participants() {
+        let path = test_database_path("normalization_settings_update");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let updated = update_project_normalization_settings(
+            &path,
+            "project_poolaupot",
+            GameNameNormalizationSettings {
+                case_sensitive: true,
+                trim_whitespace: true,
+                unicode: "NFKC".to_string(),
+                ignored_separators: Vec::new(),
+            },
+        )
+        .expect("settings should update");
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(updated.status, "updated");
+        assert_eq!(participant.normalized_game_name, "DragonYGO");
+        assert!(updated.event_id.is_some());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_normalization_settings_report_conflicts_without_reindexing() {
+        let path = test_database_path("normalization_settings_conflict");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        create_manual_participant(&path, "project_poolaupot", "Dragon-YGO")
+            .expect("hyphenated participant should be created");
+        let conflict = update_project_normalization_settings(
+            &path,
+            "project_poolaupot",
+            GameNameNormalizationSettings {
+                case_sensitive: false,
+                trim_whitespace: true,
+                unicode: "NFKC".to_string(),
+                ignored_separators: vec!["-".to_string()],
+            },
+        )
+        .expect("settings conflict should be reported");
+        let participant = find_participant_by_normalized_name(
+            &database_connection(&path),
+            "project_poolaupot",
+            "dragon-ygo",
+        )
+        .expect("participant lookup should pass")
+        .expect("hyphenated participant should keep old normalized name");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(conflict.status, "conflict");
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert_eq!(conflict.conflicts[0].normalized_game_name, "dragonygo");
+        assert_eq!(conflict.conflicts[0].participants.len(), 2);
+        assert!(conflict.event_id.is_none());
+        assert_eq!(participant.display_name, "Dragon-YGO");
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participants_can_be_listed_and_created_with_audit_event() {
+        let path = test_database_path("participants_can_be_created");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let created = create_manual_participant(&path, "project_poolaupot", "  Solaria  ")
+            .expect("participant should be created");
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(created.status, "created");
+        assert_eq!(created.participant.display_name, "Solaria");
+        assert_eq!(created.participant.normalized_game_name, "solaria");
+        assert!(created.event_id.is_some());
+        assert_eq!(participants.len(), 9);
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn manual_participant_creation_reports_duplicates_without_audit_event() {
+        let path = test_database_path("participant_duplicate");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let duplicate = create_manual_participant(&path, "project_poolaupot", " dragonygo ")
+            .expect("duplicate should be reported");
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(duplicate.status, "duplicate");
+        assert_eq!(duplicate.participant.display_name, "DragonYGO");
+        assert!(duplicate.event_id.is_none());
+        assert_eq!(participants.len(), 8);
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_preview_classifies_creates_duplicates_and_invalid_rows() {
+        let path = test_database_path("participant_csv_preview");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let preview = preview_participant_csv(
+            &path,
+            "project_poolaupot",
+            "PseudoInGame,Source\nSolaria,csv\nDragonYGO,csv\nsolaria,csv\n,missing\n",
+        )
+        .expect("CSV preview should pass");
+
+        assert_eq!(preview.total_rows, 4);
+        assert_eq!(preview.creatable_count, 1);
+        assert_eq!(preview.duplicate_count, 2);
+        assert_eq!(preview.invalid_count, 1);
+        assert_eq!(preview.rows[0].status, "create");
+        assert_eq!(preview.rows[1].status, "duplicateExisting");
+        assert_eq!(preview.rows[2].status, "duplicateCsv");
+        assert_eq!(preview.rows[3].status, "invalid");
+        assert_eq!(
+            preview.rows[1]
+                .existing_participant
+                .as_ref()
+                .expect("existing participant")
+                .display_name,
+            "DragonYGO"
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_preview_rejects_formula_prefixed_names() {
+        let path = test_database_path("participant_csv_preview_formula");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let preview = preview_participant_csv(
+            &path,
+            "project_poolaupot",
+            "PseudoInGame\n=cmd|'/c calc'!A1\n+1+1\n-2+3\n@SUM(A1)\nSolaria\n",
+        )
+        .expect("CSV preview should pass");
+
+        assert_eq!(preview.total_rows, 5);
+        assert_eq!(preview.invalid_count, 4);
+        assert_eq!(preview.creatable_count, 1);
+        for row in &preview.rows[..4] {
+            assert_eq!(row.status, "invalid");
+        }
+        assert_eq!(preview.rows[4].status, "create");
+        assert_eq!(preview.rows[4].display_name, "Solaria");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_import_creates_only_previewed_rows_with_audit_events() {
+        let path = test_database_path("participant_csv_import");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let summary = import_participant_csv(
+            &path,
+            "project_poolaupot",
+            "PseudoInGame,Source\nSolaria,csv\nDragonYGO,csv\nsolaria,csv\n,missing\n",
+        )
+        .expect("CSV import should pass");
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(summary.status, "imported");
+        assert!(summary.import_batch_id.is_some());
+        assert_eq!(summary.created_count, 1);
+        assert_eq!(summary.skipped_count, 3);
+        assert_eq!(summary.event_ids.len(), 1);
+        assert_eq!(summary.participants[0].display_name, "Solaria");
+        assert!(participants
+            .iter()
+            .any(|participant| participant.display_name == "Solaria"));
+        assert_eq!(participants.len(), 9);
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_import_can_be_rolled_back_when_rows_are_untouched() {
+        let path = test_database_path("participant_csv_import_rollback");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let imported =
+            import_participant_csv(&path, "project_poolaupot", "PseudoInGame\nSolaria\n")
+                .expect("CSV import should pass");
+        let rollback = rollback_participant_csv_import(
+            &path,
+            "project_poolaupot",
+            imported
+                .import_batch_id
+                .as_ref()
+                .expect("CSV import batch id"),
+        )
+        .expect("CSV import rollback should pass");
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(rollback.status, "rolledBack");
+        assert_eq!(rollback.removed_count, 1);
+        assert!(rollback.event_id.is_some());
+        assert!(!participants
+            .iter()
+            .any(|participant| participant.display_name == "Solaria"));
+        assert_eq!(participants.len(), 8);
+        assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_csv_import_rollback_blocks_when_rows_have_activity() {
+        let path = test_database_path("participant_csv_import_rollback_blocked");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let imported =
+            import_participant_csv(&path, "project_poolaupot", "PseudoInGame\nSolaria\n")
+                .expect("CSV import should pass");
+        let participant_id = imported.participants[0].id.clone();
+        update_participant_status(&path, "project_poolaupot", &participant_id, "banned")
+            .expect("status update should pass");
+        let rollback = rollback_participant_csv_import(
+            &path,
+            "project_poolaupot",
+            imported
+                .import_batch_id
+                .as_ref()
+                .expect("CSV import batch id"),
+        )
+        .expect("CSV import rollback should be blocked");
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(rollback.status, "blocked");
+        assert_eq!(rollback.removed_count, 0);
+        assert_eq!(rollback.blocked_participants.len(), 1);
+        assert!(rollback.event_id.is_none());
+        assert!(participants
+            .iter()
+            .any(|participant| participant.display_name == "Solaria"));
+        assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn identity_link_request_is_created_when_game_name_matches_existing_participant() {
+        let path = test_database_path("identity_link_request_created");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let summary = request_identity_link(
+            &path,
+            "project_poolaupot",
+            "youtube",
+            "yt_dragon_alt",
+            "DragonYGO",
+        )
+        .expect("identity link request should be created");
+        let requests = list_identity_link_requests(&path, "project_poolaupot")
+            .expect("identity requests should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(summary.status, "pendingReview");
+        assert_eq!(
+            summary
+                .request
+                .as_ref()
+                .expect("request")
+                .participant_display_name,
+            "DragonYGO"
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].platform, "youtube");
+        assert_eq!(health.participant_count, 8);
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn identity_link_request_is_idempotent_for_same_pending_identity() {
+        let path = test_database_path("identity_link_request_idempotent");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        request_identity_link(
+            &path,
+            "project_poolaupot",
+            "youtube",
+            "yt_dragon_alt",
+            "DragonYGO",
+        )
+        .expect("first identity request should pass");
+        let second = request_identity_link(
+            &path,
+            "project_poolaupot",
+            "youtube",
+            "yt_dragon_alt",
+            "DragonYGO",
+        )
+        .expect("second identity request should be idempotent");
+        let requests = list_identity_link_requests(&path, "project_poolaupot")
+            .expect("identity requests should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(second.status, "pendingExisting");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn identity_link_creates_and_links_new_participant_without_review() {
+        let path = test_database_path("identity_link_creates_participant");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let summary = request_identity_link(
+            &path,
+            "project_poolaupot",
+            "twitch",
+            "tw_solaria",
+            "Solaria",
+        )
+        .expect("new identity should create participant");
+        let participant = summary.participant.expect("created participant");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(summary.status, "createdAndLinked");
+        assert_eq!(participant.display_name, "Solaria");
+        assert_eq!(participant.identity_count, 1);
+        assert!(summary.identity_id.is_some());
+        assert_eq!(summary.event_ids.len(), 2);
+        assert_eq!(health.participant_count, 9);
+        assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn chat_registration_creates_and_links_participant() {
+        let path = test_database_path("chat_registration_creates_participant");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let summary = apply_chat_command(
+            &path,
+            "project_poolaupot",
+            "twitch",
+            "tw_solaria",
+            "SolariaChat",
+            "register",
+            Some("Solaria".to_string()),
+            "!inscription Solaria",
+            "chat_001",
+            "2026-08-16T10:00:00.000Z",
+        )
+        .expect("chat registration should apply");
+        let health = database_health(&path).expect("health should pass");
+        let entries = list_project_queue_entries(&path, "project_poolaupot")
+            .expect("queue entries should list");
+
+        assert_eq!(summary.status, "registered");
+        assert_eq!(summary.command_kind, "register");
+        assert_eq!(
+            summary
+                .participant
+                .as_ref()
+                .expect("participant")
+                .display_name,
+            "Solaria"
+        );
+        assert_eq!(
+            summary
+                .participant
+                .as_ref()
+                .expect("participant")
+                .identity_count,
+            1
+        );
+        assert_eq!(summary.event_ids.len(), 2);
+        assert!(entries.is_empty());
+        assert_eq!(health.participant_count, 9);
+        assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn chat_join_existing_identity_creates_queue_entry_and_event() {
+        let path = test_database_path("chat_join_existing_identity");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let joined = apply_chat_command(
+            &path,
+            "project_poolaupot",
+            "twitch",
+            "tw_dragon",
+            "DragonYGO",
+            "join",
+            None,
+            "!join",
+            "chat_002",
+            "2026-08-16T10:01:00.000Z",
+        )
+        .expect("chat join should apply");
+        let duplicate = apply_chat_command(
+            &path,
+            "project_poolaupot",
+            "twitch",
+            "tw_dragon",
+            "DragonYGO",
+            "join",
+            None,
+            "!join",
+            "chat_003",
+            "2026-08-16T10:02:00.000Z",
+        )
+        .expect("second chat join should be idempotent");
+        let entries = list_project_queue_entries(&path, "project_poolaupot")
+            .expect("queue entries should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(joined.status, "joined");
+        assert_eq!(
+            joined.participant.as_ref().expect("participant").id,
+            "participant_dragonygo"
+        );
+        assert!(joined
+            .queue_entry
+            .as_ref()
+            .expect("queue entry")
+            .left_at
+            .is_none());
+        assert_eq!(joined.event_ids.len(), 1);
+        assert_eq!(duplicate.status, "alreadyQueued");
+        assert!(duplicate.event_ids.is_empty());
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].left_at.is_none());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn chat_leave_closes_active_queue_entry() {
+        let path = test_database_path("chat_leave_closes_entry");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        apply_chat_command(
+            &path,
+            "project_poolaupot",
+            "twitch",
+            "tw_dragon",
+            "DragonYGO",
+            "join",
+            None,
+            "!join",
+            "chat_004",
+            "2026-08-16T10:03:00.000Z",
+        )
+        .expect("chat join should apply");
+        let left = apply_chat_command(
+            &path,
+            "project_poolaupot",
+            "twitch",
+            "tw_dragon",
+            "DragonYGO",
+            "leave",
+            None,
+            "!leave",
+            "chat_005",
+            "2026-08-16T10:04:00.000Z",
+        )
+        .expect("chat leave should apply");
+        let entries = list_project_queue_entries(&path, "project_poolaupot")
+            .expect("queue entries should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(left.status, "left");
+        assert_eq!(left.event_ids.len(), 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].state, "left");
+        assert_eq!(
+            entries[0].left_at.as_deref(),
+            Some("2026-08-16T10:04:00.000Z")
+        );
+        assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn chat_join_matching_name_creates_pending_identity_review_without_queue_entry() {
+        let path = test_database_path("chat_join_pending_identity_review");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let summary = apply_chat_command(
+            &path,
+            "project_poolaupot",
+            "youtube",
+            "yt_dragon_alt",
+            "DragonYGO",
+            "join",
+            None,
+            "!join",
+            "chat_006",
+            "2026-08-16T10:05:00.000Z",
+        )
+        .expect("chat join should create pending review");
+        let requests = list_identity_link_requests(&path, "project_poolaupot")
+            .expect("identity requests should list");
+        let entries = list_project_queue_entries(&path, "project_poolaupot")
+            .expect("queue entries should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(summary.status, "pendingReview");
+        assert!(summary.queue_entry.is_none());
+        assert_eq!(summary.event_ids.len(), 1);
+        assert_eq!(requests.len(), 1);
+        assert!(entries.is_empty());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn identity_link_request_approval_links_identity_and_clears_pending_queue() {
+        let path = test_database_path("identity_link_request_approval");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let requested = request_identity_link(
+            &path,
+            "project_poolaupot",
+            "youtube",
+            "yt_dragon_alt",
+            "DragonYGO",
+        )
+        .expect("identity request should pass");
+        let request_id = requested.request.expect("request").id;
+        let approved =
+            resolve_identity_link_request(&path, "project_poolaupot", &request_id, "approve")
+                .expect("request should be approved");
+        let requests = list_identity_link_requests(&path, "project_poolaupot")
+            .expect("identity requests should list");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.request.status, "approved");
+        assert_eq!(approved.participant.display_name, "DragonYGO");
+        assert_eq!(approved.participant.identity_count, 2);
+        assert!(approved.identity_id.is_some());
+        assert!(approved.event_id.is_some());
+        assert!(requests.is_empty());
+        assert_eq!(health.event_count, 4);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_status_changes_are_audited() {
+        let path = test_database_path("participant_status_changes_are_audited");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let updated = update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "banned",
+        )
+        .expect("status should update");
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(updated.status, "updated");
+        assert_eq!(updated.previous_status, "active");
+        assert_eq!(updated.participant.status, "banned");
+        assert_eq!(participant.status, "banned");
+        assert!(updated.event_id.is_some());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn unchanged_participant_status_does_not_create_event() {
+        let path = test_database_path("unchanged_participant_status");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let unchanged = update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "active",
+        )
+        .expect("same status should be accepted");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(unchanged.status, "unchanged");
+        assert!(unchanged.event_id.is_none());
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_rename_updates_name_and_writes_audit_event() {
+        let path = test_database_path("participant_rename");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let renamed = rename_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            " Dragon Prime ",
+        )
+        .expect("rename should pass");
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(renamed.status, "updated");
+        assert_eq!(renamed.previous_display_name.as_deref(), Some("DragonYGO"));
+        assert_eq!(renamed.participant.display_name, "Dragon Prime");
+        assert_eq!(renamed.participant.normalized_game_name, "dragon prime");
+        assert_eq!(participant.display_name, "Dragon Prime");
+        assert!(renamed.event_id.is_some());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_rename_reports_duplicates_without_event() {
+        let path = test_database_path("participant_rename_duplicate");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let duplicate = rename_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "mistral",
+        )
+        .expect("duplicate should be reported");
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(duplicate.status, "duplicate");
+        assert_eq!(duplicate.participant.display_name, "Mistral");
+        assert_eq!(participant.display_name, "DragonYGO");
+        assert!(duplicate.event_id.is_none());
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_delete_archives_when_related_activity_exists() {
+        let path = test_database_path("participant_delete_archives_with_activity");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let deleted =
+            delete_or_archive_participant(&path, "project_poolaupot", "participant_dragonygo")
+                .expect("participant should be archived");
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should still exist");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(deleted.status, "archived");
+        assert_eq!(
+            deleted
+                .participant
+                .as_ref()
+                .expect("archived participant")
+                .status,
+            "archived"
+        );
+        assert!(deleted.related_activity_count > 0);
+        assert!(deleted.event_id.is_some());
+        assert_eq!(participant.status, "archived");
+        assert_eq!(health.participant_count, 8);
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_delete_is_idempotent_for_already_archived_rows() {
+        let path = test_database_path("participant_delete_already_archived");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        delete_or_archive_participant(&path, "project_poolaupot", "participant_dragonygo")
+            .expect("first delete should archive");
+        let second =
+            delete_or_archive_participant(&path, "project_poolaupot", "participant_dragonygo")
+                .expect("second delete should be a no-op");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(second.status, "alreadyArchived");
+        assert!(second.participant.is_some());
+        assert!(second.event_id.is_none());
+        assert!(second.related_activity_count > 0);
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn participant_delete_removes_rows_without_related_activity() {
+        let path = test_database_path("participant_delete_without_activity");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        {
+            let connection = database_connection(&path);
+            connection
+                .execute(
+                    "INSERT INTO participants
+                      (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+                    rusqlite::params![
+                        "participant_no_history",
+                        "project_poolaupot",
+                        "No History",
+                        "no history",
+                        "2026-08-15T02:00:00.000Z"
+                    ],
+                )
+                .expect("participant fixture should insert");
+        }
+
+        let deleted =
+            delete_or_archive_participant(&path, "project_poolaupot", "participant_no_history")
+                .expect("participant should be hard-deleted");
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_no_history")
+                .expect("participant lookup should pass");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(deleted.status, "deleted");
+        assert!(deleted.participant.is_none());
+        assert_eq!(deleted.related_activity_count, 0);
+        assert!(deleted.event_id.is_some());
+        assert!(participant.is_none());
+        assert_eq!(health.participant_count, 8);
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn official_draw_records_event_and_snapshot() {
+        let path = test_database_path("official_draw_records_event_and_snapshot");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let audit = serde_json::json!({
+            "seed": "poolaupot-test-seed",
+            "algorithm": "poolaupot.weighted-without-replacement.v1",
+            "engineVersion": "0.1.0",
+            "generatedAt": "2026-08-15T03:00:00.000Z",
+            "selectedParticipantIds": ["participant_dragonygo"],
+            "candidates": []
+        });
+        let summary = record_official_draw(&path, "project_poolaupot", audit)
+            .expect("official draw should be recorded");
+        let connection = database_connection(&path);
+        let event_type: String = connection
+            .query_row(
+                "SELECT event_type FROM domain_events WHERE id = ?1",
+                params![summary.event_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("event should exist");
+        let event_snapshot_id: String = connection
+            .query_row(
+                "SELECT json_extract(payload_json, '$.snapshotId') FROM domain_events WHERE id = ?1",
+                params![summary.event_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("event should reference snapshot");
+        let snapshot_reason: String = connection
+            .query_row(
+                "SELECT reason FROM snapshots WHERE id = ?1",
+                params![summary.snapshot_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("snapshot should exist");
+        let snapshot_event_id: String = connection
+            .query_row(
+                "SELECT json_extract(payload_json, '$.eventId') FROM snapshots WHERE id = ?1",
+                params![summary.snapshot_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("snapshot should reference event");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(summary.status, "recorded");
+        assert_eq!(summary.selected_count, 1);
+        assert_eq!(event_type, "draw.completed");
+        assert_eq!(event_snapshot_id, summary.snapshot_id);
+        assert_eq!(snapshot_reason, "draw.official");
+        assert_eq!(snapshot_event_id, summary.event_id);
+        assert_eq!(
+            count_rows(&connection, "snapshots").expect("snapshots should count"),
+            1
+        );
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn official_draw_audit_history_lists_persisted_snapshots() {
+        let path = test_database_path("official_draw_audit_history");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let audit = serde_json::json!({
+            "seed": "poolaupot-history-seed",
+            "algorithm": "poolaupot.weighted-without-replacement.v1",
+            "engineVersion": "0.1.0",
+            "generatedAt": "2026-08-15T03:00:00.000Z",
+            "selectedParticipantIds": ["participant_dragonygo", "participant_mistral"],
+            "candidates": []
+        });
+        let recorded = record_official_draw(&path, "project_poolaupot", audit.clone())
+            .expect("official draw should be recorded");
+        let history = list_official_draw_audits(&path, "project_poolaupot", 8)
+            .expect("official draw history should list");
+
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].snapshot_id, recorded.snapshot_id);
+        assert_eq!(
+            history[0].event_id.as_deref(),
+            Some(recorded.event_id.as_str())
+        );
+        assert_eq!(history[0].seed.as_deref(), Some("poolaupot-history-seed"));
+        assert_eq!(history[0].selected_count, 2);
+        assert_eq!(
+            history[0].selected_participant_ids,
+            vec![
+                "participant_dragonygo".to_string(),
+                "participant_mistral".to_string()
+            ]
+        );
+        assert_eq!(history[0].audit, audit);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn official_draw_audit_export_writes_portable_json_without_secrets() {
+        let path = test_database_path("official_draw_audit_export");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_audit_export_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let audit = serde_json::json!({
+            "seed": "poolaupot-export-seed",
+            "algorithm": "poolaupot.weighted-without-replacement.v1",
+            "engineVersion": "0.1.0",
+            "generatedAt": "2026-08-15T03:00:00.000Z",
+            "selectedParticipantIds": ["participant_dragonygo"],
+            "candidates": []
+        });
+        let recorded = record_official_draw(&path, "project_poolaupot", audit)
+            .expect("official draw should be recorded");
+        let summary = export_official_draw_audit_to_directory(
+            &path,
+            &export_dir,
+            "project_poolaupot",
+            &recorded.snapshot_id,
+        )
+        .expect("official draw audit export should pass");
+        let payload = fs::read_to_string(&summary.path).expect("audit export should be readable");
+        let value: serde_json::Value =
+            serde_json::from_str(&payload).expect("audit export should be valid json");
+
+        assert_eq!(summary.snapshot_id, recorded.snapshot_id);
+        assert_eq!(
+            summary.event_id.as_deref(),
+            Some(recorded.event_id.as_str())
+        );
+        assert_eq!(summary.selected_count, 1);
+        assert!(summary.path.ends_with(".poolaupot.draw-audit.json"));
+        assert_eq!(value["format"], "poolaupot.official-draw-audit.export");
+        assert_eq!(value["formatVersion"], 1);
+        assert_eq!(value["containsSecrets"], false);
+        assert_eq!(value["snapshotId"], recorded.snapshot_id);
+        assert_eq!(value["eventId"], recorded.event_id);
+        assert_eq!(value["seed"], "poolaupot-export-seed");
+        assert_eq!(value["selectedParticipantIds"][0], "participant_dragonygo");
+        assert!(value.get("oauthTokens").is_none());
+
+        cleanup_database_files(&path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn official_draw_audit_export_can_be_listed_and_read_without_importing_project() {
+        let path = test_database_path("official_draw_audit_export_read");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_audit_read_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let audit = serde_json::json!({
+            "seed": "poolaupot-read-seed",
+            "algorithm": "poolaupot.weighted-without-replacement.v1",
+            "engineVersion": "0.1.0",
+            "generatedAt": "2026-08-15T03:00:00.000Z",
+            "selectedParticipantIds": ["participant_mistral"],
+            "candidates": []
+        });
+        let recorded = record_official_draw(&path, "project_poolaupot", audit)
+            .expect("official draw should be recorded");
+        export_official_draw_audit_to_directory(
+            &path,
+            &export_dir,
+            "project_poolaupot",
+            &recorded.snapshot_id,
+        )
+        .expect("official draw audit export should pass");
+        let exports =
+            list_official_draw_audit_exports(&export_dir).expect("audit exports should list");
+        let opened =
+            read_official_draw_audit_export_from_directory(&export_dir, &exports[0].file_name)
+                .expect("audit export should open read-only");
+
+        assert_eq!(exports.len(), 1);
+        assert!(exports[0].file_name.ends_with(".poolaupot.draw-audit.json"));
+        assert_eq!(opened.snapshot_id, recorded.snapshot_id);
+        assert_eq!(opened.event_id.as_deref(), Some(recorded.event_id.as_str()));
+        assert_eq!(opened.seed.as_deref(), Some("poolaupot-read-seed"));
+        assert_eq!(opened.selected_count, 1);
+        assert_eq!(opened.selected_participant_ids, vec!["participant_mistral"]);
+        assert_eq!(
+            database_health(&path)
+                .expect("health should pass")
+                .event_count,
+            3
+        );
+
+        cleanup_database_files(&path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn official_draw_rejects_empty_selection_without_audit_rows() {
+        let path = test_database_path("official_draw_rejects_empty_selection");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let audit = serde_json::json!({
+            "seed": "poolaupot-test-seed",
+            "algorithm": "poolaupot.weighted-without-replacement.v1",
+            "engineVersion": "0.1.0",
+            "generatedAt": "2026-08-15T03:00:00.000Z",
+            "selectedParticipantIds": [],
+            "candidates": []
+        });
+        let error = record_official_draw(&path, "project_poolaupot", audit)
+            .expect_err("empty selection should be rejected");
+        let connection = database_connection(&path);
+        let health = database_health(&path).expect("health should pass");
+
+        assert!(error.to_string().contains("at least one participant"));
+        assert_eq!(
+            count_rows(&connection, "snapshots").expect("snapshots should count"),
+            0
+        );
+        assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn export_writes_portable_project_without_secrets() {
+        let path = test_database_path("export_writes_portable_project_without_secrets");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_export_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let summary = export_project_to_directory(&path, &export_dir, "project_poolaupot")
+            .expect("export should pass");
+        let payload = fs::read_to_string(&summary.path).expect("export file should be readable");
+        let value: serde_json::Value =
+            serde_json::from_str(&payload).expect("export should be valid json");
+
+        assert_eq!(summary.participant_count, 8);
+        assert_eq!(summary.event_count, 2);
+        assert_eq!(value["containsSecrets"], false);
+        assert_eq!(
+            value["participants"]
+                .as_array()
+                .expect("participants")
+                .len(),
+            8
+        );
+        assert_eq!(value["matches"].as_array().expect("matches").len(), 3);
+        assert_eq!(
+            value["automationRules"]
+                .as_array()
+                .expect("automation rules")
+                .len(),
+            5
+        );
+        assert!(value.get("oauthTokens").is_none());
+        assert!(value.get("obsCredentials").is_none());
+
+        cleanup_database_files(&path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn export_can_be_listed_and_imported_into_empty_database() {
+        let source_path = test_database_path("export_roundtrip_source");
+        let restore_path = test_database_path("export_roundtrip_restore");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_export_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&source_path).expect("sample seed should pass");
+        export_project_to_directory(&source_path, &export_dir, "project_poolaupot")
+            .expect("export should pass");
+
+        let exports = list_project_exports(&export_dir).expect("exports should be listed");
+        assert_eq!(exports.len(), 1);
+
+        let imported =
+            import_project_export_from_directory(&restore_path, &export_dir, &exports[0].file_name)
+                .expect("import should pass");
+        let health = database_health(&restore_path).expect("restored db should open");
+        let restored_matches = list_project_matches(&restore_path, "project_poolaupot")
+            .expect("restored matches should list");
+        let restored_automation_rules =
+            get_project_automation_rules(&restore_path, "project_poolaupot")
+                .expect("restored automation rules should list");
+        let already_present =
+            import_project_export_from_directory(&restore_path, &export_dir, &exports[0].file_name)
+                .expect("second import should not overwrite");
+
+        assert_eq!(imported.status, "imported");
+        assert_eq!(already_present.status, "alreadyPresent");
+        assert_eq!(health.project_count, 1);
+        assert_eq!(health.season_count, 1);
+        assert_eq!(health.participant_count, 8);
+        assert_eq!(health.event_count, 2);
+        assert_eq!(restored_matches.len(), 3);
+        assert_eq!(restored_automation_rules.rule_count, 5);
+        assert_eq!(restored_automation_rules.enabled_count, 3);
+
+        cleanup_database_files(&source_path);
+        cleanup_database_files(&restore_path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn import_refuses_exports_marked_as_containing_secrets() {
+        let source_path = test_database_path("import_refuses_secret_source");
+        let restore_path = test_database_path("import_refuses_secret_restore");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_export_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&source_path).expect("sample seed should pass");
+        let summary = export_project_to_directory(&source_path, &export_dir, "project_poolaupot")
+            .expect("export should pass");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary.path).expect("export should read"))
+                .expect("export should parse");
+        value["containsSecrets"] = serde_json::Value::Bool(true);
+        fs::write(
+            &summary.path,
+            serde_json::to_vec_pretty(&value).expect("json should write"),
+        )
+        .expect("export should be overwritten");
+
+        let exports = list_project_exports(&export_dir).expect("exports should be listed");
+        let error =
+            import_project_export_from_directory(&restore_path, &export_dir, &exports[0].file_name)
+                .expect_err("secret export should be refused");
+
+        assert!(error.to_string().contains("containing secrets"));
+
+        cleanup_database_files(&source_path);
+        cleanup_database_files(&restore_path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    fn test_database_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("poolaupot_{name}_{}.sqlite3", uuid::Uuid::new_v4()))
+    }
+
+    fn cleanup_database_files(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let file = PathBuf::from(format!("{}{}", path.display(), suffix));
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    fn database_connection(path: &Path) -> Connection {
+        open_initialized_connection(path).expect("database should open")
+    }
+}

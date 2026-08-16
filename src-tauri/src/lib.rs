@@ -1,0 +1,452 @@
+use serde::Serialize;
+use tauri::Manager;
+
+mod storage;
+
+#[derive(Debug, Serialize)]
+struct AppHealth {
+    app: &'static str,
+    version: &'static str,
+    local_first: bool,
+}
+
+#[tauri::command]
+fn app_health() -> AppHealth {
+    AppHealth {
+        app: "PoolAuPot",
+        version: env!("CARGO_PKG_VERSION"),
+        local_first: true,
+    }
+}
+
+#[tauri::command]
+fn database_health(app: tauri::AppHandle) -> Result<storage::DatabaseHealth, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::database_health(&path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn seed_sample_project(app: tauri::AppHandle) -> Result<storage::SeedSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::seed_sample_project(&path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_projects(app: tauri::AppHandle) -> Result<Vec<storage::ProjectSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_projects(&path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_project_participants(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::ParticipantSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_project_participants(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_project_queue_entries(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::QueueEntrySummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_project_queue_entries(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_project_matches(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::MatchSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_project_matches(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn record_match_result(
+    app: tauri::AppHandle,
+    project_id: String,
+    match_id: String,
+    result_type: Option<String>,
+    winner_id: Option<String>,
+    forfeit_participant_id: Option<String>,
+) -> Result<storage::RecordMatchResultSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::record_match_result(
+        &path,
+        &project_id,
+        &match_id,
+        result_type,
+        winner_id,
+        forfeit_participant_id,
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn undo_match_result(
+    app: tauri::AppHandle,
+    project_id: String,
+    match_id: String,
+) -> Result<storage::RecordMatchResultSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::undo_match_result(&path, &project_id, &match_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn record_official_draw(
+    app: tauri::AppHandle,
+    project_id: String,
+    audit: serde_json::Value,
+) -> Result<storage::RecordOfficialDrawSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::record_official_draw(&path, &project_id, audit).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_official_draw_audits(
+    app: tauri::AppHandle,
+    project_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<storage::OfficialDrawAuditSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_official_draw_audits(&path, &project_id, limit.unwrap_or(8))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_project_normalization_settings(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::GameNameNormalizationSettings, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::get_project_normalization_settings(&path, &project_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn update_project_normalization_settings(
+    app: tauri::AppHandle,
+    project_id: String,
+    settings: storage::GameNameNormalizationSettings,
+) -> Result<storage::UpdateNormalizationSettingsSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::update_project_normalization_settings(&path, &project_id, settings)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_project_leaderboard_settings(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::LeaderboardSettings, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::get_project_leaderboard_settings(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn update_project_leaderboard_settings(
+    app: tauri::AppHandle,
+    project_id: String,
+    settings: storage::LeaderboardSettings,
+) -> Result<storage::UpdateLeaderboardSettingsSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::update_project_leaderboard_settings(&path, &project_id, settings)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_project_automation_rules(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::ProjectAutomationRulesSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::get_project_automation_rules(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn update_project_automation_rules(
+    app: tauri::AppHandle,
+    project_id: String,
+    rules: Vec<storage::AutomationRuleConfig>,
+) -> Result<storage::UpdateAutomationRulesSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::update_project_automation_rules(&path, &project_id, rules)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn create_manual_participant(
+    app: tauri::AppHandle,
+    project_id: String,
+    display_name: String,
+) -> Result<storage::CreateParticipantSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::create_manual_participant(&path, &project_id, &display_name)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn preview_participant_csv(
+    app: tauri::AppHandle,
+    project_id: String,
+    csv_text: String,
+) -> Result<storage::CsvParticipantPreviewSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::preview_participant_csv(&path, &project_id, &csv_text)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn import_participant_csv(
+    app: tauri::AppHandle,
+    project_id: String,
+    csv_text: String,
+) -> Result<storage::ImportParticipantCsvSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::import_participant_csv(&path, &project_id, &csv_text)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn rollback_participant_csv_import(
+    app: tauri::AppHandle,
+    project_id: String,
+    import_batch_id: String,
+) -> Result<storage::RollbackParticipantCsvImportSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::rollback_participant_csv_import(&path, &project_id, &import_batch_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn request_identity_link(
+    app: tauri::AppHandle,
+    project_id: String,
+    platform: String,
+    stable_platform_id: String,
+    display_name: String,
+) -> Result<storage::RequestIdentityLinkSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::request_identity_link(
+        &path,
+        &project_id,
+        &platform,
+        &stable_platform_id,
+        &display_name,
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_identity_link_requests(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::IdentityLinkRequestSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_identity_link_requests(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn resolve_identity_link_request(
+    app: tauri::AppHandle,
+    project_id: String,
+    request_id: String,
+    decision: String,
+) -> Result<storage::ResolveIdentityLinkRequestSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::resolve_identity_link_request(&path, &project_id, &request_id, &decision)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn apply_chat_command(
+    app: tauri::AppHandle,
+    project_id: String,
+    platform: String,
+    stable_platform_id: String,
+    display_name: String,
+    command_kind: String,
+    game_name: Option<String>,
+    raw_text: String,
+    message_id: String,
+    received_at: String,
+) -> Result<storage::ApplyChatCommandSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::apply_chat_command(
+        &path,
+        &project_id,
+        &platform,
+        &stable_platform_id,
+        &display_name,
+        &command_kind,
+        game_name,
+        &raw_text,
+        &message_id,
+        &received_at,
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn update_participant_status(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_id: String,
+    status: String,
+) -> Result<storage::UpdateParticipantStatusSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::update_participant_status(&path, &project_id, &participant_id, &status)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn rename_participant(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_id: String,
+    display_name: String,
+) -> Result<storage::RenameParticipantSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::rename_participant(&path, &project_id, &participant_id, &display_name)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn delete_or_archive_participant(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_id: String,
+) -> Result<storage::DeleteParticipantSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::delete_or_archive_participant(&path, &project_id, &participant_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn export_project_to_app_data(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::ExportSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::export_project_to_directory(&path, &export_dir, &project_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn export_official_draw_audit_to_app_data(
+    app: tauri::AppHandle,
+    project_id: String,
+    snapshot_id: String,
+) -> Result<storage::ExportOfficialDrawAuditSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::export_official_draw_audit_to_directory(&path, &export_dir, &project_id, &snapshot_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_project_exports(app: tauri::AppHandle) -> Result<Vec<storage::LocalExportSummary>, String> {
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::list_project_exports(&export_dir).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_official_draw_audit_exports(
+    app: tauri::AppHandle,
+) -> Result<Vec<storage::LocalExportSummary>, String> {
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::list_official_draw_audit_exports(&export_dir).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn read_official_draw_audit_export_from_app_data(
+    app: tauri::AppHandle,
+    file_name: String,
+) -> Result<storage::ReadOfficialDrawAuditExportSummary, String> {
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::read_official_draw_audit_export_from_directory(&export_dir, &file_name)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn import_project_export_from_app_data(
+    app: tauri::AppHandle,
+    file_name: String,
+) -> Result<storage::ImportSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::import_project_export_from_directory(&path, &export_dir, &file_name)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            app_health,
+            database_health,
+            seed_sample_project,
+            list_projects,
+            list_project_participants,
+            list_project_queue_entries,
+            list_project_matches,
+            record_match_result,
+            undo_match_result,
+            record_official_draw,
+            list_official_draw_audits,
+            get_project_normalization_settings,
+            update_project_normalization_settings,
+            get_project_leaderboard_settings,
+            update_project_leaderboard_settings,
+            get_project_automation_rules,
+            update_project_automation_rules,
+            create_manual_participant,
+            preview_participant_csv,
+            import_participant_csv,
+            rollback_participant_csv_import,
+            request_identity_link,
+            list_identity_link_requests,
+            resolve_identity_link_request,
+            apply_chat_command,
+            update_participant_status,
+            rename_participant,
+            delete_or_archive_participant,
+            export_project_to_app_data,
+            export_official_draw_audit_to_app_data,
+            list_project_exports,
+            list_official_draw_audit_exports,
+            read_official_draw_audit_export_from_app_data,
+            import_project_export_from_app_data
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run PoolAuPot");
+}

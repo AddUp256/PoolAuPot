@@ -1,0 +1,777 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { AutomationRule } from "../domain/automation";
+
+type PersistenceMode = "checking" | "tauri-sqlite" | "web-preview";
+
+export interface PersistenceHealth {
+  available: boolean;
+  mode: PersistenceMode;
+  schemaVersion: number;
+  latestSchemaVersion: number;
+  journalMode: string;
+  projectCount: number;
+  seasonCount: number;
+  participantCount: number;
+  eventCount: number;
+  error?: string;
+}
+
+export interface SeedSummary {
+  projectId: string;
+  seasonId: string;
+  participantCount: number;
+  eventCount: number;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  localState: string;
+  syncMode: string;
+  updatedAt: string;
+  seasonCount: number;
+  participantCount: number;
+  eventCount: number;
+}
+
+export interface ExportSummary {
+  projectId: string;
+  projectName: string;
+  path: string;
+  bytes: number;
+  participantCount: number;
+  eventCount: number;
+  exportedAt: string;
+}
+
+export interface ExportOfficialDrawAuditSummary {
+  projectId: string;
+  snapshotId: string;
+  eventId: string | null;
+  path: string;
+  bytes: number;
+  selectedCount: number;
+  exportedAt: string;
+}
+
+export interface ReadOfficialDrawAuditExportSummary {
+  fileName: string;
+  path: string;
+  exportedAt: string;
+  formatVersion: number;
+  projectId: string;
+  seasonId: string | null;
+  snapshotId: string;
+  eventId: string | null;
+  createdAt: string;
+  actorId: string;
+  installationId: string;
+  seed: string | null;
+  selectedCount: number;
+  selectedParticipantIds: string[];
+  audit: unknown;
+}
+
+export interface LocalExportSummary {
+  fileName: string;
+  path: string;
+  bytes: number;
+}
+
+export interface ImportSummary {
+  projectId: string;
+  projectName: string;
+  status: "imported" | "alreadyPresent";
+  participantCount: number;
+  eventCount: number;
+}
+
+export interface LocalParticipantSummary {
+  id: string;
+  projectId: string;
+  displayName: string;
+  normalizedGameName: string;
+  status: "active" | "deregistered" | "banned" | "archived";
+  createdAt: string;
+  updatedAt: string;
+  identityCount: number;
+}
+
+export interface LocalQueueEntrySummary {
+  id: string;
+  queueId: string;
+  projectId: string;
+  seasonId: string;
+  participantId: string;
+  participantDisplayName: string;
+  state: "active" | "left";
+  joinedAt: string;
+  leftAt: string | null;
+  source: string;
+}
+
+export interface RecordOfficialDrawSummary {
+  status: "recorded";
+  eventId: string;
+  snapshotId: string;
+  selectedCount: number;
+}
+
+export interface OfficialDrawAuditSummary {
+  snapshotId: string;
+  eventId: string | null;
+  projectId: string;
+  seasonId: string | null;
+  createdAt: string;
+  actorId: string;
+  installationId: string;
+  seed: string | null;
+  selectedCount: number;
+  selectedParticipantIds: string[];
+  audit: unknown;
+}
+
+export interface GameNameNormalizationSettings {
+  caseSensitive: boolean;
+  trimWhitespace: boolean;
+  unicode: "none" | "NFC" | "NFD" | "NFKC" | "NFKD";
+  ignoredSeparators: string[];
+}
+
+export interface NormalizationConflictSummary {
+  normalizedGameName: string;
+  participants: LocalParticipantSummary[];
+}
+
+export interface UpdateNormalizationSettingsSummary {
+  status: "updated" | "unchanged" | "conflict";
+  settings: GameNameNormalizationSettings;
+  conflicts: NormalizationConflictSummary[];
+  eventId: string | null;
+}
+
+export type LeaderboardTieBreaker =
+  | "points"
+  | "wins"
+  | "winRate"
+  | "played"
+  | "draws"
+  | "losses"
+  | "name";
+
+export interface LeaderboardSettings {
+  tieBreakers: LeaderboardTieBreaker[];
+}
+
+export interface UpdateLeaderboardSettingsSummary {
+  status: "updated" | "unchanged";
+  settings: LeaderboardSettings;
+  eventId: string | null;
+}
+
+export interface ProjectAutomationRulesSummary {
+  projectId: string;
+  ruleCount: number;
+  enabledCount: number;
+  updatedAt: string | null;
+  rules: AutomationRule[];
+}
+
+export interface UpdateAutomationRulesSummary {
+  status: "updated" | "unchanged";
+  ruleCount: number;
+  enabledCount: number;
+  eventId: string | null;
+  rules: AutomationRule[];
+}
+
+export interface CreateParticipantSummary {
+  status: "created" | "duplicate";
+  participant: LocalParticipantSummary;
+  eventId: string | null;
+}
+
+export interface CsvParticipantPreviewRow {
+  rowNumber: number;
+  displayName: string;
+  normalizedGameName: string | null;
+  status: "create" | "duplicateExisting" | "duplicateCsv" | "invalid";
+  reason: string | null;
+  existingParticipant: LocalParticipantSummary | null;
+}
+
+export interface CsvParticipantPreviewSummary {
+  totalRows: number;
+  creatableCount: number;
+  duplicateCount: number;
+  invalidCount: number;
+  rows: CsvParticipantPreviewRow[];
+}
+
+export interface ImportParticipantCsvSummary {
+  status: "imported" | "noChanges";
+  importBatchId: string | null;
+  createdCount: number;
+  skippedCount: number;
+  eventIds: string[];
+  participants: LocalParticipantSummary[];
+  preview: CsvParticipantPreviewSummary;
+}
+
+export interface RollbackParticipantCsvImportSummary {
+  status: "rolledBack" | "blocked" | "alreadyRolledBack";
+  importBatchId: string;
+  removedCount: number;
+  blockedParticipants: LocalParticipantSummary[];
+  eventId: string | null;
+}
+
+export type IdentityPlatform = "twitch" | "youtube" | "manual" | "csv";
+
+export interface IdentityLinkRequestSummary {
+  id: string;
+  projectId: string;
+  participantId: string;
+  participantDisplayName: string;
+  platform: IdentityPlatform;
+  stablePlatformId: string;
+  displayName: string;
+  normalizedGameName: string;
+  status: "pending" | "approved" | "rejected";
+  requestedAt: string;
+  resolvedAt: string | null;
+}
+
+export interface RequestIdentityLinkSummary {
+  status: "alreadyLinked" | "createdAndLinked" | "pendingReview" | "pendingExisting";
+  participant: LocalParticipantSummary | null;
+  request: IdentityLinkRequestSummary | null;
+  identityId: string | null;
+  eventIds: string[];
+}
+
+export interface ResolveIdentityLinkRequestSummary {
+  status: "approved" | "rejected" | "alreadyResolved";
+  participant: LocalParticipantSummary;
+  request: IdentityLinkRequestSummary;
+  identityId: string | null;
+  eventId: string | null;
+}
+
+export interface ApplyChatCommandInput {
+  platform: "twitch" | "youtube";
+  stablePlatformId: string;
+  displayName: string;
+  commandKind: "register" | "join" | "leave";
+  gameName: string | null;
+  rawText: string;
+  messageId: string;
+  receivedAt: string;
+}
+
+export interface ApplyChatCommandSummary {
+  status:
+    | "registered"
+    | "alreadyRegistered"
+    | "pendingReview"
+    | "joined"
+    | "alreadyQueued"
+    | "left"
+    | "notQueued"
+    | "notRegistered"
+    | "participantBlocked";
+  commandKind: ApplyChatCommandInput["commandKind"];
+  participant: LocalParticipantSummary | null;
+  queueEntry: LocalQueueEntrySummary | null;
+  request: IdentityLinkRequestSummary | null;
+  eventIds: string[];
+}
+
+export interface UpdateParticipantStatusSummary {
+  status: "updated" | "unchanged";
+  participant: LocalParticipantSummary;
+  previousStatus: LocalParticipantSummary["status"];
+  eventId: string | null;
+}
+
+export interface RenameParticipantSummary {
+  status: "updated" | "unchanged" | "duplicate";
+  participant: LocalParticipantSummary;
+  previousDisplayName: string | null;
+  previousNormalizedGameName: string | null;
+  eventId: string | null;
+}
+
+export interface DeleteParticipantSummary {
+  status: "deleted" | "archived" | "alreadyArchived";
+  participant: LocalParticipantSummary | null;
+  eventId: string | null;
+  relatedActivityCount: number;
+}
+
+export type MatchResultType = "pending" | "win" | "draw" | "forfeit" | "voided";
+
+export interface MatchSummary {
+  id: string;
+  projectId: string;
+  seasonId: string | null;
+  participantAId: string;
+  participantADisplayName: string;
+  participantBId: string;
+  participantBDisplayName: string;
+  winnerId: string | null;
+  winnerDisplayName: string | null;
+  resultType: MatchResultType;
+  forfeitParticipantId: string | null;
+  forfeitParticipantDisplayName: string | null;
+  status: "pending" | "completed" | "voided";
+  source: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RecordMatchResultSummary {
+  status: "recorded" | "unchanged" | "undone";
+  matchSummary: MatchSummary;
+  previousWinnerId: string | null;
+  previousStatus: MatchSummary["status"];
+  previousResultType: MatchResultType;
+  previousForfeitParticipantId: string | null;
+  undoOfEventId: string | null;
+  eventId: string | null;
+}
+
+export interface RecordMatchResultInput {
+  resultType: MatchResultType;
+  winnerId?: string | null;
+  forfeitParticipantId?: string | null;
+}
+
+const webPreviewHealth: PersistenceHealth = {
+  available: false,
+  mode: "web-preview",
+  schemaVersion: 0,
+  latestSchemaVersion: 0,
+  journalMode: "memory",
+  projectCount: 0,
+  seasonCount: 0,
+  participantCount: 0,
+  eventCount: 0
+};
+
+export const checkingPersistenceHealth: PersistenceHealth = {
+  ...webPreviewHealth,
+  mode: "checking",
+  journalMode: "checking"
+};
+
+export async function readDatabaseHealth(): Promise<PersistenceHealth> {
+  if (!isTauriRuntime()) {
+    return webPreviewHealth;
+  }
+
+  try {
+    const health = await invoke<Omit<PersistenceHealth, "available" | "mode">>("database_health");
+    return {
+      ...health,
+      available: health.schemaVersion === health.latestSchemaVersion,
+      mode: "tauri-sqlite"
+    };
+  } catch (error) {
+    return {
+      ...webPreviewHealth,
+      mode: "tauri-sqlite",
+      journalMode: "error",
+      error: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+export async function seedLocalSampleProject(): Promise<SeedSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<SeedSummary>("seed_sample_project");
+}
+
+export async function listLocalProjects(): Promise<ProjectSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<ProjectSummary[]>("list_projects");
+}
+
+export async function listProjectParticipants(projectId: string): Promise<LocalParticipantSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<LocalParticipantSummary[]>("list_project_participants", { projectId });
+}
+
+export async function listProjectQueueEntries(
+  projectId: string
+): Promise<LocalQueueEntrySummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<LocalQueueEntrySummary[]>("list_project_queue_entries", { projectId });
+}
+
+export async function listProjectMatches(projectId: string): Promise<MatchSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<MatchSummary[]>("list_project_matches", { projectId });
+}
+
+export async function recordMatchResult(
+  projectId: string,
+  matchId: string,
+  input: RecordMatchResultInput
+): Promise<RecordMatchResultSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<RecordMatchResultSummary>("record_match_result", {
+    projectId,
+    matchId,
+    resultType: input.resultType,
+    winnerId: input.winnerId ?? null,
+    forfeitParticipantId: input.forfeitParticipantId ?? null
+  });
+}
+
+export async function undoMatchResult(
+  projectId: string,
+  matchId: string
+): Promise<RecordMatchResultSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<RecordMatchResultSummary>("undo_match_result", {
+    projectId,
+    matchId
+  });
+}
+
+export async function recordOfficialDraw(
+  projectId: string,
+  audit: unknown
+): Promise<RecordOfficialDrawSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<RecordOfficialDrawSummary>("record_official_draw", { projectId, audit });
+}
+
+export async function listOfficialDrawAudits(
+  projectId: string,
+  limit = 8
+): Promise<OfficialDrawAuditSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<OfficialDrawAuditSummary[]>("list_official_draw_audits", { projectId, limit });
+}
+
+export async function getProjectNormalizationSettings(
+  projectId: string
+): Promise<GameNameNormalizationSettings | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<GameNameNormalizationSettings>("get_project_normalization_settings", { projectId });
+}
+
+export async function updateProjectNormalizationSettings(
+  projectId: string,
+  settings: GameNameNormalizationSettings
+): Promise<UpdateNormalizationSettingsSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<UpdateNormalizationSettingsSummary>("update_project_normalization_settings", {
+    projectId,
+    settings
+  });
+}
+
+export async function getProjectLeaderboardSettings(
+  projectId: string
+): Promise<LeaderboardSettings | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<LeaderboardSettings>("get_project_leaderboard_settings", { projectId });
+}
+
+export async function updateProjectLeaderboardSettings(
+  projectId: string,
+  settings: LeaderboardSettings
+): Promise<UpdateLeaderboardSettingsSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<UpdateLeaderboardSettingsSummary>("update_project_leaderboard_settings", {
+    projectId,
+    settings
+  });
+}
+
+export async function getProjectAutomationRules(
+  projectId: string
+): Promise<ProjectAutomationRulesSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ProjectAutomationRulesSummary>("get_project_automation_rules", { projectId });
+}
+
+export async function updateProjectAutomationRules(
+  projectId: string,
+  rules: AutomationRule[]
+): Promise<UpdateAutomationRulesSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<UpdateAutomationRulesSummary>("update_project_automation_rules", {
+    projectId,
+    rules
+  });
+}
+
+export async function createManualParticipant(
+  projectId: string,
+  displayName: string
+): Promise<CreateParticipantSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<CreateParticipantSummary>("create_manual_participant", { projectId, displayName });
+}
+
+export async function previewParticipantCsv(
+  projectId: string,
+  csvText: string
+): Promise<CsvParticipantPreviewSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<CsvParticipantPreviewSummary>("preview_participant_csv", { projectId, csvText });
+}
+
+export async function importParticipantCsv(
+  projectId: string,
+  csvText: string
+): Promise<ImportParticipantCsvSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ImportParticipantCsvSummary>("import_participant_csv", { projectId, csvText });
+}
+
+export async function rollbackParticipantCsvImport(
+  projectId: string,
+  importBatchId: string
+): Promise<RollbackParticipantCsvImportSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<RollbackParticipantCsvImportSummary>("rollback_participant_csv_import", {
+    projectId,
+    importBatchId
+  });
+}
+
+export async function requestIdentityLink(
+  projectId: string,
+  platform: IdentityPlatform,
+  stablePlatformId: string,
+  displayName: string
+): Promise<RequestIdentityLinkSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<RequestIdentityLinkSummary>("request_identity_link", {
+    projectId,
+    platform,
+    stablePlatformId,
+    displayName
+  });
+}
+
+export async function listIdentityLinkRequests(
+  projectId: string
+): Promise<IdentityLinkRequestSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<IdentityLinkRequestSummary[]>("list_identity_link_requests", { projectId });
+}
+
+export async function resolveIdentityLinkRequest(
+  projectId: string,
+  requestId: string,
+  decision: "approve" | "reject"
+): Promise<ResolveIdentityLinkRequestSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ResolveIdentityLinkRequestSummary>("resolve_identity_link_request", {
+    projectId,
+    requestId,
+    decision
+  });
+}
+
+export async function applyChatCommand(
+  projectId: string,
+  input: ApplyChatCommandInput
+): Promise<ApplyChatCommandSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ApplyChatCommandSummary>("apply_chat_command", {
+    projectId,
+    platform: input.platform,
+    stablePlatformId: input.stablePlatformId,
+    displayName: input.displayName,
+    commandKind: input.commandKind,
+    gameName: input.gameName,
+    rawText: input.rawText,
+    messageId: input.messageId,
+    receivedAt: input.receivedAt
+  });
+}
+
+export async function updateParticipantStatus(
+  projectId: string,
+  participantId: string,
+  status: LocalParticipantSummary["status"]
+): Promise<UpdateParticipantStatusSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<UpdateParticipantStatusSummary>("update_participant_status", {
+    projectId,
+    participantId,
+    status
+  });
+}
+
+export async function renameParticipant(
+  projectId: string,
+  participantId: string,
+  displayName: string
+): Promise<RenameParticipantSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<RenameParticipantSummary>("rename_participant", {
+    projectId,
+    participantId,
+    displayName
+  });
+}
+
+export async function deleteOrArchiveParticipant(
+  projectId: string,
+  participantId: string
+): Promise<DeleteParticipantSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<DeleteParticipantSummary>("delete_or_archive_participant", {
+    projectId,
+    participantId
+  });
+}
+
+export async function exportLocalProject(projectId: string): Promise<ExportSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ExportSummary>("export_project_to_app_data", { projectId });
+}
+
+export async function exportOfficialDrawAudit(
+  projectId: string,
+  snapshotId: string
+): Promise<ExportOfficialDrawAuditSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ExportOfficialDrawAuditSummary>("export_official_draw_audit_to_app_data", {
+    projectId,
+    snapshotId
+  });
+}
+
+export async function listLocalExports(): Promise<LocalExportSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<LocalExportSummary[]>("list_project_exports");
+}
+
+export async function listLocalOfficialDrawAuditExports(): Promise<LocalExportSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<LocalExportSummary[]>("list_official_draw_audit_exports");
+}
+
+export async function readOfficialDrawAuditExport(
+  fileName: string
+): Promise<ReadOfficialDrawAuditExportSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ReadOfficialDrawAuditExportSummary>(
+    "read_official_draw_audit_export_from_app_data",
+    { fileName }
+  );
+}
+
+export async function importLocalExport(fileName: string): Promise<ImportSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ImportSummary>("import_project_export_from_app_data", { fileName });
+}
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}

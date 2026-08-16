@@ -1,0 +1,4317 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  Cable,
+  CheckCircle2,
+  ClipboardList,
+  Database,
+  Dice5,
+  Download,
+  Eye,
+  GitBranch,
+  Link2,
+  MessageSquare,
+  Pause,
+  Play,
+  RefreshCw,
+  Save,
+  Settings,
+  Shuffle,
+  Trash2,
+  Trophy,
+  Undo2,
+  Upload,
+  UserPlus,
+  Users,
+  Wifi,
+  WifiOff,
+  XCircle
+} from "lucide-react";
+import { buildSampleProject } from "./data/sampleProject";
+import {
+  previewDraw,
+  runStructuredWeightedDraw,
+  runWeightedDraw,
+  type DrawAudit,
+  type DrawConfig,
+  type DrawPreview,
+  type StructuredDrawPlan
+} from "./domain/drawEngine";
+import {
+  summarizeDrawAuditReplay,
+  type DrawAuditReplaySummary
+} from "./domain/drawAuditReplay";
+import { drawEventTypeForRun, type DrawMode } from "./domain/drawEvents";
+import { createEntropySeed, createSeededRandom } from "./domain/random";
+import { rollDiceExpression, type DiceModifier, type DiceRollAudit } from "./domain/dice";
+import {
+  computeLeaderboard,
+  defaultLeaderboardRules,
+  normalizeTieBreakers,
+  type MatchResult
+} from "./domain/leaderboard";
+import type { DomainEvent } from "./domain/events";
+import type { Participant } from "./domain/participants";
+import {
+  isActionableChatCommand,
+  parseChatCommand,
+  type ChatCommandKind,
+  type ChatPlatform,
+  type ParsedChatCommand
+} from "./domain/chatCommands";
+import {
+  defaultChatIntegrationPermissions,
+  evaluateChatIntegrations,
+  type ChatIntegrationHealth,
+  type ChatIntegrationState
+} from "./domain/chatIntegrations";
+import {
+  buildAutomationRunEffects,
+  createAutomationDispatchBatch,
+  createAutomationRun,
+  decideAutomationRunStep,
+  prepareAutomationDispatchPlan,
+  prepareAutomationExecutionPlan,
+  validateAutomationRules,
+  type AutomationCatalog,
+  type AutomationDispatchAdapter,
+  type AutomationDispatchAvailability,
+  type AutomationDispatchBatch,
+  type AutomationDispatchPlan,
+  type AutomationExecutionPlan,
+  type AutomationRun,
+  type AutomationRunDecision,
+  type AutomationRunEffect,
+  type AutomationRule,
+  type AutomationTrigger,
+  type AutomationValidationIssue,
+  type AutomationValidationSummary
+} from "./domain/automation";
+import {
+  mergeObsCatalogIntoAutomationCatalog,
+  summarizeObsCatalogHealth,
+  type ObsCatalogConnection,
+  type ObsCatalogHealth,
+  type ObsCatalogSnapshot
+} from "./domain/obsCatalog";
+import {
+  buildAutomationReadinessReport,
+  type AutomationReadinessCheck,
+  type AutomationReadinessReport
+} from "./domain/automationReadiness";
+import {
+  buildProjectReadinessReport,
+  type ProjectReadinessCheck,
+  type ProjectReadinessReport
+} from "./domain/projectReadiness";
+import { sampleAutomationCatalog, sampleAutomationRules } from "./data/sampleAutomations";
+import { buildMockChatMessage, mockChatScenarios } from "./infrastructure/mockChatAdapter";
+import { buildMockObsCatalogSnapshot } from "./infrastructure/mockObsAdapter";
+import {
+  applyChatCommand,
+  checkingPersistenceHealth,
+  createManualParticipant,
+  deleteOrArchiveParticipant,
+  exportLocalProject,
+  exportOfficialDrawAudit,
+  getProjectAutomationRules,
+  getProjectLeaderboardSettings,
+  getProjectNormalizationSettings,
+  importParticipantCsv,
+  importLocalExport,
+  listIdentityLinkRequests,
+  listLocalExports,
+  listLocalOfficialDrawAuditExports,
+  listOfficialDrawAudits,
+  listProjectMatches,
+  listProjectQueueEntries,
+  listProjectParticipants,
+  listLocalProjects,
+  previewParticipantCsv,
+  readOfficialDrawAuditExport,
+  renameParticipant,
+  readDatabaseHealth,
+  recordMatchResult,
+  recordOfficialDraw,
+  requestIdentityLink,
+  resolveIdentityLinkRequest,
+  rollbackParticipantCsvImport,
+  seedLocalSampleProject,
+  undoMatchResult,
+  updateProjectAutomationRules,
+  updateProjectLeaderboardSettings,
+  updateProjectNormalizationSettings,
+  updateParticipantStatus,
+  type ApplyChatCommandSummary,
+  type CsvParticipantPreviewRow,
+  type CsvParticipantPreviewSummary,
+  type ExportOfficialDrawAuditSummary,
+  type ExportSummary,
+  type GameNameNormalizationSettings,
+  type IdentityLinkRequestSummary,
+  type IdentityPlatform,
+  type ImportParticipantCsvSummary,
+  type ImportSummary,
+  type LeaderboardSettings,
+  type LeaderboardTieBreaker,
+  type LocalExportSummary,
+  type LocalParticipantSummary,
+  type LocalQueueEntrySummary,
+  type MatchResultType,
+  type MatchSummary,
+  type OfficialDrawAuditSummary,
+  type PersistenceHealth,
+  type ProjectAutomationRulesSummary,
+  type ProjectSummary,
+  type ReadOfficialDrawAuditExportSummary,
+  type SeedSummary,
+  type UpdateAutomationRulesSummary
+} from "./infrastructure/localPersistence";
+
+type SetupType = "leaderboard" | "bracket" | "matchmaking" | "advanced";
+type SourceKey = "manual" | "csv" | "twitch" | "youtube";
+type DrawStructureMode = "single" | "structured";
+type DrawNoteTone = "info" | "success" | "warning" | "danger";
+
+interface DrawPersistenceNote {
+  tone: DrawNoteTone;
+  message: string;
+}
+
+interface StructuredDrawBlockView {
+  id: string;
+  label: string;
+  selectedNames: string[];
+}
+
+type ReplaySource = "sqlite" | "file";
+
+interface OfficialDrawReplayItem extends OfficialDrawAuditSummary {
+  source: ReplaySource;
+  replay: DrawAuditReplaySummary | null;
+  selectedNames: string[];
+  fileName?: string;
+  path?: string;
+  exportedAt?: string;
+}
+
+const sourceLabels: Record<SourceKey, string> = {
+  manual: "Manuel",
+  csv: "CSV",
+  twitch: "Twitch",
+  youtube: "YouTube"
+};
+
+const setupLabels: Record<SetupType, string> = {
+  leaderboard: "Leaderboard ouvert",
+  bracket: "Bracket",
+  matchmaking: "Matchmaking",
+  advanced: "Avancé"
+};
+
+const participantStatusLabels: Record<LocalParticipantSummary["status"], string> = {
+  active: "Actif",
+  deregistered: "Désinscrit",
+  banned: "Banni",
+  archived: "Archivé"
+};
+
+const csvParticipantStatusLabels: Record<CsvParticipantPreviewRow["status"], string> = {
+  create: "Créer",
+  duplicateExisting: "Existe",
+  duplicateCsv: "Doublon CSV",
+  invalid: "Invalide"
+};
+
+const identityPlatformLabels: Record<IdentityPlatform, string> = {
+  twitch: "Twitch",
+  youtube: "YouTube",
+  manual: "Manuel",
+  csv: "CSV"
+};
+
+const drawModeLabels: Record<DrawMode, string> = {
+  test: "Test",
+  official: "Officiel"
+};
+
+const structuredDrawPlans: StructuredDrawPlan[] = [
+  {
+    id: "main-plus-backup",
+    label: "Principal + remplaçant",
+    blocks: [
+      { id: "main", label: "Table principale", selectedCount: 2 },
+      { id: "backup", label: "Remplaçant", selectedCount: 1 }
+    ]
+  },
+  {
+    id: "feature-plus-bonus",
+    label: "Feature + bonus",
+    blocks: [
+      { id: "feature", label: "Feature match", selectedCount: 2 },
+      { id: "bonus", label: "Bonus stream", selectedCount: 1 }
+    ]
+  },
+  {
+    id: "podium",
+    label: "Podium",
+    blocks: [
+      { id: "first", label: "Premier choix", selectedCount: 1 },
+      { id: "second", label: "Deuxième choix", selectedCount: 1 },
+      { id: "third", label: "Troisième choix", selectedCount: 1 }
+    ]
+  }
+];
+
+const diceExpressionPresets = ["2d6+1", "4d6kh3", "2d20kh1", "6d6>=5", "1d6!+2"];
+
+const eventTypeLabels: Partial<Record<DomainEvent["type"], string>> = {
+  "project.created": "Projet créé",
+  "participant.registered": "Participant inscrit",
+  "participation.opened": "Participation ouverte",
+  "participation.joined": "File rejointe",
+  "participation.left": "File quittée",
+  "draw.tested": "Tirage test",
+  "draw.completed": "Tirage officiel",
+  "draw.blocked": "Tirage bloqué",
+  "dice.rolled": "Dés lancés",
+  "match.result.recorded": "Résultat enregistré",
+  "sync.conflict.detected": "Conflit détecté"
+};
+
+const defaultNormalizationSettings: GameNameNormalizationSettings = {
+  caseSensitive: false,
+  trimWhitespace: true,
+  unicode: "NFKC",
+  ignoredSeparators: []
+};
+
+const leaderboardTieBreakerLabels: Record<LeaderboardTieBreaker, string> = {
+  points: "Points",
+  wins: "Victoires",
+  winRate: "Taux",
+  played: "Joués",
+  draws: "Nuls",
+  losses: "Défaites",
+  name: "Nom"
+};
+
+const leaderboardTieBreakerOptions: LeaderboardTieBreaker[] = [
+  "points",
+  "wins",
+  "winRate",
+  "played",
+  "draws",
+  "losses",
+  "name"
+];
+
+const defaultLeaderboardSettings: LeaderboardSettings = {
+  tieBreakers: defaultLeaderboardRules.tieBreakers
+};
+
+const chatPlatformLabels: Record<ChatPlatform, string> = {
+  twitch: "Twitch",
+  youtube: "YouTube"
+};
+
+const chatCommandKindLabels: Record<ChatCommandKind, string> = {
+  register: "Inscription",
+  join: "Join",
+  leave: "Leave",
+  unknown: "Ignorée"
+};
+
+const chatIntegrationStateLabels: Record<ChatIntegrationState, string> = {
+  disabled: "Off",
+  mock: "Mock",
+  connected: "Live",
+  disconnected: "Déconnecté",
+  "permission-missing": "Permissions"
+};
+
+const obsCatalogStateLabels: Record<ObsCatalogHealth["state"], string> = {
+  mock: "Mock",
+  connected: "Live",
+  stale: "À resync",
+  disconnected: "Off",
+  error: "Erreur"
+};
+
+const automationTriggerLabels: Record<AutomationRule["trigger"], string> = {
+  manual: "Manuel",
+  "participation.joined": "Join chat",
+  "draw.completed": "Tirage officiel",
+  "match.result.recorded": "Résultat"
+};
+
+const automationIssueCodeLabels: Record<AutomationValidationIssue["code"], string> = {
+  "rule.duplicate": "Règle doublon",
+  "rule.empty": "Règle incomplète",
+  "obs.scene.unknown": "Scène OBS",
+  "obs.source.unknown": "Source OBS",
+  "media.unknown": "Média",
+  "media.disabled": "Média coupé",
+  "motion.reduced": "Mouvement",
+  "wait.duration": "Attente",
+  "variable.unknown": "Variable",
+  "automation.target.unknown": "Cible",
+  "automation.loop": "Boucle"
+};
+
+const automationRunStatusLabels: Record<AutomationRun["status"], string> = {
+  ready: "En attente",
+  completed: "Terminé",
+  blocked: "Bloqué"
+};
+
+const automationRunStepStatusLabels: Record<AutomationRun["steps"][number]["status"], string> = {
+  pending: "À confirmer",
+  confirmed: "Confirmé",
+  skipped: "Ignoré",
+  automatic: "Auto"
+};
+
+const automationEffectKindLabels: Record<AutomationRunEffect["kind"], string> = {
+  "obs.scene.switch": "Scène OBS",
+  "obs.source.show": "Source OBS",
+  "media.play": "Média",
+  wait: "Attente",
+  "variable.set": "Variable"
+};
+
+const automationDispatchStatusLabels: Record<AutomationDispatchPlan["status"], string> = {
+  ready: "Prêt",
+  blocked: "Bloqué",
+  empty: "Vide"
+};
+
+const automationDispatchAdapterLabels: Record<AutomationDispatchAdapter, string> = {
+  obs: "OBS",
+  media: "Média",
+  timer: "Timer",
+  variable: "Variable"
+};
+
+const automationDispatchAvailabilityLabels: Record<AutomationDispatchAvailability, string> = {
+  mock: "Mock",
+  live: "Live",
+  unavailable: "Off"
+};
+
+const automationDispatchBatchStatusLabels: Record<AutomationDispatchBatch["status"], string> = {
+  completed: "Terminé",
+  blocked: "Bloqué",
+  empty: "Vide"
+};
+
+const automationDispatchReceiptStatusLabels: Record<
+  AutomationDispatchBatch["receipts"][number]["status"],
+  string
+> = {
+  mocked: "Reçu mock",
+  blocked: "Bloqué"
+};
+
+const automationReadinessStatusLabels: Record<AutomationReadinessReport["status"], string> = {
+  ready: "Prêt",
+  attention: "À compléter",
+  blocked: "Bloqué"
+};
+
+const automationReadinessCheckStatusLabels: Record<AutomationReadinessCheck["status"], string> = {
+  ready: "OK",
+  warning: "Alerte",
+  pending: "À faire",
+  blocked: "Bloqué"
+};
+
+const projectReadinessStatusLabels: Record<ProjectReadinessReport["status"], string> = {
+  ready: "Prêt",
+  attention: "À compléter",
+  blocked: "Bloqué"
+};
+
+const projectReadinessCheckStatusLabels: Record<ProjectReadinessCheck["status"], string> = {
+  ready: "OK",
+  warning: "Alerte",
+  pending: "À faire",
+  blocked: "Bloqué"
+};
+
+function formatAutomationRunNote(run: AutomationRun): string {
+  if (run.status === "completed") {
+    return "Run mock terminé";
+  }
+
+  if (run.status === "blocked") {
+    return `${run.blockedRuleIds.length} règle(s) bloquent le run`;
+  }
+
+  const pendingStepCount = run.steps.filter((step) => step.status === "pending").length;
+  return `${pendingStepCount} confirmation(s) en attente`;
+}
+
+function formatAutomationRulesMutation(summary: UpdateAutomationRulesSummary): string {
+  if (summary.status === "updated") {
+    return `${summary.ruleCount} règle(s) automation sauvegardée(s)`;
+  }
+
+  return "Configuration automation inchangée";
+}
+
+function formatObsCatalogSyncTime(value: string | null): string {
+  if (!value) {
+    return "Seed local";
+  }
+
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+
+  return date.toLocaleTimeString("fr-FR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+}
+
+const initialProject = buildSampleProject();
+
+export function App() {
+  const [participants] = useState<Participant[]>(initialProject.participants);
+  const [drawConfig, setDrawConfig] = useState<DrawConfig>(initialProject.drawConfig);
+  const [drawStructureMode, setDrawStructureMode] = useState<DrawStructureMode>("single");
+  const [structuredDrawPlanId, setStructuredDrawPlanId] = useState(structuredDrawPlans[0].id);
+  const [isParticipationOpen, setParticipationOpen] = useState(true);
+  const [setupType, setSetupType] = useState<SetupType>("leaderboard");
+  const [sources, setSources] = useState<Set<SourceKey>>(
+    () => new Set(["manual", "csv", "twitch", "youtube"])
+  );
+  const [drawAudit, setDrawAudit] = useState<DrawAudit | null>(null);
+  const [drawAuditMode, setDrawAuditMode] = useState<DrawMode | null>(null);
+  const [drawPersistenceNote, setDrawPersistenceNote] = useState<DrawPersistenceNote | null>(null);
+  const [diceExpression, setDiceExpression] = useState(diceExpressionPresets[0]);
+  const [diceAudit, setDiceAudit] = useState<DiceRollAudit | null>(null);
+  const [events, setEvents] = useState<DomainEvent[]>(initialProject.events);
+  const [persistenceHealth, setPersistenceHealth] = useState<PersistenceHealth>(
+    checkingPersistenceHealth
+  );
+  const [seedSummary, setSeedSummary] = useState<SeedSummary | null>(null);
+  const [localProjects, setLocalProjects] = useState<ProjectSummary[]>([]);
+  const [localExports, setLocalExports] = useState<LocalExportSummary[]>([]);
+  const [localAuditExports, setLocalAuditExports] = useState<LocalExportSummary[]>([]);
+  const [localParticipants, setLocalParticipants] = useState<LocalParticipantSummary[]>([]);
+  const [localQueueEntries, setLocalQueueEntries] = useState<LocalQueueEntrySummary[]>([]);
+  const [localMatches, setLocalMatches] = useState<MatchSummary[]>([]);
+  const [officialDrawAudits, setOfficialDrawAudits] = useState<OfficialDrawAuditSummary[]>([]);
+  const [selectedOfficialDrawSnapshotId, setSelectedOfficialDrawSnapshotId] = useState<string | null>(
+    null
+  );
+  const [openedAuditExport, setOpenedAuditExport] =
+    useState<ReadOfficialDrawAuditExportSummary | null>(null);
+  const [identityLinkRequests, setIdentityLinkRequests] = useState<IdentityLinkRequestSummary[]>([]);
+  const [identityPlatform, setIdentityPlatform] = useState<IdentityPlatform>("twitch");
+  const [identityDisplayName, setIdentityDisplayName] = useState("");
+  const [identityStableId, setIdentityStableId] = useState("");
+  const [normalizationSettings, setNormalizationSettings] =
+    useState<GameNameNormalizationSettings>(defaultNormalizationSettings);
+  const [normalizationSeparatorsText, setNormalizationSeparatorsText] = useState("");
+  const [leaderboardSettings, setLeaderboardSettings] =
+    useState<LeaderboardSettings>(defaultLeaderboardSettings);
+  const [leaderboardMutation, setLeaderboardMutation] = useState<string | null>(null);
+  const [manualParticipantName, setManualParticipantName] = useState("");
+  const [participantCsvText, setParticipantCsvText] = useState("");
+  const [participantCsvPreview, setParticipantCsvPreview] =
+    useState<CsvParticipantPreviewSummary | null>(null);
+  const [participantCsvImportSummary, setParticipantCsvImportSummary] =
+    useState<ImportParticipantCsvSummary | null>(null);
+  const [participantDraftNames, setParticipantDraftNames] = useState<Record<string, string>>({});
+  const [participantMutation, setParticipantMutation] = useState<string | null>(null);
+  const [matchMutation, setMatchMutation] = useState<string | null>(null);
+  const [chatPlatform, setChatPlatform] = useState<ChatPlatform>("twitch");
+  const [chatAuthorDisplayName, setChatAuthorDisplayName] = useState("DragonYGO");
+  const [chatStablePlatformId, setChatStablePlatformId] = useState("tw_dragon");
+  const [chatText, setChatText] = useState("!join");
+  const [chatCommandLog, setChatCommandLog] = useState<ParsedChatCommand[]>([]);
+  const [chatMutation, setChatMutation] = useState<string | null>(null);
+  const [automationRules, setAutomationRules] = useState<AutomationRule[]>(sampleAutomationRules);
+  const [automationRulesSummary, setAutomationRulesSummary] =
+    useState<ProjectAutomationRulesSummary | null>(null);
+  const [automationRulesMutation, setAutomationRulesMutation] = useState<string | null>(null);
+  const [automationRulesDirty, setAutomationRulesDirty] = useState(false);
+  const [automationMediaEnabled, setAutomationMediaEnabled] = useState(true);
+  const [automationReducedMotion, setAutomationReducedMotion] = useState(false);
+  const [selectedAutomationTrigger, setSelectedAutomationTrigger] =
+    useState<AutomationTrigger>("participation.joined");
+  const [obsCatalogConnection, setObsCatalogConnection] = useState<ObsCatalogConnection>({
+    mode: "mock",
+    connected: false,
+    lastError: null
+  });
+  const [obsCatalogSnapshot, setObsCatalogSnapshot] = useState<ObsCatalogSnapshot | null>(null);
+  const [obsCatalogNote, setObsCatalogNote] = useState<string | null>(null);
+  const [automationRun, setAutomationRun] = useState<AutomationRun | null>(null);
+  const [automationDispatchBatch, setAutomationDispatchBatch] =
+    useState<AutomationDispatchBatch | null>(null);
+  const [automationRunNote, setAutomationRunNote] = useState<string | null>(null);
+  const [exportSummary, setExportSummary] = useState<ExportSummary | null>(null);
+  const [drawAuditExportSummary, setDrawAuditExportSummary] =
+    useState<ExportOfficialDrawAuditSummary | null>(null);
+  const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+
+  const preview = useMemo(
+    () => previewDraw(participants, drawConfig, initialProject.history),
+    [drawConfig, participants]
+  );
+  const leaderboardParticipants = useMemo<Participant[]>(() => {
+    if (localParticipants.length === 0) {
+      return participants;
+    }
+
+    return localParticipants.map((participant) => ({
+      id: participant.id,
+      displayName: participant.displayName,
+      normalizedGameName: participant.normalizedGameName,
+      status: participant.status,
+      identities: [],
+      createdAt: participant.createdAt,
+      updatedAt: participant.updatedAt
+    }));
+  }, [localParticipants, participants]);
+  const leaderboardMatches = useMemo<MatchResult[]>(() => {
+    if (localMatches.length === 0) {
+      return initialProject.matches;
+    }
+
+    return localMatches
+      .filter((match) => match.status === "completed")
+      .map((match) => ({
+        id: match.id,
+        participantAId: match.participantAId,
+        participantBId: match.participantBId,
+        winnerId: match.winnerId,
+        isForfeit: match.resultType === "forfeit"
+      }));
+  }, [localMatches]);
+  const leaderboard = useMemo(
+    () =>
+      computeLeaderboard(leaderboardParticipants, leaderboardMatches, {
+        ...defaultLeaderboardRules,
+        tieBreakers: leaderboardSettings.tieBreakers
+      }),
+    [leaderboardMatches, leaderboardParticipants, leaderboardSettings]
+  );
+  const structuredDrawPlan =
+    structuredDrawPlans.find((plan) => plan.id === structuredDrawPlanId) ?? structuredDrawPlans[0];
+  const participantNamesById = useMemo(() => {
+    const names = new Map<string, string>();
+
+    for (const participant of participants) {
+      names.set(participant.id, participant.displayName);
+    }
+
+    for (const participant of localParticipants) {
+      names.set(participant.id, participant.displayName);
+    }
+
+    return names;
+  }, [localParticipants, participants]);
+  const officialDrawHistory = useMemo<OfficialDrawReplayItem[]>(
+    () =>
+      officialDrawAudits.map((audit) => {
+        const replay = summarizeDrawAuditReplay(audit.audit, participantNamesById);
+
+        return {
+          ...audit,
+          source: "sqlite",
+          replay,
+          selectedNames:
+            replay?.selectedNames ??
+            audit.selectedParticipantIds.map(
+              (participantId) => participantNamesById.get(participantId) ?? participantId
+            )
+        };
+      }),
+    [officialDrawAudits, participantNamesById]
+  );
+  const openedAuditExportReplay = useMemo<OfficialDrawReplayItem | null>(() => {
+    if (!openedAuditExport) {
+      return null;
+    }
+
+    const replay = summarizeDrawAuditReplay(openedAuditExport.audit, participantNamesById);
+
+    return {
+      projectId: openedAuditExport.projectId,
+      seasonId: openedAuditExport.seasonId,
+      snapshotId: openedAuditExport.snapshotId,
+      eventId: openedAuditExport.eventId,
+      createdAt: openedAuditExport.createdAt,
+      actorId: openedAuditExport.actorId,
+      installationId: openedAuditExport.installationId,
+      seed: openedAuditExport.seed,
+      selectedCount: openedAuditExport.selectedCount,
+      selectedParticipantIds: openedAuditExport.selectedParticipantIds,
+      audit: openedAuditExport.audit,
+      source: "file",
+      replay,
+      selectedNames:
+        replay?.selectedNames ??
+        openedAuditExport.selectedParticipantIds.map(
+          (participantId) => participantNamesById.get(participantId) ?? participantId
+        ),
+      fileName: openedAuditExport.fileName,
+      path: openedAuditExport.path,
+      exportedAt: openedAuditExport.exportedAt
+    };
+  }, [openedAuditExport, participantNamesById]);
+  const selectedOfficialDraw = useMemo(() => {
+    if (officialDrawHistory.length === 0) {
+      return null;
+    }
+
+    return (
+      officialDrawHistory.find((item) => item.snapshotId === selectedOfficialDrawSnapshotId) ??
+      officialDrawHistory[0]
+    );
+  }, [officialDrawHistory, selectedOfficialDrawSnapshotId]);
+  const selectedReplayItem = openedAuditExportReplay ?? selectedOfficialDraw;
+  const chatIntegrations = useMemo(
+    () =>
+      evaluateChatIntegrations([
+        {
+          platform: "twitch",
+          enabled: sources.has("twitch"),
+          mode: "mock",
+          connected: false,
+          grantedPermissions: [],
+          requiredPermissions: defaultChatIntegrationPermissions.twitch
+        },
+        {
+          platform: "youtube",
+          enabled: sources.has("youtube"),
+          mode: "mock",
+          connected: false,
+          grantedPermissions: [],
+          requiredPermissions: defaultChatIntegrationPermissions.youtube
+        }
+      ]),
+    [sources]
+  );
+  const obsCatalogHealth = useMemo(
+    () => summarizeObsCatalogHealth(obsCatalogConnection, obsCatalogSnapshot),
+    [obsCatalogConnection, obsCatalogSnapshot]
+  );
+  const automationCatalog = useMemo<AutomationCatalog>(
+    () =>
+      mergeObsCatalogIntoAutomationCatalog(
+        {
+          ...sampleAutomationCatalog,
+          mediaEnabled: automationMediaEnabled,
+          reducedMotion: automationReducedMotion
+        },
+        obsCatalogSnapshot
+      ),
+    [automationMediaEnabled, automationReducedMotion, obsCatalogSnapshot]
+  );
+  const automationValidation = useMemo(
+    () => validateAutomationRules(automationRules, automationCatalog),
+    [automationCatalog, automationRules]
+  );
+  const automationExecutionPlan = useMemo(
+    () =>
+      prepareAutomationExecutionPlan(
+        automationRules,
+        automationCatalog,
+        selectedAutomationTrigger
+      ),
+    [automationCatalog, automationRules, selectedAutomationTrigger]
+  );
+  const automationRunEffects = useMemo(
+    () => (automationRun ? buildAutomationRunEffects(automationRun) : []),
+    [automationRun]
+  );
+  const automationDispatchCapabilities = useMemo(
+    () => ({
+      obs:
+        obsCatalogHealth.state === "mock"
+          ? ("mock" as const)
+          : obsCatalogHealth.state === "connected"
+            ? ("live" as const)
+            : ("unavailable" as const),
+      media: automationMediaEnabled ? ("mock" as const) : ("unavailable" as const),
+      timer: "mock" as const,
+      variable: "mock" as const
+    }),
+    [automationMediaEnabled, obsCatalogHealth.state]
+  );
+  const automationDispatchPlan = useMemo(
+    () => prepareAutomationDispatchPlan(automationRunEffects, automationDispatchCapabilities),
+    [automationDispatchCapabilities, automationRunEffects]
+  );
+  const automationReadinessReport = useMemo(
+    () =>
+      buildAutomationReadinessReport({
+        validation: automationValidation,
+        obsCatalogHealth,
+        executionPlan: automationExecutionPlan,
+        run: automationRun,
+        effectCount: automationRunEffects.length,
+        dispatchPlan: automationDispatchPlan,
+        dispatchBatch: automationDispatchBatch
+      }),
+    [
+      automationDispatchBatch,
+      automationDispatchPlan,
+      automationExecutionPlan,
+      automationRun,
+      automationRunEffects.length,
+      automationValidation,
+      obsCatalogHealth
+    ]
+  );
+  const projectReadinessReport = useMemo(
+    () =>
+      buildProjectReadinessReport({
+        persistence: persistenceHealth,
+        chatIntegrations,
+        drawPreview: preview,
+        selectedDrawCount: drawConfig.selectedCount,
+        leaderboardRows: leaderboard,
+        completedMatchCount: leaderboardMatches.length,
+        automation: automationReadinessReport
+      }),
+    [
+      automationReadinessReport,
+      chatIntegrations,
+      drawConfig.selectedCount,
+      leaderboard,
+      leaderboardMatches.length,
+      persistenceHealth,
+      preview
+    ]
+  );
+
+  useEffect(() => {
+    setAutomationRun(null);
+    setAutomationRunNote(null);
+  }, [automationExecutionPlan]);
+
+  useEffect(() => {
+    setAutomationDispatchBatch(null);
+  }, [automationDispatchPlan]);
+
+  useEffect(() => {
+    void refreshPersistenceHealth();
+  }, []);
+
+  async function refreshPersistenceHealth() {
+    const [health, projects, exports, auditExports] = await Promise.all([
+      readDatabaseHealth(),
+      listLocalProjects(),
+      listLocalExports(),
+      listLocalOfficialDrawAuditExports()
+    ]);
+    let projectParticipants: LocalParticipantSummary[] = [];
+    let projectQueueEntries: LocalQueueEntrySummary[] = [];
+    let projectMatches: MatchSummary[] = [];
+    let projectIdentityRequests: IdentityLinkRequestSummary[] = [];
+    let projectOfficialDrawAudits: OfficialDrawAuditSummary[] = [];
+    let projectNormalizationSettings: GameNameNormalizationSettings | null = defaultNormalizationSettings;
+    let projectLeaderboardSettings: LeaderboardSettings | null = defaultLeaderboardSettings;
+    let projectAutomationRulesSummary: ProjectAutomationRulesSummary | null = null;
+
+    if (projects[0]) {
+      [
+        projectParticipants,
+        projectQueueEntries,
+        projectMatches,
+        projectIdentityRequests,
+        projectNormalizationSettings,
+        projectLeaderboardSettings,
+        projectOfficialDrawAudits,
+        projectAutomationRulesSummary
+      ] = await Promise.all([
+        listProjectParticipants(projects[0].id),
+        listProjectQueueEntries(projects[0].id),
+        listProjectMatches(projects[0].id),
+        listIdentityLinkRequests(projects[0].id),
+        getProjectNormalizationSettings(projects[0].id),
+        getProjectLeaderboardSettings(projects[0].id),
+        listOfficialDrawAudits(projects[0].id, 8),
+        getProjectAutomationRules(projects[0].id)
+      ]);
+    }
+
+    setPersistenceHealth(health);
+    setLocalProjects(projects);
+    setLocalExports(exports);
+    setLocalAuditExports(auditExports);
+    setLocalParticipants(projectParticipants);
+    setLocalQueueEntries(projectQueueEntries);
+    setLocalMatches(projectMatches);
+    setIdentityLinkRequests(projectIdentityRequests);
+    setOfficialDrawAudits(projectOfficialDrawAudits);
+    setAutomationRulesSummary(projectAutomationRulesSummary);
+    setAutomationRules(projectAutomationRulesSummary?.rules ?? sampleAutomationRules);
+    setAutomationRulesDirty(false);
+    if (projectNormalizationSettings) {
+      setNormalizationSettings(projectNormalizationSettings);
+      setNormalizationSeparatorsText(projectNormalizationSettings.ignoredSeparators.join(", "));
+    }
+    if (projectLeaderboardSettings) {
+      setLeaderboardSettings({
+        tieBreakers: normalizeTieBreakers(projectLeaderboardSettings.tieBreakers)
+      });
+    }
+    setParticipantDraftNames((current) => {
+      const next = { ...current };
+      for (const participant of projectParticipants) {
+        next[participant.id] = next[participant.id] ?? participant.displayName;
+      }
+      return next;
+    });
+  }
+
+  async function handleSeedLocalProject() {
+    const summary = await seedLocalSampleProject();
+    setSeedSummary(summary);
+    await refreshPersistenceHealth();
+  }
+
+  async function handleExportLocalProject(projectId: string) {
+    setExportSummary(await exportLocalProject(projectId));
+    await refreshPersistenceHealth();
+  }
+
+  async function handleImportLocalExport(fileName: string) {
+    setImportSummary(await importLocalExport(fileName));
+    await refreshPersistenceHealth();
+  }
+
+  async function handleSaveAutomationRules() {
+    const project = localProjects[0];
+
+    if (!project) {
+      setAutomationRulesMutation("Aucun projet SQLite actif");
+      return;
+    }
+
+    try {
+      const result = await updateProjectAutomationRules(project.id, automationRules);
+
+      if (result) {
+        setAutomationRulesMutation(formatAutomationRulesMutation(result));
+        setAutomationRulesDirty(false);
+      }
+
+      await refreshPersistenceHealth();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "erreur inconnue";
+      setAutomationRulesMutation(`Sauvegarde automation impossible : ${message}`);
+    }
+  }
+
+  async function handleResetAutomationRules() {
+    const project = localProjects[0];
+
+    setAutomationRules(sampleAutomationRules);
+    setAutomationRulesSummary(null);
+    setAutomationRulesDirty(true);
+
+    if (!project) {
+      setAutomationRulesMutation("Seed automation restauré en mémoire");
+      return;
+    }
+
+    try {
+      const result = await updateProjectAutomationRules(project.id, sampleAutomationRules);
+
+      if (result) {
+        setAutomationRulesMutation(formatAutomationRulesMutation(result));
+        setAutomationRulesDirty(false);
+      }
+
+      await refreshPersistenceHealth();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "erreur inconnue";
+      setAutomationRulesMutation(`Reset automation impossible : ${message}`);
+    }
+  }
+
+  function handleAutomationRuleEnabledChange(ruleId: string, enabled: boolean) {
+    setAutomationRules((current) =>
+      current.map((rule) => (rule.id === ruleId ? { ...rule, enabled } : rule))
+    );
+    setAutomationRulesDirty(true);
+    setAutomationRulesMutation("Modifications automation non sauvegardées");
+  }
+
+  function handleAutomationRuleTriggerChange(ruleId: string, trigger: AutomationTrigger) {
+    setAutomationRules((current) =>
+      current.map((rule) => (rule.id === ruleId ? { ...rule, trigger } : rule))
+    );
+    setAutomationRulesDirty(true);
+    setAutomationRulesMutation("Modifications automation non sauvegardées");
+  }
+
+  async function handleCreateManualParticipant() {
+    const project = localProjects[0];
+
+    if (!project || manualParticipantName.trim().length === 0) {
+      return;
+    }
+
+    const result = await createManualParticipant(project.id, manualParticipantName);
+
+    if (result?.status === "created") {
+      setManualParticipantName("");
+      setParticipantMutation(`${result.participant.displayName} ajouté`);
+    } else if (result?.status === "duplicate") {
+      setParticipantMutation(`${result.participant.displayName} existe déjà`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handlePreviewParticipantCsv() {
+    const project = localProjects[0];
+
+    if (!project || participantCsvText.trim().length === 0) {
+      return;
+    }
+
+    const result = await previewParticipantCsv(project.id, participantCsvText);
+    setParticipantCsvPreview(result);
+    setParticipantCsvImportSummary(null);
+
+    if (result) {
+      setParticipantMutation(
+        `${result.creatableCount} à importer, ${result.duplicateCount} doublon, ${result.invalidCount} invalide`
+      );
+    }
+  }
+
+  async function handleImportParticipantCsv() {
+    const project = localProjects[0];
+
+    if (!project || participantCsvText.trim().length === 0) {
+      return;
+    }
+
+    const result = await importParticipantCsv(project.id, participantCsvText);
+    setParticipantCsvImportSummary(result);
+    setParticipantCsvPreview(result?.preview ?? null);
+
+    if (result?.status === "imported") {
+      setParticipantMutation(`${result.createdCount} participant(s) importé(s)`);
+    } else if (result?.status === "noChanges") {
+      setParticipantMutation("Aucune ligne CSV importable");
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleRollbackParticipantCsvImport() {
+    const project = localProjects[0];
+    const importBatchId = participantCsvImportSummary?.importBatchId;
+
+    if (!project || !importBatchId) {
+      return;
+    }
+
+    const result = await rollbackParticipantCsvImport(project.id, importBatchId);
+
+    if (result?.status === "rolledBack") {
+      setParticipantMutation(`${result.removedCount} participant(s) retiré(s)`);
+      setParticipantCsvImportSummary(null);
+      setParticipantCsvPreview(null);
+    } else if (result?.status === "blocked") {
+      const names = result.blockedParticipants
+        .map((participant) => participant.displayName)
+        .slice(0, 3)
+        .join(", ");
+      setParticipantMutation(`Rollback bloqué : ${names}`);
+    } else if (result?.status === "alreadyRolledBack") {
+      setParticipantMutation("Import CSV déjà annulé");
+      setParticipantCsvImportSummary(null);
+      setParticipantCsvPreview(null);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleRequestIdentityLink() {
+    const project = localProjects[0];
+
+    if (!project || !identityDisplayName.trim() || !identityStableId.trim()) {
+      return;
+    }
+
+    const result = await requestIdentityLink(
+      project.id,
+      identityPlatform,
+      identityStableId,
+      identityDisplayName
+    );
+
+    if (result?.status === "pendingReview" && result.request) {
+      setParticipantMutation(
+        `${result.request.displayName} attend validation pour ${result.request.participantDisplayName}`
+      );
+    } else if (result?.status === "pendingExisting" && result.request) {
+      setParticipantMutation(`${result.request.displayName} est déjà en attente`);
+    } else if (result?.status === "createdAndLinked" && result.participant) {
+      setParticipantMutation(`${result.participant.displayName} créé et lié`);
+      setIdentityDisplayName("");
+      setIdentityStableId("");
+    } else if (result?.status === "alreadyLinked" && result.participant) {
+      setParticipantMutation(`${result.participant.displayName} possède déjà cette identité`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleResolveIdentityLinkRequest(
+    requestId: string,
+    decision: "approve" | "reject"
+  ) {
+    const project = localProjects[0];
+
+    if (!project) {
+      return;
+    }
+
+    const result = await resolveIdentityLinkRequest(project.id, requestId, decision);
+
+    if (result?.status === "approved") {
+      setParticipantMutation(`${result.request.displayName} lié à ${result.participant.displayName}`);
+    } else if (result?.status === "rejected") {
+      setParticipantMutation(`${result.request.displayName} rejeté`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleUpdateNormalizationSettings() {
+    const project = localProjects[0];
+
+    if (!project) {
+      return;
+    }
+
+    const result = await updateProjectNormalizationSettings(project.id, {
+      ...normalizationSettings,
+      ignoredSeparators: normalizationSeparatorsText
+        .split(",")
+        .map((separator) => separator.trim())
+        .filter(Boolean)
+    });
+
+    if (result?.status === "updated") {
+      setParticipantMutation("Normalisation mise à jour");
+    } else if (result?.status === "unchanged") {
+      setParticipantMutation("Normalisation déjà à jour");
+    } else if (result?.status === "conflict") {
+      const names = result.conflicts
+        .flatMap((conflict) => conflict.participants.map((participant) => participant.displayName))
+        .slice(0, 4)
+        .join(", ");
+      setParticipantMutation(`Conflit de normalisation : ${names}`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleUpdateLeaderboardTieBreaker(
+    index: number,
+    tieBreaker: LeaderboardTieBreaker
+  ) {
+    const project = localProjects[0];
+    const currentTieBreakers = normalizeTieBreakers(leaderboardSettings.tieBreakers);
+    const nextTieBreakers = currentTieBreakers.map((current, currentIndex) =>
+      currentIndex === index ? tieBreaker : current
+    );
+    const normalizedTieBreakers = normalizeTieBreakers(nextTieBreakers);
+    const nextSettings: LeaderboardSettings = {
+      tieBreakers: normalizedTieBreakers
+    };
+
+    setLeaderboardSettings(nextSettings);
+
+    if (!project) {
+      setLeaderboardMutation("Tri local mis à jour");
+      return;
+    }
+
+    const result = await updateProjectLeaderboardSettings(project.id, nextSettings);
+
+    if (result?.settings) {
+      setLeaderboardSettings({
+        tieBreakers: normalizeTieBreakers(result.settings.tieBreakers)
+      });
+    }
+
+    if (result?.status === "updated") {
+      setLeaderboardMutation("Tri enregistré");
+    } else if (result?.status === "unchanged") {
+      setLeaderboardMutation("Tri déjà à jour");
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleUpdateParticipantStatus(
+    participantId: string,
+    status: LocalParticipantSummary["status"]
+  ) {
+    const project = localProjects[0];
+
+    if (!project) {
+      return;
+    }
+
+    const result = await updateParticipantStatus(project.id, participantId, status);
+
+    if (result?.status === "updated") {
+      setParticipantMutation(
+        `${result.participant.displayName} : ${participantStatusLabels[result.participant.status]}`
+      );
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleRenameParticipant(participantId: string) {
+    const project = localProjects[0];
+    const draftName = participantDraftNames[participantId]?.trim();
+
+    if (!project || !draftName) {
+      return;
+    }
+
+    const result = await renameParticipant(project.id, participantId, draftName);
+
+    if (result?.status === "updated") {
+      setParticipantMutation(
+        `${result.previousDisplayName ?? "Participant"} → ${result.participant.displayName}`
+      );
+      setParticipantDraftNames((current) => ({
+        ...current,
+        [participantId]: result.participant.displayName
+      }));
+    } else if (result?.status === "duplicate") {
+      setParticipantMutation(`${result.participant.displayName} utilise déjà ce pseudo`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleDeleteOrArchiveParticipant(participantId: string) {
+    const project = localProjects[0];
+
+    if (!project) {
+      return;
+    }
+
+    const result = await deleteOrArchiveParticipant(project.id, participantId);
+
+    if (result?.status === "deleted") {
+      setParticipantMutation("Participant retire");
+    } else if (result?.status === "archived" && result.participant) {
+      setParticipantMutation(`${result.participant.displayName} archive`);
+    } else if (result?.status === "alreadyArchived" && result.participant) {
+      setParticipantMutation(`${result.participant.displayName} deja archive`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleRecordMatchResult(
+    matchId: string,
+    resultType: MatchResultType,
+    winnerId: string | null = null,
+    forfeitParticipantId: string | null = null
+  ) {
+    const project = localProjects[0];
+
+    if (!project) {
+      return;
+    }
+
+    const result = await recordMatchResult(project.id, matchId, {
+      resultType,
+      winnerId,
+      forfeitParticipantId
+    });
+
+    if (result?.status === "recorded") {
+      setMatchMutation(matchResultMutationMessage(result.matchSummary));
+
+      if (result.eventId) {
+        const eventId = result.eventId;
+        setEvents((current) => [
+          {
+            id: eventId,
+            type: "match.result.recorded",
+            projectId: project.id,
+            seasonId: result.matchSummary.seasonId ?? undefined,
+            actorId: "user_creator",
+            installationId: "install_local",
+            occurredAt: new Date().toISOString(),
+            payload: {
+              matchId: result.matchSummary.id,
+              resultType: result.matchSummary.resultType,
+              winnerId: result.matchSummary.winnerId,
+              previousWinnerId: result.previousWinnerId,
+              forfeitParticipantId: result.matchSummary.forfeitParticipantId,
+              previousForfeitParticipantId: result.previousForfeitParticipantId,
+              undoOfEventId: result.undoOfEventId
+            }
+          },
+          ...current
+        ]);
+      }
+    } else if (result?.status === "unchanged") {
+      setMatchMutation("Résultat déjà à jour");
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleUndoMatchResult(matchId: string) {
+    const project = localProjects[0];
+
+    if (!project) {
+      return;
+    }
+
+    let result: Awaited<ReturnType<typeof undoMatchResult>>;
+
+    try {
+      result = await undoMatchResult(project.id, matchId);
+    } catch {
+      setMatchMutation("Aucune correction à annuler");
+      return;
+    }
+
+    if (result?.status === "undone") {
+      setMatchMutation(`Correction annulée - ${matchStatusLabel(result.matchSummary)}`);
+
+      if (result.eventId) {
+        const eventId = result.eventId;
+        setEvents((current) => [
+          {
+            id: eventId,
+            type: "match.result.recorded",
+            projectId: project.id,
+            seasonId: result.matchSummary.seasonId ?? undefined,
+            actorId: "user_creator",
+            installationId: "install_local",
+            occurredAt: new Date().toISOString(),
+            payload: {
+              matchId: result.matchSummary.id,
+              resultType: result.matchSummary.resultType,
+              winnerId: result.matchSummary.winnerId,
+              previousWinnerId: result.previousWinnerId,
+              forfeitParticipantId: result.matchSummary.forfeitParticipantId,
+              previousForfeitParticipantId: result.previousForfeitParticipantId,
+              undoOfEventId: result.undoOfEventId
+            }
+          },
+          ...current
+        ]);
+      }
+    } else if (result?.status === "unchanged") {
+      setMatchMutation("Aucune correction à annuler");
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  function handleUseMockChatScenario(index: number) {
+    const scenario = mockChatScenarios[index];
+
+    if (!scenario) {
+      return;
+    }
+
+    setChatPlatform(scenario.platform);
+    setChatAuthorDisplayName(scenario.authorDisplayName);
+    setChatStablePlatformId(scenario.authorStableId);
+    setChatText(scenario.text);
+  }
+
+  async function handleParseChatMessage() {
+    if (chatText.trim().length === 0) {
+      setChatMutation("Message chat vide");
+      return;
+    }
+
+    const message = buildMockChatMessage({
+      platform: chatPlatform,
+      authorDisplayName: chatAuthorDisplayName,
+      authorStableId: chatStablePlatformId,
+      text: chatText
+    });
+    const parsedCommand = parseChatCommand(message);
+
+    setChatCommandLog((current) => [parsedCommand, ...current].slice(0, 8));
+    setChatMutation(chatCommandMutationMessage(parsedCommand));
+
+    if (!isActionableChatCommand(parsedCommand)) {
+      return;
+    }
+
+    const project = localProjects[0];
+    if (project) {
+      try {
+        const applied = await applyChatCommand(project.id, {
+          platform: parsedCommand.platform,
+          stablePlatformId: parsedCommand.stablePlatformId,
+          displayName: parsedCommand.displayName,
+          commandKind: parsedCommand.kind,
+          gameName: parsedCommand.gameName,
+          rawText: parsedCommand.rawText,
+          messageId: parsedCommand.messageId,
+          receivedAt: parsedCommand.receivedAt
+        });
+
+        if (applied) {
+          setChatMutation(chatCommandApplyMutationMessage(applied));
+          await refreshPersistenceHealth();
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "erreur inconnue";
+        setChatMutation(`Commande chat non appliquée : ${message}`);
+        return;
+      }
+    }
+
+    const eventType = chatEventTypeForCommand(parsedCommand.kind);
+
+    if (!eventType) {
+      return;
+    }
+
+    setEvents((current) => [
+      {
+        id: `event_${message.id}`,
+        type: eventType,
+        projectId: localProjects[0]?.id ?? "project_poolaupot",
+        seasonId: "season_ygo_2026",
+        actorId: "chat_mock",
+        installationId: "install_local",
+        occurredAt: parsedCommand.receivedAt,
+        payload: {
+          source: "mock-chat",
+          command: parsedCommand
+        }
+      },
+      ...current
+    ]);
+  }
+
+  function toggleSource(source: SourceKey) {
+    setSources((current) => {
+      const next = new Set(current);
+      if (next.has(source)) {
+        next.delete(source);
+      } else {
+        next.add(source);
+      }
+      return next;
+    });
+  }
+
+  async function runDraw(mode: DrawMode) {
+    const seed = createEntropySeed(`poolaupot-${mode}-${drawStructureMode}`);
+    const run =
+      drawStructureMode === "structured"
+        ? runStructuredWeightedDraw(preview, structuredDrawPlan, createSeededRandom(seed))
+        : runWeightedDraw(preview, drawConfig, createSeededRandom(seed));
+    setDrawAudit(run.audit);
+    setDrawAuditMode(mode);
+    setDrawPersistenceNote(
+      run.status === "blocked"
+        ? {
+            tone: "warning",
+            message: `${drawModeLabels[mode]} bloqué - ${run.blockedReason}`
+          }
+        : mode === "test"
+          ? {
+              tone: "info",
+              message:
+                drawStructureMode === "structured"
+                  ? "Simulation structurée locale - aucun audit SQLite enregistré"
+                  : "Simulation locale - aucun audit SQLite enregistré"
+            }
+          : null
+    );
+    setEvents((current) => [
+      {
+        id: `event_${seed}`,
+        type: drawEventTypeForRun(mode, run.status),
+        projectId: "project_poolaupot",
+        seasonId: "season_ygo_2026",
+        actorId: "user_creator",
+        installationId: "install_local",
+        occurredAt: run.audit.generatedAt,
+        payload:
+          run.status === "completed"
+            ? { mode, structureMode: drawStructureMode, audit: run.audit }
+            : { mode, structureMode: drawStructureMode, reason: run.blockedReason, audit: run.audit }
+      },
+      ...current
+    ]);
+
+    if (mode !== "official" || run.status !== "completed") {
+      return;
+    }
+
+    const project = localProjects[0];
+
+    if (!project) {
+      setDrawPersistenceNote({
+        tone: "warning",
+        message: "Tirage officiel exécuté en mémoire - aucun projet local disponible"
+      });
+      return;
+    }
+
+    try {
+      const result = await recordOfficialDraw(project.id, run.audit);
+      if (result?.status === "recorded") {
+        setDrawPersistenceNote({
+          tone: "success",
+          message: `Audit officiel SQLite enregistré - ${result.selectedCount} sélectionné(s)`
+        });
+        setSelectedOfficialDrawSnapshotId(result.snapshotId);
+        await refreshPersistenceHealth();
+      } else {
+        setDrawPersistenceNote({
+          tone: "warning",
+          message: "Tirage officiel exécuté - stockage local indisponible dans ce runtime"
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "erreur inconnue";
+      setDrawPersistenceNote({
+        tone: "danger",
+        message: `Audit officiel non enregistré localement : ${message}`
+      });
+    }
+  }
+
+  function handleTestDraw() {
+    void runDraw("test");
+  }
+
+  function handleOfficialDraw() {
+    void runDraw("official");
+  }
+
+  function handleSelectOfficialDraw(snapshotId: string) {
+    setOpenedAuditExport(null);
+    setSelectedOfficialDrawSnapshotId(snapshotId);
+  }
+
+  async function handleExportOfficialDrawAudit(snapshotId: string) {
+    const project = localProjects[0];
+
+    if (!project) {
+      setDrawPersistenceNote({
+        tone: "warning",
+        message: "Export impossible - aucun projet local disponible"
+      });
+      return;
+    }
+
+    try {
+      const result = await exportOfficialDrawAudit(project.id, snapshotId);
+
+      if (result) {
+        setDrawAuditExportSummary(result);
+        setDrawPersistenceNote({
+          tone: "success",
+          message: `Audit officiel exporté - ${Math.ceil(result.bytes / 1024)} Ko`
+        });
+        await refreshPersistenceHealth();
+      } else {
+        setDrawPersistenceNote({
+          tone: "warning",
+          message: "Export d'audit indisponible dans ce runtime"
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "erreur inconnue";
+      setDrawPersistenceNote({
+        tone: "danger",
+        message: `Export d'audit impossible : ${message}`
+      });
+    }
+  }
+
+  async function handleOpenOfficialDrawAuditExport(fileName: string) {
+    try {
+      const result = await readOfficialDrawAuditExport(fileName);
+
+      if (result) {
+        setOpenedAuditExport(result);
+        setSelectedOfficialDrawSnapshotId(null);
+        setDrawPersistenceNote({
+          tone: "info",
+          message: `Audit exporté ouvert en lecture seule - ${result.selectedCount} sélectionné(s)`
+        });
+      } else {
+        setDrawPersistenceNote({
+          tone: "warning",
+          message: "Ouverture d'audit indisponible dans ce runtime"
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "erreur inconnue";
+      setDrawPersistenceNote({
+        tone: "danger",
+        message: `Ouverture d'audit impossible : ${message}`
+      });
+    }
+  }
+
+  function handleArmAutomationExecutionPlan() {
+    if (automationExecutionPlan.status === "ready") {
+      const run = createAutomationRun(automationExecutionPlan);
+      setAutomationRun(run);
+      setAutomationRunNote(formatAutomationRunNote(run));
+      return;
+    }
+
+    setAutomationRun(null);
+
+    if (automationExecutionPlan.status === "blocked") {
+      setAutomationRunNote(
+        `${automationExecutionPlan.blockedRuleIds.length} règle(s) bloquent le plan`
+      );
+      return;
+    }
+
+    setAutomationRunNote("Aucune règle active pour ce déclencheur");
+  }
+
+  function handleSyncMockObsCatalog() {
+    const snapshot = buildMockObsCatalogSnapshot();
+
+    setObsCatalogSnapshot(snapshot);
+    setObsCatalogConnection({
+      mode: "mock",
+      connected: true,
+      lastError: null
+    });
+    setObsCatalogNote(
+      `${snapshot.scenes.length} scène(s) OBS mock synchronisée(s)`
+    );
+  }
+
+  function handleAutomationRunStepDecision(stepId: string, decision: AutomationRunDecision) {
+    if (!automationRun) {
+      return;
+    }
+
+    const nextRun = decideAutomationRunStep(automationRun, stepId, decision);
+    setAutomationRun(nextRun);
+
+    if (nextRun !== automationRun) {
+      setAutomationRunNote(formatAutomationRunNote(nextRun));
+    }
+  }
+
+  function handleCreateAutomationDispatchBatch() {
+    setAutomationDispatchBatch(createAutomationDispatchBatch(automationDispatchPlan));
+  }
+
+  function handleDiceRoll() {
+    const seed = createEntropySeed("poolaupot-dice");
+
+    try {
+      const audit = rollDiceExpression(diceExpression, createSeededRandom(seed));
+      setDiceAudit(audit);
+      setDrawPersistenceNote({
+        tone: "info",
+        message: `Dés ${audit.expression} = ${audit.total}`
+      });
+      setEvents((current) => [
+        {
+          id: `event_${seed}`,
+          type: "dice.rolled",
+          projectId: "project_poolaupot",
+          seasonId: "season_ygo_2026",
+          actorId: "user_creator",
+          installationId: "install_local",
+          occurredAt: audit.rolledAt,
+          payload: audit
+        },
+        ...current
+      ]);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "erreur inconnue";
+      setDrawPersistenceNote({
+        tone: "danger",
+        message: `Expression de dés invalide : ${message}`
+      });
+    }
+  }
+
+  const selectedNames =
+    drawAudit?.selectedParticipantIds.map(
+      (participantId) => participantNamesById.get(participantId) ?? participantId
+    ) ?? [];
+  const structuredDrawBlocks: StructuredDrawBlockView[] =
+    drawAudit?.structuredPlan?.blocks.map((block) => ({
+      id: block.id,
+      label: block.label,
+      selectedNames: block.selectedParticipantIds.map(
+        (participantId) => participantNamesById.get(participantId) ?? participantId
+      )
+    })) ?? [];
+
+  return (
+    <main className="app-shell">
+      <aside className="sidebar" aria-label="Navigation principale">
+        <div className="brand-mark" aria-hidden="true">
+          PP
+        </div>
+        <nav className="sidebar-nav">
+          <a href="#dock" aria-label="Dock">
+            <Activity size={20} />
+          </a>
+          <a href="#participants" aria-label="Participants">
+            <Users size={20} />
+          </a>
+          <a href="#draw" aria-label="Tirages">
+            <Shuffle size={20} />
+          </a>
+          <a href="#matches" aria-label="Matchs">
+            <ClipboardList size={20} />
+          </a>
+          <a href="#chat" aria-label="Chat">
+            <MessageSquare size={20} />
+          </a>
+          <a href="#automation" aria-label="Automation">
+            <Settings size={20} />
+          </a>
+          <a href="#leaderboard" aria-label="Classement">
+            <Trophy size={20} />
+          </a>
+          <a href="#settings" aria-label="Paramètres">
+            <Settings size={20} />
+          </a>
+        </nav>
+      </aside>
+
+      <section className="workspace">
+        <header className="topbar">
+          <div>
+            <p className="eyebrow">PoolAuPot</p>
+            <h1>{initialProject.seasonName}</h1>
+          </div>
+          <HealthStrip
+            persistenceHealth={persistenceHealth}
+            chatIntegrations={chatIntegrations}
+            obsCatalogHealth={obsCatalogHealth}
+            projectReadinessReport={projectReadinessReport}
+          />
+        </header>
+
+        <section className="dock" id="dock" aria-label="Dock stream">
+          <div className="dock-metric">
+            <span className="metric-value">{drawConfig.queueParticipantIds.length}</span>
+            <span className="metric-label">en file</span>
+          </div>
+          <div className="dock-metric">
+            <span className="metric-value">{preview.eligibleCount}</span>
+            <span className="metric-label">éligibles</span>
+          </div>
+          <div className="dock-actions">
+            <button
+              className="icon-command"
+              type="button"
+              title={isParticipationOpen ? "Fermer la participation" : "Ouvrir la participation"}
+              aria-label={isParticipationOpen ? "Fermer la participation" : "Ouvrir la participation"}
+              onClick={() => setParticipationOpen((value) => !value)}
+            >
+              {isParticipationOpen ? <Pause size={18} /> : <Play size={18} />}
+              <span>{isParticipationOpen ? "Fermer" : "Ouvrir"}</span>
+            </button>
+            <button
+              className="icon-command"
+              type="button"
+              title="Simuler un tirage"
+              aria-label="Simuler un tirage"
+              onClick={handleTestDraw}
+            >
+              <Shuffle size={18} />
+              <span>Tester</span>
+            </button>
+            <button
+              className="icon-command primary"
+              type="button"
+              title={
+                localProjects[0]
+                  ? "Lancer un tirage officiel"
+                  : "Projet local requis pour un tirage officiel"
+              }
+              aria-label="Lancer un tirage officiel"
+              onClick={handleOfficialDraw}
+              disabled={!localProjects[0]}
+            >
+              <Save size={18} />
+              <span>Officiel</span>
+            </button>
+            <button
+              className="icon-command"
+              type="button"
+              title="Lancer les dés"
+              aria-label="Lancer les dés"
+              onClick={handleDiceRoll}
+            >
+              <Dice5 size={18} />
+              <span>Dés</span>
+            </button>
+          </div>
+          <div className={`dock-state ${isParticipationOpen ? "open" : "closed"}`}>
+            {isParticipationOpen ? <Wifi size={18} /> : <WifiOff size={18} />}
+            <span>{isParticipationOpen ? "Participation ouverte" : "Participation fermée"}</span>
+          </div>
+        </section>
+
+        <section className="dashboard-grid">
+          <SetupAssistant
+            setupType={setupType}
+            sources={sources}
+            persistenceHealth={persistenceHealth}
+            seedSummary={seedSummary}
+            localProjects={localProjects}
+            localExports={localExports}
+            exportSummary={exportSummary}
+            importSummary={importSummary}
+            projectReadinessReport={projectReadinessReport}
+            onSetupTypeChange={setSetupType}
+            onToggleSource={toggleSource}
+            onSeedLocalProject={handleSeedLocalProject}
+            onExportLocalProject={handleExportLocalProject}
+            onImportLocalExport={handleImportLocalExport}
+          />
+          <DrawWorkbench
+            preview={preview}
+            drawConfig={drawConfig}
+            drawStructureMode={drawStructureMode}
+            structuredDrawPlanId={structuredDrawPlanId}
+            structuredDrawPlans={structuredDrawPlans}
+            structuredDrawBlocks={structuredDrawBlocks}
+            drawAudit={drawAudit}
+            drawAuditMode={drawAuditMode}
+            drawPersistenceNote={drawPersistenceNote}
+            drawAuditExportSummary={drawAuditExportSummary}
+            selectedNames={selectedNames}
+            officialDrawHistory={officialDrawHistory}
+            localAuditExports={localAuditExports}
+            selectedReplayItem={selectedReplayItem}
+            diceExpression={diceExpression}
+            diceExpressionPresets={diceExpressionPresets}
+            diceAudit={diceAudit}
+            onConfigChange={setDrawConfig}
+            onDiceExpressionChange={setDiceExpression}
+            onRollDice={handleDiceRoll}
+            onRunTestDraw={handleTestDraw}
+            onRunOfficialDraw={handleOfficialDraw}
+            onDrawStructureModeChange={setDrawStructureMode}
+            onStructuredDrawPlanChange={setStructuredDrawPlanId}
+            onExportOfficialDrawAudit={(snapshotId) => {
+              void handleExportOfficialDrawAudit(snapshotId);
+            }}
+            onOpenOfficialDrawAuditExport={(fileName) => {
+              void handleOpenOfficialDrawAuditExport(fileName);
+            }}
+            onSelectOfficialDraw={handleSelectOfficialDraw}
+            canRecordOfficialDraw={Boolean(localProjects[0])}
+          />
+          <ParticipantPanel
+            participants={participants}
+            localParticipants={localParticipants}
+            localProject={localProjects[0]}
+            identityLinkRequests={identityLinkRequests}
+            identityPlatform={identityPlatform}
+            identityDisplayName={identityDisplayName}
+            identityStableId={identityStableId}
+            normalizationSettings={normalizationSettings}
+            normalizationSeparatorsText={normalizationSeparatorsText}
+            manualParticipantName={manualParticipantName}
+            participantCsvText={participantCsvText}
+            participantCsvPreview={participantCsvPreview}
+            participantCsvImportSummary={participantCsvImportSummary}
+            participantDraftNames={participantDraftNames}
+            participantMutation={participantMutation}
+            onManualParticipantNameChange={setManualParticipantName}
+            onParticipantCsvTextChange={(value) => {
+              setParticipantCsvText(value);
+              setParticipantCsvPreview(null);
+              setParticipantCsvImportSummary(null);
+            }}
+            onParticipantDraftNameChange={(participantId, value) =>
+              setParticipantDraftNames((current) => ({ ...current, [participantId]: value }))
+            }
+            onIdentityPlatformChange={setIdentityPlatform}
+            onIdentityDisplayNameChange={setIdentityDisplayName}
+            onIdentityStableIdChange={setIdentityStableId}
+            onNormalizationSettingsChange={setNormalizationSettings}
+            onNormalizationSeparatorsTextChange={setNormalizationSeparatorsText}
+            onUpdateNormalizationSettings={handleUpdateNormalizationSettings}
+            onCreateManualParticipant={handleCreateManualParticipant}
+            onPreviewParticipantCsv={handlePreviewParticipantCsv}
+            onImportParticipantCsv={handleImportParticipantCsv}
+            onRollbackParticipantCsvImport={handleRollbackParticipantCsvImport}
+            onRequestIdentityLink={handleRequestIdentityLink}
+            onResolveIdentityLinkRequest={handleResolveIdentityLinkRequest}
+            onUpdateParticipantStatus={handleUpdateParticipantStatus}
+            onRenameParticipant={handleRenameParticipant}
+            onDeleteOrArchiveParticipant={handleDeleteOrArchiveParticipant}
+          />
+          <MatchPanel
+            matches={localMatches}
+            localProject={localProjects[0]}
+            matchMutation={matchMutation}
+            onRecordMatchResult={handleRecordMatchResult}
+            onUndoMatchResult={handleUndoMatchResult}
+          />
+          <ChatCommandPanel
+            platform={chatPlatform}
+            authorDisplayName={chatAuthorDisplayName}
+            stablePlatformId={chatStablePlatformId}
+            text={chatText}
+            commandLog={chatCommandLog}
+            queueEntries={localQueueEntries}
+            chatIntegrations={chatIntegrations}
+            mutation={chatMutation}
+            scenarios={mockChatScenarios}
+            onPlatformChange={setChatPlatform}
+            onAuthorDisplayNameChange={setChatAuthorDisplayName}
+            onStablePlatformIdChange={setChatStablePlatformId}
+            onTextChange={setChatText}
+            onUseScenario={handleUseMockChatScenario}
+            onParseMessage={handleParseChatMessage}
+          />
+          <AutomationPanel
+            rules={automationRules}
+            rulesSummary={automationRulesSummary}
+            rulesMutation={automationRulesMutation}
+            rulesDirty={automationRulesDirty}
+            validation={automationValidation}
+            executionPlan={automationExecutionPlan}
+            selectedTrigger={selectedAutomationTrigger}
+            obsCatalogHealth={obsCatalogHealth}
+            obsCatalogSnapshot={obsCatalogSnapshot}
+            obsCatalogNote={obsCatalogNote}
+            run={automationRun}
+            runEffects={automationRunEffects}
+            dispatchPlan={automationDispatchPlan}
+            dispatchBatch={automationDispatchBatch}
+            readinessReport={automationReadinessReport}
+            runNote={automationRunNote}
+            mediaEnabled={automationMediaEnabled}
+            reducedMotion={automationReducedMotion}
+            onSelectedTriggerChange={setSelectedAutomationTrigger}
+            onMediaEnabledChange={setAutomationMediaEnabled}
+            onReducedMotionChange={setAutomationReducedMotion}
+            onSaveRules={handleSaveAutomationRules}
+            onResetRules={handleResetAutomationRules}
+            onRuleEnabledChange={handleAutomationRuleEnabledChange}
+            onRuleTriggerChange={handleAutomationRuleTriggerChange}
+            onSyncObsCatalog={handleSyncMockObsCatalog}
+            onArmExecutionPlan={handleArmAutomationExecutionPlan}
+            onCreateDispatchBatch={handleCreateAutomationDispatchBatch}
+            onStepDecision={handleAutomationRunStepDecision}
+          />
+          <LeaderboardPanel
+            rows={leaderboard}
+            settings={leaderboardSettings}
+            localProject={localProjects[0]}
+            leaderboardMutation={leaderboardMutation}
+            onTieBreakerChange={handleUpdateLeaderboardTieBreaker}
+          />
+          <ActivityPanel events={events} />
+        </section>
+      </section>
+    </main>
+  );
+}
+
+function HealthStrip({
+  persistenceHealth,
+  chatIntegrations,
+  obsCatalogHealth,
+  projectReadinessReport
+}: {
+  persistenceHealth: PersistenceHealth;
+  chatIntegrations: ChatIntegrationHealth[];
+  obsCatalogHealth: ObsCatalogHealth;
+  projectReadinessReport: ProjectReadinessReport;
+}) {
+  const sqliteState = persistenceHealth.available
+    ? "online"
+    : persistenceHealth.mode === "checking"
+      ? "pending"
+      : "offline";
+
+  return (
+    <div className="health-strip" aria-label="État des intégrations">
+      {chatIntegrations.map((integration) => (
+        <span
+          className={`health-chip ${chatIntegrationChipClass(integration.state)}`}
+          key={integration.platform}
+          title={chatIntegrationDetail(integration)}
+        >
+          <Cable size={16} />
+          {chatPlatformLabels[integration.platform]} {chatIntegrationStateLabels[integration.state]}
+        </span>
+      ))}
+      <span
+        className={`health-chip ${obsCatalogChipClass(obsCatalogHealth.state)}`}
+        title={obsCatalogDetail(obsCatalogHealth)}
+      >
+        <AlertTriangle size={16} />
+        OBS {obsCatalogStateLabels[obsCatalogHealth.state]}
+      </span>
+      <span className="health-chip online">
+        <GitBranch size={16} />
+        Sync
+      </span>
+      <span
+        className={`health-chip ${projectReadinessChipClass(projectReadinessReport.status)}`}
+        title={projectReadinessDetail(projectReadinessReport)}
+      >
+        <CheckCircle2 size={16} />
+        Pré-live {projectReadinessStatusLabels[projectReadinessReport.status]}
+      </span>
+      <span className={`health-chip ${sqliteState}`}>
+        <Database size={16} />
+        SQLite {persistenceHealth.available ? `v${persistenceHealth.schemaVersion}` : ""}
+      </span>
+    </div>
+  );
+}
+
+function projectReadinessChipClass(status: ProjectReadinessReport["status"]): string {
+  if (status === "ready") {
+    return "online";
+  }
+
+  if (status === "attention") {
+    return "pending";
+  }
+
+  return "offline";
+}
+
+function obsCatalogChipClass(state: ObsCatalogHealth["state"]): string {
+  if (state === "connected") {
+    return "online";
+  }
+
+  if (state === "mock") {
+    return "mock";
+  }
+
+  if (state === "stale") {
+    return "pending";
+  }
+
+  return "offline";
+}
+
+function chatIntegrationChipClass(state: ChatIntegrationState): string {
+  if (state === "connected") {
+    return "online";
+  }
+
+  if (state === "mock") {
+    return "mock";
+  }
+
+  if (state === "permission-missing") {
+    return "pending";
+  }
+
+  return "offline";
+}
+
+function chatIntegrationDetail(integration: ChatIntegrationHealth): string {
+  if (integration.state === "disabled") {
+    return "Source désactivée";
+  }
+
+  const missing =
+    integration.missingPermissions.length > 0
+      ? `Permissions live: ${integration.missingPermissions.join(", ")}`
+      : "Permissions live prêtes";
+
+  if (integration.state === "mock") {
+    return `Mock local actif · Live déconnecté · ${missing}`;
+  }
+
+  if (integration.state === "connected") {
+    return "Live connecté";
+  }
+
+  if (integration.state === "permission-missing") {
+    return missing;
+  }
+
+  return `Live déconnecté · ${missing}`;
+}
+
+function obsCatalogDetail(health: ObsCatalogHealth): string {
+  const counts = `${health.sceneCount} scène(s) · ${health.sourceCount} source(s)`;
+
+  if (!health.canValidateScenes) {
+    return "Catalogue OBS non synchronisé";
+  }
+
+  if (health.state === "error") {
+    return `Erreur OBS · dernier catalogue conservé · ${counts}`;
+  }
+
+  if (health.state === "mock") {
+    return `Catalogue mock synchronisé · ${counts}`;
+  }
+
+  if (health.state === "stale") {
+    return `Catalogue à resynchroniser · ${counts}`;
+  }
+
+  if (health.state === "connected") {
+    return `Catalogue live synchronisé · ${counts}`;
+  }
+
+  return `OBS déconnecté · catalogue local conservé · ${counts}`;
+}
+
+function projectReadinessDetail(report: ProjectReadinessReport): string {
+  return `${report.readyCount}/${report.checks.length} OK · ${report.warningCount} alerte(s) · ${report.pendingCount} à faire · ${report.blockedCount} bloqué(s)`;
+}
+
+interface SetupAssistantProps {
+  setupType: SetupType;
+  sources: Set<SourceKey>;
+  persistenceHealth: PersistenceHealth;
+  seedSummary: SeedSummary | null;
+  localProjects: ProjectSummary[];
+  localExports: LocalExportSummary[];
+  exportSummary: ExportSummary | null;
+  importSummary: ImportSummary | null;
+  projectReadinessReport: ProjectReadinessReport;
+  onSetupTypeChange(value: SetupType): void;
+  onToggleSource(value: SourceKey): void;
+  onSeedLocalProject(): void;
+  onExportLocalProject(projectId: string): void;
+  onImportLocalExport(fileName: string): void;
+}
+
+function SetupAssistant({
+  setupType,
+  sources,
+  persistenceHealth,
+  seedSummary,
+  localProjects,
+  localExports,
+  exportSummary,
+  importSummary,
+  projectReadinessReport,
+  onSetupTypeChange,
+  onToggleSource,
+  onSeedLocalProject,
+  onExportLocalProject,
+  onImportLocalExport
+}: SetupAssistantProps) {
+  return (
+    <article className="panel setup-panel" id="settings">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Assistant</p>
+          <h2>Configuration active</h2>
+        </div>
+        <ClipboardList size={22} aria-hidden="true" />
+      </div>
+
+      <div className="segmented-control" aria-label="Type de projet">
+        {Object.entries(setupLabels).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            className={setupType === value ? "selected" : ""}
+            onClick={() => onSetupTypeChange(value as SetupType)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="source-grid" aria-label="Sources d'inscription">
+        {(Object.keys(sourceLabels) as SourceKey[]).map((source) => (
+          <label key={source} className="toggle-row">
+            <input
+              type="checkbox"
+              checked={sources.has(source)}
+              onChange={() => onToggleSource(source)}
+            />
+            <span>{sourceLabels[source]}</span>
+          </label>
+        ))}
+      </div>
+
+      <div className="summary-line">
+        <Link2 size={18} aria-hidden="true" />
+        <span>
+          {setupLabels[setupType]} · {Array.from(sources).map((source) => sourceLabels[source]).join(", ")}
+        </span>
+      </div>
+
+      <div className={`project-readiness ${projectReadinessReport.status}`}>
+        <div>
+          <span className="metric-label">Pré-live</span>
+          <strong>{projectReadinessStatusLabels[projectReadinessReport.status]}</strong>
+        </div>
+        <span>
+          {projectReadinessReport.readyCount}/{projectReadinessReport.checks.length} OK
+        </span>
+      </div>
+
+      <ul className="project-readiness-list" aria-label="Checklist pré-live du projet">
+        {projectReadinessReport.checks.map((check) => (
+          <li key={check.key}>
+            <div className="project-readiness-main">
+              <strong>{check.label}</strong>
+              <small>{check.message}</small>
+            </div>
+            <span className={`project-readiness-status ${check.status}`}>
+              {projectReadinessCheckStatusLabels[check.status]}
+            </span>
+          </li>
+        ))}
+      </ul>
+
+      <div className="persistence-row">
+        <Database size={20} aria-hidden="true" />
+        <div>
+          <span className="metric-label">SQLite</span>
+          <strong>
+            {persistenceHealth.mode === "web-preview"
+              ? "Prévisualisation web"
+              : `${persistenceHealth.projectCount} projet · ${persistenceHealth.eventCount} événements`}
+          </strong>
+          {seedSummary ? (
+            <small>
+              {seedSummary.participantCount} participants · {seedSummary.eventCount} événements
+            </small>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          className="compact-command"
+          onClick={onSeedLocalProject}
+          disabled={persistenceHealth.mode !== "tauri-sqlite"}
+        >
+          Seed
+        </button>
+      </div>
+
+      <div className="local-project-list" aria-label="Projets locaux">
+        {localProjects.length === 0 ? (
+          <div className="empty-local-project">
+            <span>Aucun projet SQLite local</span>
+          </div>
+        ) : (
+          localProjects.map((project) => (
+            <div className="local-project-row" key={project.id}>
+              <div>
+                <strong>{project.name}</strong>
+                <small>
+                  {project.seasonCount} saison · {project.participantCount} participants ·{" "}
+                  {project.eventCount} événements
+                </small>
+              </div>
+              <button
+                type="button"
+                className="compact-command"
+                onClick={() => onExportLocalProject(project.id)}
+                title="Exporter le projet"
+                aria-label={`Exporter ${project.name}`}
+              >
+                <Download size={16} />
+              </button>
+            </div>
+          ))
+        )}
+      </div>
+
+      {exportSummary ? (
+        <div className="export-note">
+          <Download size={16} aria-hidden="true" />
+          <span>
+            Export {exportSummary.projectName} · {Math.ceil(exportSummary.bytes / 1024)} Ko
+          </span>
+        </div>
+      ) : null}
+
+      <div className="local-export-list" aria-label="Exports locaux">
+        {localExports.slice(0, 3).map((exportFile) => (
+          <div className="local-project-row" key={exportFile.fileName}>
+            <div>
+              <strong>{exportFile.fileName}</strong>
+              <small>{Math.ceil(exportFile.bytes / 1024)} Ko</small>
+            </div>
+            <button
+              type="button"
+              className="compact-command"
+              onClick={() => onImportLocalExport(exportFile.fileName)}
+              title="Importer cet export"
+              aria-label={`Importer ${exportFile.fileName}`}
+            >
+              <Upload size={16} />
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {importSummary ? (
+        <div className="export-note">
+          <Upload size={16} aria-hidden="true" />
+          <span>
+            {importSummary.status === "imported" ? "Import" : "Déjà présent"}{" "}
+            {importSummary.projectName}
+          </span>
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
+interface DrawWorkbenchProps {
+  preview: DrawPreview;
+  drawConfig: DrawConfig;
+  drawStructureMode: DrawStructureMode;
+  structuredDrawPlanId: string;
+  structuredDrawPlans: StructuredDrawPlan[];
+  structuredDrawBlocks: StructuredDrawBlockView[];
+  drawAudit: DrawAudit | null;
+  drawAuditMode: DrawMode | null;
+  drawPersistenceNote: DrawPersistenceNote | null;
+  drawAuditExportSummary: ExportOfficialDrawAuditSummary | null;
+  selectedNames: string[];
+  officialDrawHistory: OfficialDrawReplayItem[];
+  localAuditExports: LocalExportSummary[];
+  selectedReplayItem: OfficialDrawReplayItem | null;
+  diceExpression: string;
+  diceExpressionPresets: string[];
+  diceAudit: DiceRollAudit | null;
+  onConfigChange(config: DrawConfig): void;
+  onDiceExpressionChange(expression: string): void;
+  onRollDice(): void;
+  onRunTestDraw(): void;
+  onRunOfficialDraw(): void;
+  onDrawStructureModeChange(mode: DrawStructureMode): void;
+  onStructuredDrawPlanChange(planId: string): void;
+  onExportOfficialDrawAudit(snapshotId: string): void;
+  onOpenOfficialDrawAuditExport(fileName: string): void;
+  onSelectOfficialDraw(snapshotId: string): void;
+  canRecordOfficialDraw: boolean;
+}
+
+function DrawWorkbench({
+  preview,
+  drawConfig,
+  drawStructureMode,
+  structuredDrawPlanId,
+  structuredDrawPlans,
+  structuredDrawBlocks,
+  drawAudit,
+  drawAuditMode,
+  drawPersistenceNote,
+  drawAuditExportSummary,
+  selectedNames,
+  officialDrawHistory,
+  localAuditExports,
+  selectedReplayItem,
+  diceExpression,
+  diceExpressionPresets,
+  diceAudit,
+  onConfigChange,
+  onDiceExpressionChange,
+  onRollDice,
+  onRunTestDraw,
+  onRunOfficialDraw,
+  onDrawStructureModeChange,
+  onStructuredDrawPlanChange,
+  onExportOfficialDrawAudit,
+  onOpenOfficialDrawAuditExport,
+  onSelectOfficialDraw,
+  canRecordOfficialDraw
+}: DrawWorkbenchProps) {
+  const topCandidates = preview.candidates
+    .filter((candidate) => candidate.eligible)
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 5);
+
+  return (
+    <article className="panel draw-panel" id="draw">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Tirage</p>
+          <h2>Moteur pondéré</h2>
+        </div>
+        <Shuffle size={22} aria-hidden="true" />
+      </div>
+
+      <div className="control-row">
+        <label>
+          Places
+          <input
+            type="number"
+            min={1}
+            max={8}
+            value={drawConfig.selectedCount}
+            disabled={drawStructureMode === "structured"}
+            onChange={(event) =>
+              onConfigChange({
+                ...drawConfig,
+                selectedCount: Number(event.target.value)
+              })
+            }
+          />
+        </label>
+        <label>
+          Cooldown
+          <input
+            type="number"
+            min={0}
+            max={12}
+            value={drawConfig.cooldownRounds}
+            onChange={(event) =>
+              onConfigChange({
+                ...drawConfig,
+                cooldownRounds: Number(event.target.value)
+              })
+            }
+          />
+        </label>
+        <label className="toggle-row compact">
+          <input
+            type="checkbox"
+            checked={drawConfig.preventImmediateRepeat}
+            onChange={(event) =>
+              onConfigChange({
+                ...drawConfig,
+                preventImmediateRepeat: event.target.checked
+              })
+            }
+          />
+          Anti-répétition
+        </label>
+      </div>
+
+      <div className="structured-draw-controls">
+        <label className="toggle-row compact">
+          <input
+            type="checkbox"
+            checked={drawStructureMode === "structured"}
+            onChange={(event) =>
+              onDrawStructureModeChange(event.target.checked ? "structured" : "single")
+            }
+          />
+          Blocs secondaires
+        </label>
+        <label>
+          Plan
+          <select
+            value={structuredDrawPlanId}
+            disabled={drawStructureMode !== "structured"}
+            onChange={(event) => onStructuredDrawPlanChange(event.target.value)}
+          >
+            {structuredDrawPlans.map((plan) => (
+              <option key={plan.id} value={plan.id}>
+                {plan.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="draw-mode-actions" aria-label="Actions de tirage">
+        <button
+          type="button"
+          className="compact-command"
+          onClick={onRunTestDraw}
+          title="Simuler sans enregistrer en SQLite"
+          aria-label="Simuler un tirage de test"
+        >
+          <Shuffle size={16} />
+          <span>Tester</span>
+        </button>
+        <button
+          type="button"
+          className="compact-command primary-soft"
+          onClick={onRunOfficialDraw}
+          title={
+            canRecordOfficialDraw
+              ? "Lancer et enregistrer le tirage officiel"
+              : "Projet local requis pour enregistrer un tirage officiel"
+          }
+          aria-label="Lancer un tirage officiel"
+          disabled={!canRecordOfficialDraw}
+        >
+          <Save size={16} />
+          <span>Officiel</span>
+        </button>
+      </div>
+
+      <div className="candidate-list">
+        {topCandidates.map((candidate) => (
+          <div className="candidate-row" key={candidate.participant.id}>
+            <span>{candidate.participant.displayName}</span>
+            <meter min={0} max={220} value={candidate.weight} />
+            <strong>{candidate.weight}</strong>
+          </div>
+        ))}
+      </div>
+
+      <div className="result-strip">
+        <div>
+          <span className="metric-label">Dernier tirage</span>
+          <strong>{selectedNames.length > 0 ? selectedNames.join(" vs ") : "En attente"}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Dés</span>
+          <strong>{diceAudit ? `${diceAudit.expression} = ${diceAudit.total}` : "Non lancé"}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Mode</span>
+          <strong>{drawAuditMode ? drawModeLabels[drawAuditMode] : "En attente"}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Seed</span>
+          <strong>{drawAudit ? drawAudit.seed.slice(-8) : "--------"}</strong>
+        </div>
+      </div>
+
+      <div className="dice-workbench" aria-label="Lancer de dés">
+        <div className="dice-expression-row">
+          <label>
+            Dés
+            <input
+              type="text"
+              value={diceExpression}
+              onChange={(event) => onDiceExpressionChange(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            className="compact-command"
+            onClick={onRollDice}
+            title="Lancer l'expression de dés"
+            aria-label="Lancer l'expression de dés"
+          >
+            <Dice5 size={16} />
+            <span>Lancer</span>
+          </button>
+        </div>
+        <div className="dice-preset-row" aria-label="Presets de dés">
+          {diceExpressionPresets.map((preset) => (
+            <button
+              type="button"
+              className={`dice-preset ${diceExpression === preset ? "selected" : ""}`}
+              key={preset}
+              onClick={() => onDiceExpressionChange(preset)}
+            >
+              {preset}
+            </button>
+          ))}
+        </div>
+        {diceAudit ? (
+          <div className="dice-audit-list">
+            {diceAudit.terms.slice(0, 4).map((term, index) => (
+              <div className="dice-audit-row" key={`${term.kind}-${index}`}>
+                <strong>{formatDiceTermLabel(term)}</strong>
+                <small>{formatDiceTermDetail(term)}</small>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {drawPersistenceNote ? (
+        <div className={`draw-note ${drawPersistenceNote.tone}`}>{drawPersistenceNote.message}</div>
+      ) : null}
+
+      {structuredDrawBlocks.length > 0 ? (
+        <div className="structured-result-list" aria-label="Résultat du tirage structuré">
+          {structuredDrawBlocks.map((block) => (
+            <div className="structured-result-row" key={block.id}>
+              <span>{block.label}</span>
+              <strong>
+                {block.selectedNames.length > 0 ? block.selectedNames.join(" vs ") : "Aucun"}
+              </strong>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="official-draw-history" aria-label="Historique des tirages officiels">
+        <div className="history-heading">
+          <span className="metric-label">Officiels SQLite</span>
+          <strong>{officialDrawHistory.length}</strong>
+        </div>
+        {officialDrawHistory.length > 0 ? (
+          <ol>
+            {officialDrawHistory.slice(0, 4).map((item) => (
+              <li key={item.snapshotId}>
+                <button
+                  type="button"
+                  className={`official-history-button ${
+                    selectedReplayItem?.source === "sqlite" &&
+                    selectedReplayItem.snapshotId === item.snapshotId
+                      ? "selected"
+                      : ""
+                  }`}
+                  onClick={() => onSelectOfficialDraw(item.snapshotId)}
+                >
+                  <div>
+                    <strong>
+                      {item.selectedNames.length > 0 ? item.selectedNames.join(" vs ") : "Audit sans sélection"}
+                    </strong>
+                    <small>{item.seed ? item.seed.slice(-12) : item.snapshotId.slice(-12)}</small>
+                  </div>
+                  <time>{new Date(item.createdAt).toLocaleString("fr")}</time>
+                </button>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <div className="history-empty">Aucun officiel enregistré</div>
+        )}
+      </div>
+
+      <div className="official-draw-history" aria-label="Exports JSON d'audits officiels">
+        <div className="history-heading">
+          <span className="metric-label">Exports JSON</span>
+          <strong>{localAuditExports.length}</strong>
+        </div>
+        {localAuditExports.length > 0 ? (
+          <ol>
+            {localAuditExports.slice(0, 3).map((exportFile) => (
+              <li key={exportFile.fileName}>
+                <button
+                  type="button"
+                  className={`official-history-button ${
+                    selectedReplayItem?.source === "file" &&
+                    selectedReplayItem.fileName === exportFile.fileName
+                      ? "selected"
+                      : ""
+                  }`}
+                  onClick={() => onOpenOfficialDrawAuditExport(exportFile.fileName)}
+                >
+                  <div>
+                    <strong>{exportFile.fileName}</strong>
+                    <small>{Math.ceil(exportFile.bytes / 1024)} Ko</small>
+                  </div>
+                  <Eye size={16} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <div className="history-empty">Aucun export d'audit</div>
+        )}
+      </div>
+
+      {selectedReplayItem ? (
+        <OfficialDrawReplayPanel
+          item={selectedReplayItem}
+          exportSummary={drawAuditExportSummary}
+          onExportOfficialDrawAudit={onExportOfficialDrawAudit}
+        />
+      ) : null}
+    </article>
+  );
+}
+
+function formatDiceTermLabel(term: DiceRollAudit["terms"][number]): string {
+  const sign = term.sign < 0 ? "-" : "+";
+
+  if (term.kind === "constant") {
+    return `${sign}${term.value}`;
+  }
+
+  return `${sign}${term.count}d${term.faces}${formatDiceModifiers(term.modifiers)}`;
+}
+
+function formatDiceTermDetail(term: DiceRollAudit["terms"][number]): string {
+  if (term.kind === "constant") {
+    return `Total ${term.subtotal}`;
+  }
+
+  if (term.successCount !== undefined) {
+    return `Jets ${term.rolls.join(", ")} · ${term.successCount} réussite(s) · total ${term.subtotal}`;
+  }
+
+  if (term.droppedRolls.length > 0) {
+    return `Gardés ${term.keptRolls.join(", ")} · ignorés ${term.droppedRolls.join(", ")} · total ${term.subtotal}`;
+  }
+
+  return `Jets ${term.rolls.join(", ")} · total ${term.subtotal}`;
+}
+
+function formatDiceModifiers(modifiers: DiceModifier[]): string {
+  return modifiers
+    .map((modifier) => {
+      if (modifier.kind === "explode") {
+        return "!";
+      }
+
+      if (modifier.kind === "success") {
+        return `${modifier.comparison}${modifier.target}`;
+      }
+
+      const tokenByMode = {
+        keepHighest: "kh",
+        keepLowest: "kl",
+        dropHighest: "dh",
+        dropLowest: "dl"
+      };
+
+      return `${tokenByMode[modifier.mode]}${modifier.count}`;
+    })
+    .join("");
+}
+
+function OfficialDrawReplayPanel({
+  item,
+  exportSummary,
+  onExportOfficialDrawAudit
+}: {
+  item: OfficialDrawReplayItem;
+  exportSummary: ExportOfficialDrawAuditSummary | null;
+  onExportOfficialDrawAudit(snapshotId: string): void;
+}) {
+  const replay = item.replay;
+  const matchingExport =
+    item.source === "sqlite" && exportSummary?.snapshotId === item.snapshotId
+      ? exportSummary
+      : null;
+
+  return (
+    <div className="official-draw-replay" aria-label="Détail de l'audit officiel">
+      <div className="replay-toolbar">
+        <div>
+          <span className="metric-label">
+            {item.source === "file" ? "Audit exporté ouvert" : "Audit sélectionné"}
+          </span>
+          <strong>{item.selectedNames.length > 0 ? item.selectedNames.join(" vs ") : item.snapshotId}</strong>
+          {item.source === "file" && item.fileName ? <small>{item.fileName}</small> : null}
+        </div>
+        {item.source === "sqlite" ? (
+          <button
+            type="button"
+            className="compact-command"
+            onClick={() => onExportOfficialDrawAudit(item.snapshotId)}
+            title="Exporter l'audit officiel en JSON"
+            aria-label="Exporter l'audit officiel en JSON"
+          >
+            <Download size={16} />
+            <span>Exporter audit</span>
+          </button>
+        ) : (
+          <span className="read-only-badge">Lecture seule</span>
+        )}
+      </div>
+
+      {matchingExport ? (
+        <div className="export-note audit-export-note">
+          <Download size={16} aria-hidden="true" />
+          <span>{matchingExport.path}</span>
+        </div>
+      ) : null}
+
+      {item.source === "file" && item.path ? (
+        <div className="export-note audit-export-note">
+          <Eye size={16} aria-hidden="true" />
+          <span>{item.path}</span>
+        </div>
+      ) : null}
+
+      {replay?.structuredPlan ? (
+        <div className="replay-block-list" aria-label="Blocs du tirage structuré">
+          {replay.structuredPlan.blocks.map((block) => (
+            <div className="replay-block-row" key={block.id}>
+              <span>{block.label}</span>
+              <strong>
+                {block.selectedNames.length > 0 ? block.selectedNames.join(" vs ") : "Aucun"}
+              </strong>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="replay-summary">
+        <div>
+          <span className="metric-label">Seed</span>
+          <strong>{replay?.seed ?? item.seed ?? item.snapshotId.slice(-12)}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Éligibles</span>
+          <strong>{replay ? `${replay.eligibleCount}/${replay.candidateCount}` : "--"}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Poids total</span>
+          <strong>{replay ? replay.totalEligibleWeight : "--"}</strong>
+        </div>
+      </div>
+
+      {replay ? (
+        <div className="replay-candidate-list">
+          {replay.candidates.slice(0, 8).map((candidate) => (
+            <div
+              className={`replay-candidate-row ${candidate.selected ? "selected" : ""}`}
+              key={candidate.participantId}
+            >
+              <div className="replay-candidate-main">
+                <strong>{candidate.displayName}</strong>
+                <small>
+                  {candidate.exclusions.length > 0
+                    ? candidate.exclusions.map((reason) => reason.message).join(", ")
+                    : candidate.weightBreakdown
+                        .map((part) => `${part.label} ${part.value}`)
+                        .join(" + ")}
+                </small>
+              </div>
+              <div className="replay-candidate-score">
+                <span className={`replay-badge ${candidate.selected ? "selected" : ""}`}>
+                  {candidate.selected ? "Retenu" : candidate.eligible ? "Éligible" : "Exclu"}
+                </span>
+                <strong>{candidate.weight}</strong>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="history-empty">Audit détaillé indisponible</div>
+      )}
+    </div>
+  );
+}
+
+interface ParticipantPanelProps {
+  participants: Participant[];
+  localParticipants: LocalParticipantSummary[];
+  localProject?: ProjectSummary;
+  identityLinkRequests: IdentityLinkRequestSummary[];
+  identityPlatform: IdentityPlatform;
+  identityDisplayName: string;
+  identityStableId: string;
+  normalizationSettings: GameNameNormalizationSettings;
+  normalizationSeparatorsText: string;
+  manualParticipantName: string;
+  participantCsvText: string;
+  participantCsvPreview: CsvParticipantPreviewSummary | null;
+  participantCsvImportSummary: ImportParticipantCsvSummary | null;
+  participantDraftNames: Record<string, string>;
+  participantMutation: string | null;
+  onManualParticipantNameChange(value: string): void;
+  onParticipantCsvTextChange(value: string): void;
+  onParticipantDraftNameChange(participantId: string, value: string): void;
+  onIdentityPlatformChange(value: IdentityPlatform): void;
+  onIdentityDisplayNameChange(value: string): void;
+  onIdentityStableIdChange(value: string): void;
+  onNormalizationSettingsChange(value: GameNameNormalizationSettings): void;
+  onNormalizationSeparatorsTextChange(value: string): void;
+  onUpdateNormalizationSettings(): void;
+  onCreateManualParticipant(): void;
+  onPreviewParticipantCsv(): void;
+  onImportParticipantCsv(): void;
+  onRollbackParticipantCsvImport(): void;
+  onRequestIdentityLink(): void;
+  onResolveIdentityLinkRequest(requestId: string, decision: "approve" | "reject"): void;
+  onUpdateParticipantStatus(
+    participantId: string,
+    status: LocalParticipantSummary["status"]
+  ): void;
+  onRenameParticipant(participantId: string): void;
+  onDeleteOrArchiveParticipant(participantId: string): void;
+}
+
+function ParticipantPanel({
+  participants,
+  localParticipants,
+  localProject,
+  identityLinkRequests,
+  identityPlatform,
+  identityDisplayName,
+  identityStableId,
+  normalizationSettings,
+  normalizationSeparatorsText,
+  manualParticipantName,
+  participantCsvText,
+  participantCsvPreview,
+  participantCsvImportSummary,
+  participantDraftNames,
+  participantMutation,
+  onManualParticipantNameChange,
+  onParticipantCsvTextChange,
+  onParticipantDraftNameChange,
+  onIdentityPlatformChange,
+  onIdentityDisplayNameChange,
+  onIdentityStableIdChange,
+  onNormalizationSettingsChange,
+  onNormalizationSeparatorsTextChange,
+  onUpdateNormalizationSettings,
+  onCreateManualParticipant,
+  onPreviewParticipantCsv,
+  onImportParticipantCsv,
+  onRollbackParticipantCsvImport,
+  onRequestIdentityLink,
+  onResolveIdentityLinkRequest,
+  onUpdateParticipantStatus,
+  onRenameParticipant,
+  onDeleteOrArchiveParticipant
+}: ParticipantPanelProps) {
+  const rows =
+    localParticipants.length > 0
+      ? localParticipants.map((participant) => ({
+          id: participant.id,
+          displayName: participant.displayName,
+          platform: participant.identityCount > 0 ? `${participant.identityCount} identité` : "manual",
+          status: participant.status,
+          local: true
+        }))
+      : participants.map((participant) => ({
+          id: participant.id,
+          displayName: participant.displayName,
+          platform: participant.identities[0]?.platform ?? "manual",
+          status: participant.status,
+          local: false
+        }));
+
+  return (
+    <article className="panel table-panel" id="participants">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Participants</p>
+          <h2>Identités</h2>
+        </div>
+        <Users size={22} aria-hidden="true" />
+      </div>
+      <form
+        className="participant-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onCreateManualParticipant();
+        }}
+      >
+        <label>
+          PseudoInGame
+          <input
+            type="text"
+            value={manualParticipantName}
+            onChange={(event) => onManualParticipantNameChange(event.target.value)}
+            disabled={!localProject}
+            autoComplete="off"
+          />
+        </label>
+        <button
+          type="submit"
+          className="compact-command"
+          disabled={!localProject || manualParticipantName.trim().length === 0}
+        >
+          <UserPlus size={16} />
+          Ajouter
+        </button>
+      </form>
+      <div className="normalization-box">
+        <label>
+          Unicode
+          <select
+            value={normalizationSettings.unicode}
+            onChange={(event) =>
+              onNormalizationSettingsChange({
+                ...normalizationSettings,
+                unicode: event.target.value as GameNameNormalizationSettings["unicode"]
+              })
+            }
+            disabled={!localProject}
+          >
+            {(["NFKC", "NFC", "NFD", "NFKD", "none"] as GameNameNormalizationSettings["unicode"][]).map(
+              (unicode) => (
+                <option key={unicode} value={unicode}>
+                  {unicode}
+                </option>
+              )
+            )}
+          </select>
+        </label>
+        <label>
+          Séparateurs ignorés
+          <input
+            type="text"
+            value={normalizationSeparatorsText}
+            onChange={(event) => onNormalizationSeparatorsTextChange(event.target.value)}
+            disabled={!localProject}
+            placeholder="-, _, ."
+            autoComplete="off"
+          />
+        </label>
+        <label className="toggle-row compact">
+          <input
+            type="checkbox"
+            checked={normalizationSettings.caseSensitive}
+            onChange={(event) =>
+              onNormalizationSettingsChange({
+                ...normalizationSettings,
+                caseSensitive: event.target.checked
+              })
+            }
+            disabled={!localProject}
+          />
+          Casse sensible
+        </label>
+        <label className="toggle-row compact">
+          <input
+            type="checkbox"
+            checked={normalizationSettings.trimWhitespace}
+            onChange={(event) =>
+              onNormalizationSettingsChange({
+                ...normalizationSettings,
+                trimWhitespace: event.target.checked
+              })
+            }
+            disabled={!localProject}
+          />
+          Trim
+        </label>
+        <button
+          type="button"
+          className="compact-command"
+          disabled={!localProject}
+          onClick={onUpdateNormalizationSettings}
+        >
+          <Save size={16} />
+          Normaliser
+        </button>
+      </div>
+      <div className="csv-import-box">
+        <label>
+          CSV participants
+          <textarea
+            value={participantCsvText}
+            onChange={(event) => onParticipantCsvTextChange(event.target.value)}
+            disabled={!localProject}
+            placeholder={"PseudoInGame\nSolaria\nDragon Prime"}
+            rows={4}
+          />
+        </label>
+        <div className="csv-actions">
+          <button
+            type="button"
+            className="compact-command"
+            disabled={!localProject || participantCsvText.trim().length === 0}
+            onClick={onPreviewParticipantCsv}
+          >
+            <Eye size={16} />
+            Aperçu
+          </button>
+          <button
+            type="button"
+            className="compact-command primary-soft"
+            disabled={
+              !localProject ||
+              participantCsvText.trim().length === 0 ||
+              participantCsvPreview?.creatableCount === 0 ||
+              participantCsvImportSummary?.status === "imported"
+            }
+            onClick={onImportParticipantCsv}
+          >
+            <Upload size={16} />
+            Importer
+          </button>
+          {participantCsvImportSummary?.status === "imported" &&
+          participantCsvImportSummary.importBatchId ? (
+            <button
+              type="button"
+              className="compact-command danger-soft"
+              onClick={onRollbackParticipantCsvImport}
+            >
+              <Undo2 size={16} />
+              Annuler
+            </button>
+          ) : null}
+        </div>
+        {participantCsvPreview ? (
+          <>
+            <div className="csv-summary" aria-label="Résumé CSV">
+              <span>{participantCsvPreview.creatableCount} créable(s)</span>
+              <span>{participantCsvPreview.duplicateCount} doublon(s)</span>
+              <span>{participantCsvPreview.invalidCount} invalide(s)</span>
+              {participantCsvImportSummary ? (
+                <span>{participantCsvImportSummary.createdCount} créé(s)</span>
+              ) : null}
+            </div>
+            <ul className="csv-preview-list">
+              {participantCsvPreview.rows.slice(0, 8).map((row) => (
+                <li key={`${row.rowNumber}-${row.displayName}`}>
+                  <span>#{row.rowNumber}</span>
+                  <strong>{row.displayName || "Sans pseudo"}</strong>
+                  <em className={`csv-row-status ${row.status}`}>
+                    {csvParticipantStatusLabels[row.status]}
+                  </em>
+                  <small>
+                    {row.existingParticipant?.displayName ?? row.reason ?? row.normalizedGameName ?? ""}
+                  </small>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
+      </div>
+      <form
+        className="identity-review-box"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onRequestIdentityLink();
+        }}
+      >
+        <label>
+          Plateforme
+          <select
+            value={identityPlatform}
+            onChange={(event) => onIdentityPlatformChange(event.target.value as IdentityPlatform)}
+            disabled={!localProject}
+          >
+            {(["twitch", "youtube"] as IdentityPlatform[]).map((platform) => (
+              <option key={platform} value={platform}>
+                {identityPlatformLabels[platform]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Pseudo
+          <input
+            type="text"
+            value={identityDisplayName}
+            onChange={(event) => onIdentityDisplayNameChange(event.target.value)}
+            disabled={!localProject}
+            autoComplete="off"
+          />
+        </label>
+        <label>
+          ID stable
+          <input
+            type="text"
+            value={identityStableId}
+            onChange={(event) => onIdentityStableIdChange(event.target.value)}
+            disabled={!localProject}
+            autoComplete="off"
+          />
+        </label>
+        <button
+          type="submit"
+          className="compact-command"
+          disabled={!localProject || !identityDisplayName.trim() || !identityStableId.trim()}
+        >
+          <Link2 size={16} />
+          Tester
+        </button>
+      </form>
+      {identityLinkRequests.length > 0 ? (
+        <ul className="identity-request-list">
+          {identityLinkRequests.map((request) => (
+            <li key={request.id}>
+              <div>
+                <strong>{request.displayName}</strong>
+                <small>
+                  {identityPlatformLabels[request.platform]} → {request.participantDisplayName}
+                </small>
+              </div>
+              <div className="identity-request-actions">
+                <button
+                  type="button"
+                  className="icon-only-command approve"
+                  onClick={() => onResolveIdentityLinkRequest(request.id, "approve")}
+                  title={`Valider ${request.displayName}`}
+                  aria-label={`Valider ${request.displayName}`}
+                >
+                  <CheckCircle2 size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-only-command danger"
+                  onClick={() => onResolveIdentityLinkRequest(request.id, "reject")}
+                  title={`Rejeter ${request.displayName}`}
+                  aria-label={`Rejeter ${request.displayName}`}
+                >
+                  <XCircle size={16} />
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {participantMutation ? <div className="participant-note">{participantMutation}</div> : null}
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Pseudo</th>
+              <th>Plateforme</th>
+              <th>État</th>
+              <th>Renommer</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((participant) => (
+              <tr key={participant.id}>
+                <td>{participant.displayName}</td>
+                <td>{participant.platform}</td>
+                <td>
+                  <StatusBadge status={participant.status} />
+                </td>
+                <td>
+                  {participant.local ? (
+                    <div className="rename-cell">
+                      <input
+                        type="text"
+                        value={participantDraftNames[participant.id] ?? participant.displayName}
+                        onChange={(event) =>
+                          onParticipantDraftNameChange(participant.id, event.target.value)
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="icon-only-command"
+                        onClick={() => onRenameParticipant(participant.id)}
+                        disabled={
+                          (participantDraftNames[participant.id] ?? participant.displayName).trim()
+                            .length === 0
+                        }
+                        title={`Renommer ${participant.displayName}`}
+                        aria-label={`Renommer ${participant.displayName}`}
+                      >
+                        <Save size={16} />
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="read-only-cell">Démo</span>
+                  )}
+                </td>
+                <td>
+                  {participant.local ? (
+                    <div className="participant-actions">
+                      <select
+                        className="status-select"
+                        value={participant.status}
+                        onChange={(event) =>
+                          onUpdateParticipantStatus(
+                            participant.id,
+                            event.target.value as LocalParticipantSummary["status"]
+                          )
+                        }
+                      >
+                        {Object.entries(participantStatusLabels).map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="icon-only-command danger"
+                        onClick={() => onDeleteOrArchiveParticipant(participant.id)}
+                        title={`Retirer ${participant.displayName}`}
+                        aria-label={`Retirer ${participant.displayName}`}
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="read-only-cell">Démo</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </article>
+  );
+}
+
+function StatusBadge({ status }: { status: Participant["status"] }) {
+  return (
+    <span className={`status-badge ${status}`}>
+      {status === "active" ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+      {status}
+    </span>
+  );
+}
+
+function matchStatusLabel(match: MatchSummary): string {
+  if (match.status === "pending") {
+    return "À saisir";
+  }
+
+  if (match.resultType === "voided" || match.status === "voided") {
+    return "Annulé";
+  }
+
+  if (match.resultType === "draw") {
+    return "Nul";
+  }
+
+  if (match.resultType === "forfeit") {
+    return `Forfait ${match.forfeitParticipantDisplayName ?? ""}`.trim();
+  }
+
+  return match.winnerDisplayName ? `Victoire ${match.winnerDisplayName}` : "Résultat";
+}
+
+function matchResultMutationMessage(match: MatchSummary): string {
+  if (match.status === "pending") {
+    return "Résultat remis en attente";
+  }
+
+  if (match.resultType === "voided" || match.status === "voided") {
+    return "Match annulé";
+  }
+
+  if (match.resultType === "draw") {
+    return "Match nul enregistré";
+  }
+
+  if (match.resultType === "forfeit") {
+    return match.forfeitParticipantDisplayName
+      ? `Forfait ${match.forfeitParticipantDisplayName} enregistré`
+      : "Forfait enregistré";
+  }
+
+  return match.winnerDisplayName
+    ? `Victoire ${match.winnerDisplayName} enregistrée`
+    : "Résultat enregistré";
+}
+
+function chatEventTypeForCommand(kind: ChatCommandKind): DomainEvent["type"] | null {
+  if (kind === "register") {
+    return "participant.registered";
+  }
+
+  if (kind === "join") {
+    return "participation.joined";
+  }
+
+  if (kind === "leave") {
+    return "participation.left";
+  }
+
+  return null;
+}
+
+function chatCommandMutationMessage(command: ParsedChatCommand): string {
+  if (command.kind === "register") {
+    return `${command.gameName ?? command.displayName} détecté pour inscription`;
+  }
+
+  if (command.kind === "join") {
+    return `${command.displayName} rejoint la file`;
+  }
+
+  if (command.kind === "leave") {
+    return `${command.displayName} quitte la file`;
+  }
+
+  return command.command ? `Commande ${command.command} ignorée` : "Message sans commande ignoré";
+}
+
+function chatCommandApplyMutationMessage(summary: ApplyChatCommandSummary): string {
+  const participantName = summary.participant?.displayName ?? summary.request?.displayName ?? "Viewer";
+
+  if (summary.status === "registered") {
+    return `${participantName} inscrit depuis le chat`;
+  }
+
+  if (summary.status === "alreadyRegistered") {
+    return `${participantName} déjà inscrit`;
+  }
+
+  if (summary.status === "pendingReview") {
+    return `${participantName} attend validation d'identité`;
+  }
+
+  if (summary.status === "joined") {
+    return `${participantName} ajouté à la file SQLite`;
+  }
+
+  if (summary.status === "alreadyQueued") {
+    return `${participantName} est déjà dans la file`;
+  }
+
+  if (summary.status === "left") {
+    return `${participantName} retiré de la file`;
+  }
+
+  if (summary.status === "notQueued") {
+    return `${participantName} n'a pas d'entrée active`;
+  }
+
+  if (summary.status === "notRegistered") {
+    return "Identité chat inconnue pour cette sortie de file";
+  }
+
+  return `${participantName} ne peut pas rejoindre la file`;
+}
+
+function chatCommandDetail(command: ParsedChatCommand): string {
+  const identity = `${chatPlatformLabels[command.platform]} · ${command.stablePlatformId}`;
+
+  if (command.kind === "register") {
+    return `${identity} · ${command.gameName ?? "pseudo manquant"}`;
+  }
+
+  return `${identity} · ${command.rawText}`;
+}
+
+interface MatchPanelProps {
+  matches: MatchSummary[];
+  localProject?: ProjectSummary;
+  matchMutation: string | null;
+  onRecordMatchResult(
+    matchId: string,
+    resultType: MatchResultType,
+    winnerId?: string | null,
+    forfeitParticipantId?: string | null
+  ): void;
+  onUndoMatchResult(matchId: string): void;
+}
+
+function MatchPanel({
+  matches,
+  localProject,
+  matchMutation,
+  onRecordMatchResult,
+  onUndoMatchResult
+}: MatchPanelProps) {
+  return (
+    <article className="panel match-panel" id="matches">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Résultats</p>
+          <h2>Matchs</h2>
+        </div>
+        <ClipboardList size={22} aria-hidden="true" />
+      </div>
+
+      {matchMutation ? <div className="match-note">{matchMutation}</div> : null}
+
+      {localProject && matches.length > 0 ? (
+        <ul className="match-list">
+          {matches.slice(0, 6).map((match) => (
+            <li key={match.id}>
+              <div className="match-main">
+                <div className="match-versus">
+                  <strong>{match.participantADisplayName}</strong>
+                  <span>vs</span>
+                  <strong>{match.participantBDisplayName}</strong>
+                </div>
+                <span className={`match-status ${match.status} ${match.resultType}`}>
+                  {matchStatusLabel(match)}
+                </span>
+              </div>
+              <div className="match-actions">
+                <button
+                  className={`icon-only-command ${
+                    match.resultType === "win" && match.winnerId === match.participantAId
+                      ? "approve"
+                      : ""
+                  }`}
+                  type="button"
+                  title={`Victoire ${match.participantADisplayName}`}
+                  aria-label={`Victoire ${match.participantADisplayName}`}
+                  onClick={() => onRecordMatchResult(match.id, "win", match.participantAId)}
+                >
+                  <CheckCircle2 size={16} />
+                </button>
+                <button
+                  className={`icon-only-command ${
+                    match.resultType === "win" && match.winnerId === match.participantBId
+                      ? "approve"
+                      : ""
+                  }`}
+                  type="button"
+                  title={`Victoire ${match.participantBDisplayName}`}
+                  aria-label={`Victoire ${match.participantBDisplayName}`}
+                  onClick={() => onRecordMatchResult(match.id, "win", match.participantBId)}
+                >
+                  <CheckCircle2 size={16} />
+                </button>
+                <button
+                  className={`icon-only-command ${match.resultType === "draw" ? "neutral" : ""}`}
+                  type="button"
+                  title="Match nul"
+                  aria-label="Match nul"
+                  onClick={() => onRecordMatchResult(match.id, "draw")}
+                >
+                  <GitBranch size={16} />
+                </button>
+                <button
+                  className={`icon-only-command ${
+                    match.resultType === "forfeit" &&
+                    match.forfeitParticipantId === match.participantAId
+                      ? "danger"
+                      : ""
+                  }`}
+                  type="button"
+                  title={`Forfait ${match.participantADisplayName}`}
+                  aria-label={`Forfait ${match.participantADisplayName}`}
+                  onClick={() =>
+                    onRecordMatchResult(
+                      match.id,
+                      "forfeit",
+                      match.participantBId,
+                      match.participantAId
+                    )
+                  }
+                >
+                  <XCircle size={16} />
+                </button>
+                <button
+                  className={`icon-only-command ${
+                    match.resultType === "forfeit" &&
+                    match.forfeitParticipantId === match.participantBId
+                      ? "danger"
+                      : ""
+                  }`}
+                  type="button"
+                  title={`Forfait ${match.participantBDisplayName}`}
+                  aria-label={`Forfait ${match.participantBDisplayName}`}
+                  onClick={() =>
+                    onRecordMatchResult(
+                      match.id,
+                      "forfeit",
+                      match.participantAId,
+                      match.participantBId
+                    )
+                  }
+                >
+                  <XCircle size={16} />
+                </button>
+                <button
+                  className={`icon-only-command ${match.resultType === "voided" ? "danger" : ""}`}
+                  type="button"
+                  title="Annuler le match"
+                  aria-label="Annuler le match"
+                  onClick={() => onRecordMatchResult(match.id, "voided")}
+                >
+                  <AlertTriangle size={16} />
+                </button>
+                <button
+                  className="icon-only-command"
+                  type="button"
+                  title="Annuler la dernière correction"
+                  aria-label="Annuler la dernière correction"
+                  onClick={() => onUndoMatchResult(match.id)}
+                >
+                  <Undo2 size={16} />
+                </button>
+                <button
+                  className="icon-only-command"
+                  type="button"
+                  title="Remettre en attente"
+                  aria-label="Remettre en attente"
+                  disabled={match.status === "pending"}
+                  onClick={() => onRecordMatchResult(match.id, "pending")}
+                >
+                  <RefreshCw size={16} />
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <div className="match-empty">
+          {localProject ? "Aucun match local" : "Initialise le projet local pour saisir les résultats"}
+        </div>
+      )}
+    </article>
+  );
+}
+
+interface ChatCommandPanelProps {
+  platform: ChatPlatform;
+  authorDisplayName: string;
+  stablePlatformId: string;
+  text: string;
+  commandLog: ParsedChatCommand[];
+  queueEntries: LocalQueueEntrySummary[];
+  chatIntegrations: ChatIntegrationHealth[];
+  mutation: string | null;
+  scenarios: typeof mockChatScenarios;
+  onPlatformChange(value: ChatPlatform): void;
+  onAuthorDisplayNameChange(value: string): void;
+  onStablePlatformIdChange(value: string): void;
+  onTextChange(value: string): void;
+  onUseScenario(index: number): void;
+  onParseMessage(): void;
+}
+
+function ChatCommandPanel({
+  platform,
+  authorDisplayName,
+  stablePlatformId,
+  text,
+  commandLog,
+  queueEntries,
+  chatIntegrations,
+  mutation,
+  scenarios,
+  onPlatformChange,
+  onAuthorDisplayNameChange,
+  onStablePlatformIdChange,
+  onTextChange,
+  onUseScenario,
+  onParseMessage
+}: ChatCommandPanelProps) {
+  const activeQueueEntries = queueEntries.filter((entry) => entry.leftAt === null);
+
+  return (
+    <article className="panel chat-panel" id="chat">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Chat</p>
+          <h2>Commandes mockées</h2>
+        </div>
+        <MessageSquare size={22} aria-hidden="true" />
+      </div>
+
+      <div className="chat-integration-list" aria-label="État des plateformes chat">
+        {chatIntegrations.map((integration) => (
+          <div className="chat-integration-row" key={integration.platform}>
+            <div>
+              <strong>{chatPlatformLabels[integration.platform]}</strong>
+              <small>{chatIntegrationDetail(integration)}</small>
+            </div>
+            <span className={`chat-integration-state ${integration.state}`}>
+              {chatIntegrationStateLabels[integration.state]}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <form
+        className="chat-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onParseMessage();
+        }}
+      >
+        <label>
+          Plateforme
+          <select
+            value={platform}
+            onChange={(event) => onPlatformChange(event.target.value as ChatPlatform)}
+          >
+            {Object.entries(chatPlatformLabels).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Pseudo chat
+          <input
+            type="text"
+            value={authorDisplayName}
+            onChange={(event) => onAuthorDisplayNameChange(event.target.value)}
+            autoComplete="off"
+          />
+        </label>
+        <label>
+          ID stable
+          <input
+            type="text"
+            value={stablePlatformId}
+            onChange={(event) => onStablePlatformIdChange(event.target.value)}
+            autoComplete="off"
+          />
+        </label>
+        <div className="chat-message-row">
+          <label>
+            Message
+            <input
+              type="text"
+              value={text}
+              onChange={(event) => onTextChange(event.target.value)}
+              autoComplete="off"
+            />
+          </label>
+          <button
+            type="submit"
+            className="compact-command primary-soft"
+            disabled={text.trim().length === 0}
+            title="Appliquer le message chat"
+            aria-label="Appliquer le message chat"
+          >
+            <MessageSquare size={16} />
+            Appliquer
+          </button>
+        </div>
+      </form>
+
+      <div className="chat-scenarios" aria-label="Messages de test">
+        {scenarios.map((scenario, index) => (
+          <button
+            type="button"
+            className="compact-command"
+            key={`${scenario.platform}-${scenario.authorStableId}-${scenario.text}`}
+            onClick={() => onUseScenario(index)}
+          >
+            {scenario.label}
+          </button>
+        ))}
+      </div>
+
+      {mutation ? <div className="chat-note">{mutation}</div> : null}
+
+      <div className="chat-queue-summary">
+        <span className="metric-label">File SQLite</span>
+        <strong>{activeQueueEntries.length}</strong>
+      </div>
+
+      {activeQueueEntries.length > 0 ? (
+        <ul className="chat-queue-list" aria-label="Participants en file">
+          {activeQueueEntries.slice(0, 6).map((entry) => (
+            <li key={entry.id}>
+              <span>{entry.participantDisplayName}</span>
+              <time>{new Date(entry.joinedAt).toLocaleTimeString("fr")}</time>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+
+      <ul className="chat-log">
+        {commandLog.length > 0 ? (
+          commandLog.map((command) => (
+            <li key={command.messageId}>
+              <div className="chat-log-main">
+                <strong>{command.displayName}</strong>
+                <small>{chatCommandDetail(command)}</small>
+              </div>
+              <span className={`chat-command-kind ${command.kind}`}>
+                {chatCommandKindLabels[command.kind]}
+              </span>
+            </li>
+          ))
+        ) : (
+          <li className="chat-empty">Aucun message analysé</li>
+        )}
+      </ul>
+    </article>
+  );
+}
+
+interface AutomationPanelProps {
+  rules: AutomationRule[];
+  rulesSummary: ProjectAutomationRulesSummary | null;
+  rulesMutation: string | null;
+  rulesDirty: boolean;
+  validation: AutomationValidationSummary;
+  executionPlan: AutomationExecutionPlan;
+  selectedTrigger: AutomationTrigger;
+  obsCatalogHealth: ObsCatalogHealth;
+  obsCatalogSnapshot: ObsCatalogSnapshot | null;
+  obsCatalogNote: string | null;
+  run: AutomationRun | null;
+  runEffects: AutomationRunEffect[];
+  dispatchPlan: AutomationDispatchPlan;
+  dispatchBatch: AutomationDispatchBatch | null;
+  readinessReport: AutomationReadinessReport;
+  runNote: string | null;
+  mediaEnabled: boolean;
+  reducedMotion: boolean;
+  onSelectedTriggerChange(value: AutomationTrigger): void;
+  onMediaEnabledChange(value: boolean): void;
+  onReducedMotionChange(value: boolean): void;
+  onSaveRules(): void;
+  onResetRules(): void;
+  onRuleEnabledChange(ruleId: string, enabled: boolean): void;
+  onRuleTriggerChange(ruleId: string, trigger: AutomationTrigger): void;
+  onSyncObsCatalog(): void;
+  onArmExecutionPlan(): void;
+  onCreateDispatchBatch(): void;
+  onStepDecision(stepId: string, decision: AutomationRunDecision): void;
+}
+
+function AutomationPanel({
+  rules,
+  rulesSummary,
+  rulesMutation,
+  rulesDirty,
+  validation,
+  executionPlan,
+  selectedTrigger,
+  obsCatalogHealth,
+  obsCatalogSnapshot,
+  obsCatalogNote,
+  run,
+  runEffects,
+  dispatchPlan,
+  dispatchBatch,
+  readinessReport,
+  runNote,
+  mediaEnabled,
+  reducedMotion,
+  onSelectedTriggerChange,
+  onMediaEnabledChange,
+  onReducedMotionChange,
+  onSaveRules,
+  onResetRules,
+  onRuleEnabledChange,
+  onRuleTriggerChange,
+  onSyncObsCatalog,
+  onArmExecutionPlan,
+  onCreateDispatchBatch,
+  onStepDecision
+}: AutomationPanelProps) {
+  const issuesByRule = new Map<string, AutomationValidationIssue[]>();
+
+  for (const issue of validation.issues) {
+    const ruleIssues = issuesByRule.get(issue.ruleId) ?? [];
+    ruleIssues.push(issue);
+    issuesByRule.set(issue.ruleId, ruleIssues);
+  }
+
+  const runResolvedStepCount =
+    run?.steps.filter((step) => step.status !== "pending").length ?? 0;
+  const obsCatalogSourceLabel = obsCatalogSnapshot
+    ? obsCatalogStateLabels[obsCatalogHealth.state]
+    : "Seed";
+  const activeRuleCount = rules.filter((rule) => rule.enabled).length;
+  const ruleSourceLabel = `${rulesSummary ? "SQLite" : "Seed"}${rulesDirty ? " modifié" : ""}`;
+
+  return (
+    <article className="panel automation-panel" id="automation">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Automation</p>
+          <h2>OBS & médias</h2>
+        </div>
+        <Settings size={22} aria-hidden="true" />
+      </div>
+
+      <div className="automation-config-row">
+        <div>
+          <span className="metric-label">Règles</span>
+          <strong>{ruleSourceLabel}</strong>
+          <small>
+            {rules.length} règle(s) · {activeRuleCount} active(s)
+          </small>
+        </div>
+        <div className="automation-config-actions">
+          <button
+            type="button"
+            className={`compact-command ${rulesDirty ? "primary-soft" : ""}`}
+            onClick={onSaveRules}
+            title="Sauvegarder les règles automation"
+            aria-label="Sauvegarder les règles automation"
+          >
+            <Save size={16} />
+            Sauver
+          </button>
+          <button
+            type="button"
+            className="compact-command"
+            onClick={onResetRules}
+            title="Restaurer les règles seed"
+            aria-label="Restaurer les règles seed"
+          >
+            <RefreshCw size={16} />
+            Seed
+          </button>
+        </div>
+      </div>
+
+      {rulesMutation ? <div className="automation-note">{rulesMutation}</div> : null}
+
+      <div className="automation-trigger-row">
+        <label>
+          Déclencheur
+          <select
+            value={selectedTrigger}
+            onChange={(event) => onSelectedTriggerChange(event.target.value as AutomationTrigger)}
+          >
+            {Object.entries(automationTriggerLabels).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="compact-command primary-soft"
+          disabled={executionPlan.status !== "ready" || executionPlan.steps.length === 0}
+          onClick={onArmExecutionPlan}
+          title="Armer le plan semi-automatique"
+          aria-label="Armer le plan semi-automatique"
+        >
+          <Play size={16} />
+          Armer
+        </button>
+      </div>
+
+      {runNote ? <div className="automation-note">{runNote}</div> : null}
+
+      <div className="automation-toggles">
+        <label className="toggle-row compact">
+          <input
+            type="checkbox"
+            checked={mediaEnabled}
+            onChange={(event) => onMediaEnabledChange(event.target.checked)}
+          />
+          Médias
+        </label>
+        <label className="toggle-row compact">
+          <input
+            type="checkbox"
+            checked={reducedMotion}
+            onChange={(event) => onReducedMotionChange(event.target.checked)}
+          />
+          Motion réduit
+        </label>
+      </div>
+
+      <div className={`automation-obs-catalog ${obsCatalogHealth.state}`}>
+        <div>
+          <span className="metric-label">Catalogue OBS</span>
+          <strong>{obsCatalogSourceLabel}</strong>
+          <small>
+            {obsCatalogHealth.sceneCount} scène(s) · {obsCatalogHealth.sourceCount} source(s) ·{" "}
+            {formatObsCatalogSyncTime(obsCatalogHealth.lastSyncedAt)}
+          </small>
+        </div>
+        <button
+          type="button"
+          className="compact-command"
+          onClick={onSyncObsCatalog}
+          title="Synchroniser le catalogue OBS mock"
+          aria-label="Synchroniser le catalogue OBS mock"
+        >
+          <RefreshCw size={16} />
+          Sync
+        </button>
+      </div>
+
+      {obsCatalogNote ? <div className="automation-note">{obsCatalogNote}</div> : null}
+
+      <div className="automation-summary" aria-label="Résumé automation">
+        <div>
+          <span className="metric-label">Valides</span>
+          <strong>{validation.validRuleCount}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Erreurs</span>
+          <strong>{validation.errorCount}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Alertes</span>
+          <strong>{validation.warningCount}</strong>
+        </div>
+      </div>
+
+      <div className={`automation-readiness ${readinessReport.status}`}>
+        <div>
+          <span className="metric-label">Préparation</span>
+          <strong>{automationReadinessStatusLabels[readinessReport.status]}</strong>
+        </div>
+        <span>
+          {readinessReport.readyCount}/{readinessReport.checks.length} OK
+        </span>
+      </div>
+
+      <ul className="automation-readiness-list" aria-label="Checklist de préparation automation">
+        {readinessReport.checks.map((check) => (
+          <li key={check.key}>
+            <div className="automation-readiness-main">
+              <strong>{check.label}</strong>
+              <small>{check.message}</small>
+            </div>
+            <span className={`automation-readiness-status ${check.status}`}>
+              {automationReadinessCheckStatusLabels[check.status]}
+            </span>
+          </li>
+        ))}
+      </ul>
+
+      <div className={`automation-plan ${executionPlan.status}`}>
+        <div>
+          <span className="metric-label">Plan mock</span>
+          <strong>
+            {executionPlan.status === "ready"
+              ? "Prêt"
+              : executionPlan.status === "blocked"
+                ? "Bloqué"
+                : "Vide"}
+          </strong>
+        </div>
+        <span>{executionPlan.steps.length} action(s)</span>
+      </div>
+
+      {executionPlan.steps.length > 0 ? (
+        <ol className="automation-step-list" aria-label="Plan d'exécution mocké">
+          {executionPlan.steps.slice(0, 6).map((step, index) => (
+            <li key={step.id}>
+              <span className="rank">{index + 1}</span>
+              <div>
+                <strong>{step.label}</strong>
+                <small>
+                  {step.ruleLabel} · {step.detail}
+                </small>
+              </div>
+              <span className={`automation-confirmation ${step.requiresConfirmation ? "manual" : "auto"}`}>
+                {step.requiresConfirmation ? "Confirmer" : "Auto"}
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
+      {run ? (
+        <div className={`automation-run ${run.status}`}>
+          <div>
+            <span className="metric-label">Run mock</span>
+            <strong>{automationRunStatusLabels[run.status]}</strong>
+          </div>
+          <span>
+            {runResolvedStepCount}/{run.steps.length} décidé(s)
+          </span>
+        </div>
+      ) : null}
+
+      {run?.steps.length ? (
+        <ol className="automation-run-list" aria-label="Décisions du run mock">
+          {run.steps.map((step, index) => (
+            <li key={`${run.id}-${step.id}`}>
+              <span className="rank">{index + 1}</span>
+              <div className="automation-run-main">
+                <strong>{step.label}</strong>
+                <small>
+                  {step.ruleLabel} · {step.detail}
+                </small>
+              </div>
+              {step.status === "pending" ? (
+                <div className="automation-run-actions">
+                  <button
+                    type="button"
+                    className="icon-only-command approve"
+                    onClick={() => onStepDecision(step.id, "confirm")}
+                    title={`Confirmer ${step.label}`}
+                    aria-label={`Confirmer ${step.label}`}
+                  >
+                    <CheckCircle2 size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-only-command danger"
+                    onClick={() => onStepDecision(step.id, "skip")}
+                    title={`Ignorer ${step.label}`}
+                    aria-label={`Ignorer ${step.label}`}
+                  >
+                    <XCircle size={16} />
+                  </button>
+                </div>
+              ) : (
+                <span className={`automation-run-status ${step.status}`}>
+                  {automationRunStepStatusLabels[step.status]}
+                </span>
+              )}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
+      {run ? (
+        <div className="automation-effect-summary">
+          <div>
+            <span className="metric-label">Effets mock</span>
+            <strong>{runEffects.length}</strong>
+          </div>
+          <span>{runEffects.length === 0 ? "Aucune commande" : "Journal local"}</span>
+        </div>
+      ) : null}
+
+      {runEffects.length > 0 ? (
+        <ol className="automation-effect-list" aria-label="Journal des effets automation mockés">
+          {runEffects.map((effect, index) => (
+            <li key={effect.id}>
+              <span className="rank">{index + 1}</span>
+              <div className="automation-effect-main">
+                <strong>{automationEffectKindLabels[effect.kind]}</strong>
+                <small>
+                  {effect.ruleLabel} · {effect.detail} ·{" "}
+                  {formatObsCatalogSyncTime(effect.emittedAt)}
+                </small>
+              </div>
+              <span className="automation-effect-status">Mock</span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
+      {run ? (
+        <div className={`automation-dispatch-summary ${dispatchPlan.status}`}>
+          <div>
+            <span className="metric-label">Dispatch mock</span>
+            <strong>{automationDispatchStatusLabels[dispatchPlan.status]}</strong>
+          </div>
+          <span>
+            {dispatchPlan.readyCount}/{dispatchPlan.itemCount} prêt(s)
+          </span>
+        </div>
+      ) : null}
+
+      {dispatchPlan.items.length > 0 ? (
+        <ol className="automation-dispatch-list" aria-label="Préparation du dispatch automation">
+          {dispatchPlan.items.map((item, index) => (
+            <li key={item.id}>
+              <span className="rank">{index + 1}</span>
+              <div className="automation-dispatch-main">
+                <strong>{automationDispatchAdapterLabels[item.adapter]}</strong>
+                <small>{item.message}</small>
+              </div>
+              <span className={`automation-dispatch-status ${item.status}`}>
+                {item.mode
+                  ? automationDispatchAvailabilityLabels[item.mode]
+                  : automationDispatchAvailabilityLabels.unavailable}
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
+      {run ? (
+        <div className="automation-dispatch-toolbar">
+          <button
+            type="button"
+            className="compact-command primary-soft"
+            disabled={dispatchPlan.itemCount === 0}
+            onClick={onCreateDispatchBatch}
+            title="Émettre le dispatch en mode mock"
+            aria-label="Émettre le dispatch en mode mock"
+          >
+            <Upload size={16} />
+            Émettre mock
+          </button>
+        </div>
+      ) : null}
+
+      {dispatchBatch ? (
+        <div className={`automation-dispatch-batch ${dispatchBatch.status}`}>
+          <div>
+            <span className="metric-label">Dernier dispatch</span>
+            <strong>{automationDispatchBatchStatusLabels[dispatchBatch.status]}</strong>
+          </div>
+          <span>
+            {dispatchBatch.mockedCount}/{dispatchBatch.itemCount} reçu(s)
+          </span>
+        </div>
+      ) : null}
+
+      {dispatchBatch?.receipts.length ? (
+        <ol className="automation-receipt-list" aria-label="Reçus du dispatch automation mocké">
+          {dispatchBatch.receipts.map((receipt, index) => (
+            <li key={receipt.id}>
+              <span className="rank">{index + 1}</span>
+              <div className="automation-receipt-main">
+                <strong>{automationDispatchAdapterLabels[receipt.adapter]}</strong>
+                <small>
+                  {receipt.message} · {formatObsCatalogSyncTime(receipt.dispatchedAt)}
+                </small>
+              </div>
+              <span className={`automation-receipt-status ${receipt.status}`}>
+                {automationDispatchReceiptStatusLabels[receipt.status]}
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
+      <ul className="automation-rule-list" aria-label="Règles automation">
+        {rules.map((rule) => {
+          const ruleErrors =
+            issuesByRule.get(rule.id)?.filter((issue) => issue.severity === "error").length ?? 0;
+          const ruleWarnings =
+            issuesByRule.get(rule.id)?.filter((issue) => issue.severity === "warning").length ?? 0;
+          const state = !rule.enabled
+            ? "disabled"
+            : ruleErrors > 0
+              ? "blocked"
+              : ruleWarnings > 0
+                ? "warning"
+                : "ready";
+
+          return (
+            <li key={rule.id}>
+              <div className="automation-rule-main">
+                <label className="toggle-row compact automation-rule-toggle">
+                  <input
+                    type="checkbox"
+                    checked={rule.enabled}
+                    onChange={(event) => onRuleEnabledChange(rule.id, event.target.checked)}
+                  />
+                  <span>{rule.label}</span>
+                </label>
+                <div className="automation-rule-controls">
+                  <select
+                    value={rule.trigger}
+                    onChange={(event) =>
+                      onRuleTriggerChange(rule.id, event.target.value as AutomationTrigger)
+                    }
+                    aria-label={`Déclencheur de ${rule.label}`}
+                  >
+                    {Object.entries(automationTriggerLabels).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                  <small>{rule.actions.length} action(s)</small>
+                </div>
+              </div>
+              <span className={`automation-state ${state}`}>
+                {state === "disabled"
+                  ? "Inactive"
+                  : state === "blocked"
+                    ? "Bloqué"
+                    : state === "warning"
+                      ? "Alerte"
+                      : "Prêt"}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+
+      <ul className="automation-issue-list" aria-label="Problèmes automation">
+        {validation.issues.length > 0 ? (
+          validation.issues.slice(0, 6).map((issue) => (
+            <li key={`${issue.ruleId}-${issue.actionId ?? issue.code}-${issue.message}`}>
+              <span className={`automation-issue ${issue.severity}`}>
+                {automationIssueCodeLabels[issue.code]}
+              </span>
+              <div>
+                <strong>{issue.ruleId}</strong>
+                <small>{issue.message}</small>
+              </div>
+            </li>
+          ))
+        ) : (
+          <li className="automation-empty">Projet automation valide</li>
+        )}
+      </ul>
+    </article>
+  );
+}
+
+interface LeaderboardPanelProps {
+  rows: ReturnType<typeof computeLeaderboard>;
+  settings: LeaderboardSettings;
+  localProject?: ProjectSummary;
+  leaderboardMutation: string | null;
+  onTieBreakerChange(index: number, tieBreaker: LeaderboardTieBreaker): void;
+}
+
+function LeaderboardPanel({
+  rows,
+  settings,
+  localProject,
+  leaderboardMutation,
+  onTieBreakerChange
+}: LeaderboardPanelProps) {
+  const visibleTieBreakers = normalizeTieBreakers(settings.tieBreakers).slice(0, 4);
+
+  return (
+    <article className="panel leaderboard-panel" id="leaderboard">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Leaderboard</p>
+          <h2>Classement</h2>
+        </div>
+        <Trophy size={22} aria-hidden="true" />
+      </div>
+      <div className="leaderboard-controls">
+        {visibleTieBreakers.map((tieBreaker, index) => (
+          <label key={`${tieBreaker}-${index}`}>
+            <span>{index + 1}</span>
+            <select
+              value={tieBreaker}
+              onChange={(event) =>
+                onTieBreakerChange(index, event.target.value as LeaderboardTieBreaker)
+              }
+              disabled={!localProject}
+              aria-label={`Critère classement ${index + 1}`}
+            >
+              {leaderboardTieBreakerOptions.map((option) => (
+                <option key={option} value={option}>
+                  {leaderboardTieBreakerLabels[option]}
+                </option>
+              ))}
+            </select>
+          </label>
+        ))}
+      </div>
+      {leaderboardMutation ? <div className="leaderboard-note">{leaderboardMutation}</div> : null}
+      <ol className="leaderboard-list">
+        {rows.slice(0, 6).map((row, index) => (
+          <li key={row.participantId}>
+            <span className="rank">{index + 1}</span>
+            <span>{row.displayName}</span>
+            <strong>{row.points} pts</strong>
+          </li>
+        ))}
+      </ol>
+    </article>
+  );
+}
+
+function ActivityPanel({ events }: { events: DomainEvent[] }) {
+  return (
+    <article className="panel activity-panel">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Audit</p>
+          <h2>Journal</h2>
+        </div>
+        <Eye size={22} aria-hidden="true" />
+      </div>
+      <ul className="activity-list">
+        {events.slice(0, 6).map((event) => (
+          <li key={event.id}>
+            <RefreshCw size={16} aria-hidden="true" />
+            <span>{eventTypeLabels[event.type] ?? event.type}</span>
+            <time>{new Date(event.occurredAt).toLocaleTimeString("fr")}</time>
+          </li>
+        ))}
+      </ul>
+    </article>
+  );
+}

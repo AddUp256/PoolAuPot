@@ -1,0 +1,216 @@
+# Roadmap PoolAuPot
+
+## Phase 0: Foundations
+
+Objectives:
+- Create repository structure, app shell, domain modules, first UI prototype and documentation.
+- Prove deterministic draws and dice rolls with tests.
+- Establish security and asset rules before public release work starts.
+
+Acceptance:
+- `npm run typecheck`, `npm test`, `npm run build` and `cargo check` pass.
+- No secrets or private assets are committed.
+- Roadmap and architecture docs exist.
+
+## Phase 1: Local Project Core
+
+Objectives:
+- Add SQLite schema, migrations and backup strategy. SQLite schema and migration tests are now started.
+- Persist projects, seasons, participants, identities, queues and audit events. The initial schema covers these entities.
+- Add import/export format excluding local secrets. Export/import v1 is now available for app-local `.poolaupot.json` files.
+
+Acceptance:
+- Migrations are tested. Initial idempotence tests are in place.
+- Sample project can be created, listed, exported and restored from local storage. External picker, conflict-aware merge and richer recovery UX remain pending.
+- Large participant lists remain responsive.
+
+## Phase 2: Participants and Registration
+
+Objectives:
+- Implement manual registration, CSV import, duplicate preview and identity-link review. Manual SQLite-backed creation, pasted CSV preview/import and local identity-link review are now started.
+- Support configurable game-name normalization. Project rules now cover manual creation, CSV import, rename and identity-link review with conflict checks before reindexing.
+- Add participant states: active, deregistered, banned, archived. Status updates are now journaled and non-destructive.
+- Prevent unsafe hard deletes. The local command now archives participants with identities, queues or audit traces and only deletes rows with no related activity.
+
+Acceptance:
+- Same pseudo across Twitch/YouTube creates a pending link request in local storage. Live adapter ingestion remains pending.
+- CSV import can be previewed, applied transactionally and rolled back while imported rows remain untouched. Native file selection remains pending.
+- Participants with history cannot be hard-deleted.
+
+## Phase 3: Draw and Dice Engines
+
+Objectives:
+- Expand filters, weights, cooldowns, anti-repeat rules, snapshots and audit replay. Completed official draws are now persisted as paired `draw.completed` events and `draw.official` snapshots, read back into the draw panel history with candidate-level audit detail, exportable as standalone JSON and openable read-only.
+- Add structured secondary draws. The UI now supports preset block plans such as principal plus replacement, feature plus bonus and podium.
+- Extend dice grammar for advanced tabletop mechanics. The engine now supports keep/drop highest/lowest, exploding dice and success thresholds, with UI presets and audit details.
+
+Acceptance:
+- Draw previews explain exclusions and weights.
+- Impossible draws list blocking rules.
+- Official draws and test draws are clearly separated. The UI now exposes distinct test and official actions, and completed official draws are persisted.
+- Recent official draw audits reappear from SQLite after refresh, with seed, weights, exclusions and selected candidates visible for the selected audit.
+- Selected official draw audits can be exported as `.poolaupot.draw-audit.json` files without secrets.
+- Exported audit files can be opened read-only without importing or mutating the project database.
+- Structured draw audits preserve block-level selections while remaining compatible with the flat selected participant list.
+- Dice audits preserve rolls, kept/dropped rolls, success counts and subtotals for advanced expressions.
+
+## Phase 4: Leaderboard and Match Results
+
+Objectives:
+- Persist matches and result corrections. SQLite-backed matches and `match.result.recorded` audit events are now started.
+- Add draws, voided matches and forfeits. These result types are now persisted and exposed in the local match panel.
+- Add configurable tie-breakers. Project-level tie-breaker order is now stored in local configuration and editable from the leaderboard panel.
+- Add undo where operations are reversible. Match-result undo now restores the previous state from the latest audit event.
+
+Acceptance:
+- Corrections are journaled with before/after values. The local command now stores previous and next winner/status/result-type/forfeit values, and undo events point to the event they reversed.
+- Leaderboard formulas are tested. Persisted completed matches now feed the UI leaderboard when a local project exists, including draw points, forfeit penalties and configurable tie-breakers.
+
+## Phase 5: Chat Integrations
+
+Objectives:
+- Add Twitch and YouTube adapters, command parsing and message templates. Mocked parsing, local command application, integration health and a simulator panel are now started.
+- Keep OAuth secrets in OS secure storage.
+
+Acceptance:
+- `!inscription`, `!join` and `!leave` work through mocked adapters and live opt-in tests. Mocked parsing and SQLite application are covered by tests; live opt-in tests remain pending.
+- Missing permissions or disconnected platforms are visible in the dock. Mock/live/permission states are now modelled locally; real provider status remains pending.
+
+## Phase 6: Automation and OBS
+
+Objectives:
+- Add automation triggers, OBS WebSocket adapter and local media actions. A local validator, SQLite-backed rule configuration, mock OBS catalog sync, mock execution planner and sample automation panel are now started.
+- Support semi-automatic actions from the UI. The panel exposes validation state, project media/reduced-motion toggles, a step-by-step dry-run, a mock effect journal, dispatch preflight, mock dispatch receipts and a readiness checklist.
+
+Acceptance:
+- Invalid scenes, variables and loops are detected by the project validator. Domain tests now cover these checks.
+- Automation rules are persisted per project, editable for activation/trigger assignment, exported/imported with `.poolaupot.json` project backups and guarded against secret-like payloads.
+- OBS scene/source catalog sync is modelled locally with mock data before live WebSocket credentials are introduced.
+- Reduced-motion and media-disable settings are respected by validation warnings/errors.
+- Semi-automatic plans are blocked when reachable rules contain errors and can be armed, confirmed, skipped, completed, inspected through a mock effect journal, checked against dispatch capabilities and emitted as local mock receipts when ready.
+- The automation chain exposes an aggregated readiness checklist for the future project-wide pre-live validator.
+- A project pre-live readiness report now aggregates SQLite, chat, draw, leaderboard and automation checks.
+
+## Phase 7: Multi-Organizer Sync
+
+Objectives:
+- Add central service for accounts, invitations, rights, event transfer and presence.
+- Implement manual, automatic and real-time sync modes on the same event model.
+
+Acceptance:
+- Offline edits from two installations merge when compatible.
+- Real conflicts are queued for human resolution.
+
+## Phase 8: Public Views and Templates
+
+Objectives:
+- Add read-only public views, project templates and season duplication.
+
+Acceptance:
+- Templates do not copy historical results unless explicitly requested.
+- Public views reveal no private organizer data.
+
+## Phase 9: Hardening and Beta
+
+Objectives:
+- Add load tests, accessibility review, security tests, diagnostics and user docs.
+- Prepare signed cross-platform release flow.
+
+Acceptance:
+- Windows, macOS and Linux builds are reproducible.
+- No critical known bugs remain for beta use.
+
+## Finalization Plan (2026-08-16 audit)
+
+State snapshot: Phases 0-4 are implemented and tested (71 frontend tests, 49 Rust
+tests, 0 npm audit findings). Phases 5-6 are mocked only — no live network
+adapters and no OS secret storage exist yet. Phases 7-9 have not been started.
+The sections below sequence the remaining work toward the full 9-phase scope.
+
+### Stage A — Close out current phases and harden the base (short, low-risk)
+
+- [x] Draw/dice seeds now mix `crypto.getRandomValues` entropy instead of a bare
+      timestamp (`src/domain/random.ts`), removing the brute-forceable seed
+      window in official draws.
+- [x] `tauri.conf.json` now sets a strict CSP instead of `null`.
+- [x] CSV participant import rejects rows starting with `=`, `+`, `-`, `@`,
+      tab or CR (formula-injection guard promised by `docs/security.md`).
+- [x] CI now runs `cargo test`, not just `cargo check` — Rust tests were never
+      exercised in CI before this.
+- [ ] Initialize git history: `git init`, first commit of the current tree,
+      push to a real remote. Nothing is under version control yet.
+- [ ] Replace `"license": "UNLICENSED"` in `package.json` with a real license
+      choice and add a `LICENSE` file before any distribution.
+- [ ] Resolve `docs/assets-inventory.md`: confirm redistribution rights for the
+      two external asset folders or drop them from consideration.
+- [ ] Close the remaining `docs/testing.md` "Next Test Areas": SQLite migration
+      rollback tests, CSV import restoration edge cases, accessibility checks
+      (keyboard focus, contrast, reduced motion), load tests for chat bursts
+      and large leaderboards.
+- [ ] Add `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
+      to CI alongside the existing `cargo test`.
+- [ ] Add dependency-vulnerability scanning for the Rust side (`cargo audit`
+      or `cargo deny`) to CI; the npm side already has `npm audit` available
+      but it isn't wired into CI either.
+- [ ] Generate the full icon set (`tauri icon`) — only `icon.ico` exists today,
+      which is insufficient for macOS/Linux bundling.
+
+### Stage B — Phase 5/6: live chat and OBS integrations
+
+- [ ] Design and implement OS-native secret storage (Windows Credential
+      Manager / macOS Keychain / Linux Secret Service) — currently only
+      documented as "planned" in `docs/security.md`, no crate or code exists.
+      A Rust `keyring`-style crate exposed through a new Tauri command is the
+      natural fit given the existing command architecture.
+- [ ] Implement real Twitch and YouTube chat adapters behind the existing
+      `mockChatAdapter.ts` interface, with OAuth flows that never write tokens
+      to SQLite, exports, or logs.
+- [ ] Implement the real OBS WebSocket adapter behind the existing
+      `mockObsAdapter.ts` interface, reusing the already-built validator,
+      planner, dispatch preflight and readiness checklist.
+- [ ] Add live opt-in integration tests (the mocked path is already covered).
+- [ ] Extend the CSP `connect-src` to the specific live endpoints only once
+      those adapters exist (avoid loosening it further than necessary).
+
+### Stage C — Phase 7: multi-organizer sync
+
+This is the largest remaining item and needs its own design pass before
+implementation starts:
+
+- [ ] Decide the hosting/architecture model (self-hosted service vs. managed
+      backend, chosen language/framework, database, auth provider) — this is
+      a product/infra decision, not a code change, and should be written up
+      as a short design doc before coding begins.
+- [ ] Define the account, invitation and rights model.
+- [ ] Extend the existing local event-sourced schema (`domain_events`,
+      snapshots) into a transferable sync protocol: manual, automatic and
+      real-time modes over the same event model already used locally.
+- [ ] Build conflict detection and the human-resolution queue described in
+      the Phase 7 acceptance criteria; conflict resolution decisions must
+      themselves be auditable events (already a stated principle).
+- [ ] Presence/liveness signaling between installations.
+
+### Stage D — Phase 8: public views and templates
+
+- [ ] Read-only public view surface (web-facing) that reveals no organizer-only
+      data — needs an explicit allow-list of fields per entity, not a
+      block-list.
+- [ ] Project templates: define what is copied (structure/config) vs. excluded
+      by default (historical results, per Phase 8 acceptance).
+- [ ] Season duplication flow reusing the template mechanism.
+
+### Stage E — Phase 9: hardening and beta
+
+- [ ] Accessibility review (keyboard nav, contrast, reduced motion) — ties
+      back to the Stage A test-coverage item.
+- [ ] Security review pass once Stage B/C introduce real network and auth
+      surfaces (current audit only covered the local-only Phase 0-4 surface).
+- [ ] Diagnostics bundle implementation matching the redaction rules already
+      specified in `docs/security.md` (version, platform, non-sensitive
+      integration state; tokens/paths redacted by default).
+- [ ] Load tests for chat bursts and large leaderboards.
+- [ ] Signed release pipeline: Windows Authenticode certificate, Apple
+      Developer ID + notarization, Linux packaging targets (deb/AppImage/rpm)
+      via `tauri-action` or equivalent, with CI matrixed across
+      windows-latest/macos-latest/ubuntu-latest (today's CI only runs on
+      ubuntu-latest, which doesn't validate the actual release targets).
