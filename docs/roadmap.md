@@ -137,23 +137,24 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       tab or CR (formula-injection guard promised by `docs/security.md`).
 - [x] CI now runs `cargo test`, not just `cargo check` — Rust tests were never
       exercised in CI before this.
-- [ ] Initialize git history: `git init`, first commit of the current tree,
-      push to a real remote. Nothing is under version control yet.
+- [x] Git history initialized; root commit `038ef88` captures the current tree.
+      No remote is configured yet — push once a remote is chosen.
+- [x] CI now runs `cargo clippy --all-targets -- -D warnings` and
+      `cargo fmt --check` alongside `cargo test`.
+- [x] CI now runs `npm audit --audit-level=high` and a `rustsec/audit-check`
+      job against `src-tauri/Cargo.lock` for dependency-vulnerability scanning.
 - [ ] Replace `"license": "UNLICENSED"` in `package.json` with a real license
-      choice and add a `LICENSE` file before any distribution.
+      choice and add a `LICENSE` file before any distribution. (Business
+      decision — needs an explicit choice, not assumed.)
 - [ ] Resolve `docs/assets-inventory.md`: confirm redistribution rights for the
       two external asset folders or drop them from consideration.
 - [ ] Close the remaining `docs/testing.md` "Next Test Areas": SQLite migration
       rollback tests, CSV import restoration edge cases, accessibility checks
       (keyboard focus, contrast, reduced motion), load tests for chat bursts
       and large leaderboards.
-- [ ] Add `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`
-      to CI alongside the existing `cargo test`.
-- [ ] Add dependency-vulnerability scanning for the Rust side (`cargo audit`
-      or `cargo deny`) to CI; the npm side already has `npm audit` available
-      but it isn't wired into CI either.
-- [ ] Generate the full icon set (`tauri icon`) — only `icon.ico` exists today,
-      which is insufficient for macOS/Linux bundling.
+- [ ] Generate the full icon set (`tauri icon <source.png>`) — only
+      `icon.ico` exists today, which is insufficient for macOS/Linux
+      bundling. Needs a 1024x1024 source icon supplied by the project owner.
 
 ### Stage B — Phase 5/6: live chat and OBS integrations
 
