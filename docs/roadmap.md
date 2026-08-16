@@ -165,10 +165,13 @@ The sections below sequence the remaining work toward the full 9-phase scope.
 - [x] Load tests added: 20k-message chat-command parsing and a
       2000-participant / 20k-match leaderboard computation, both bounded
       well under their time budget (`src/domain/load.test.ts`).
-- [ ] Generate the full icon set (`tauri icon <source.png>`) — only
-      `icon.ico` exists today, which is insufficient for macOS/Linux
-      bundling. Needs a 1024x1024 source icon; this is a branding decision,
-      not something to invent unilaterally.
+- [x] Full icon set generated. Source artwork
+      (`src-tauri/icons/source/draw_icon.py` + `icon_1024.png`) is a
+      programmatically drawn poule-au-pot + tirage au sort motif (hen
+      peeking out of a pot, a five-pip die beside it) on the app's teal
+      brand color, run through `tauri icon` to produce the Windows/macOS/
+      Linux/iOS/Android set. `tauri.conf.json` now explicitly lists
+      `bundle.icon` instead of relying on implicit defaults.
 
 ### Stage B — Phase 5/6: live chat and OBS integrations
 
