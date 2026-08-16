@@ -227,9 +227,33 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       registered Twitch application (client id, redirect URI) and a Google
       Cloud OAuth client for YouTube — these are external accounts only the
       owner can create.
-- [ ] Implement the real OBS WebSocket adapter behind the existing
-      `mockObsAdapter.ts` interface, reusing the already-built validator,
-      planner, dispatch preflight and readiness checklist.
+- [x] Real obs-websocket v5 client implemented (`src-tauri/src/obs.rs`):
+      connects, completes the Hello/Identify/Identified handshake
+      (authenticating with the documented
+      `base64(sha256(base64(sha256(password+salt))+challenge))` algorithm
+      when OBS requires a password), and reports version/negotiated-RPC
+      info. Exposed as `check_obs_connection` (reads host/port/password
+      from the credentials already stored) and wired to a "Tester la
+      connexion" button in the OBS credentials group. The auth algorithm
+      is unit-tested against a hand-computed vector; the connection itself
+      is tested to fail cleanly (not hang) when nothing is listening,
+      since no OBS instance is available in this environment or CI.
+      Verified the UI success/error rendering via the same browser-preview
+      + stubbed-invoke approach used for the credentials UI. **Not done
+      yet:** wiring this into the existing `mockObsAdapter.ts` interface
+      (scene/source listing, live catalog sync) so the automation
+      validator/planner/dispatch pipeline can use a real connection instead
+      of the mock — this call only proves connectivity/auth today.
+- [ ] Implement real Twitch and YouTube chat adapters behind the existing
+      `mockChatAdapter.ts` interface, with OAuth flows that never write tokens
+      to SQLite, exports, or logs. **Needs from the project owner:** a
+      registered Twitch application (client id, redirect URI) and a Google
+      Cloud OAuth client for YouTube — these are external accounts only the
+      owner can create. Also needs a decision on the OAuth redirect-capture
+      architecture for a desktop app (local loopback HTTP server vs. a
+      registered deep-link scheme) before implementation starts — flagging
+      this now rather than guessing, since a wrong choice here has real
+      security implications (e.g. an insecure loopback listener).
 - [ ] Add live opt-in integration tests (the mocked path is already covered).
 - [ ] Extend the CSP `connect-src` to the specific live endpoints only once
       those adapters exist (avoid loosening it further than necessary).

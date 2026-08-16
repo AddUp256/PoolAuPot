@@ -386,6 +386,14 @@ export interface ScannedAssetMatch {
   filePath: string;
 }
 
+export interface ObsConnectionSummary {
+  connected: boolean;
+  obsStudioVersion: string | null;
+  obsWebSocketVersion: string | null;
+  negotiatedRpcVersion: number | null;
+  authenticated: boolean;
+}
+
 const webPreviewHealth: PersistenceHealth = {
   available: false,
   mode: "web-preview",
@@ -844,6 +852,21 @@ export async function scanLocalAssetFolder(root: string): Promise<ScannedAssetMa
   }
 
   return invoke<ScannedAssetMatch[]>("scan_local_asset_folder", { root });
+}
+
+/**
+ * Connects to the obs-websocket v5 server using the host/port/password
+ * already stored under the "obs" secret namespace, completes the
+ * Hello/Identify/Identified handshake, and disconnects. Throws if the
+ * connection or authentication fails — callers should catch and surface
+ * the error message.
+ */
+export async function checkObsConnection(): Promise<ObsConnectionSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ObsConnectionSummary>("check_obs_connection");
 }
 
 /**

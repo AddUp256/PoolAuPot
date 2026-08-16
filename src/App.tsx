@@ -111,6 +111,7 @@ import { buildMockChatMessage, mockChatScenarios } from "./infrastructure/mockCh
 import { buildMockObsCatalogSnapshot } from "./infrastructure/mockObsAdapter";
 import {
   applyChatCommand,
+  checkObsConnection,
   checkingPersistenceHealth,
   createManualParticipant,
   deleteIntegrationSecret,
@@ -169,6 +170,7 @@ import {
   type PersistenceHealth,
   type ProjectAutomationRulesSummary,
   type ProjectSummary,
+  type ObsConnectionSummary,
   type ReadOfficialDrawAuditExportSummary,
   type SecretNamespace,
   type SeedSummary,
@@ -2365,9 +2367,16 @@ function credentialFieldStateKey(namespace: SecretNamespace, fieldKey: string): 
   return `${namespace}:${fieldKey}`;
 }
 
+type ObsTestState =
+  | { status: "idle" }
+  | { status: "testing" }
+  | { status: "success"; summary: ObsConnectionSummary }
+  | { status: "error"; message: string };
+
 function IntegrationCredentialsPanel() {
   const [fieldStates, setFieldStates] = useState<Record<string, CredentialFieldState>>({});
   const [loaded, setLoaded] = useState(!isTauriRuntime());
+  const [obsTestState, setObsTestState] = useState<ObsTestState>({ status: "idle" });
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -2435,6 +2444,27 @@ function IntegrationCredentialsPanel() {
       ...current,
       [stateKey]: { draft: "", configured: false, saving: false }
     }));
+  }
+
+  async function handleTestObsConnection() {
+    setObsTestState({ status: "testing" });
+
+    try {
+      const summary = await checkObsConnection();
+      if (summary) {
+        setObsTestState({ status: "success", summary });
+      } else {
+        setObsTestState({
+          status: "error",
+          message: "Indisponible en prévisualisation web."
+        });
+      }
+    } catch (error) {
+      setObsTestState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
   }
 
   return (
@@ -2512,6 +2542,29 @@ function IntegrationCredentialsPanel() {
                   </div>
                 );
               })}
+              {group.namespace === "obs" ? (
+                <div className="credential-test-row">
+                  <button
+                    type="button"
+                    className="compact-command"
+                    disabled={obsTestState.status === "testing"}
+                    onClick={() => void handleTestObsConnection()}
+                  >
+                    Tester la connexion
+                  </button>
+                  {obsTestState.status === "testing" ? <small>Connexion en cours…</small> : null}
+                  {obsTestState.status === "success" ? (
+                    <small className="credential-test-success">
+                      Connecté · OBS {obsTestState.summary.obsStudioVersion ?? "?"} · WebSocket{" "}
+                      {obsTestState.summary.obsWebSocketVersion ?? "?"}
+                      {obsTestState.summary.authenticated ? " · authentifié" : ""}
+                    </small>
+                  ) : null}
+                  {obsTestState.status === "error" ? (
+                    <small className="credential-test-error">{obsTestState.message}</small>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ))
         : null}

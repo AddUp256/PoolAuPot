@@ -641,6 +641,26 @@ h2 {
   font-size: 0.82rem;
 }
 
+.credential-test-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.credential-test-row small {
+  font-weight: 650;
+}
+
+.credential-test-success {
+  color: var(--green);
+}
+
+.credential-test-error {
+  color: var(--red);
+}
+
 .control-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

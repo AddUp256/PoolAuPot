@@ -1,6 +1,7 @@
 use serde::Serialize;
 use tauri::Manager;
 
+mod obs;
 mod secrets;
 mod storage;
 
@@ -435,6 +436,19 @@ fn scan_local_asset_folder(root: String) -> Result<Vec<storage::ScannedAssetMatc
 }
 
 #[tauri::command]
+async fn check_obs_connection() -> Result<obs::ObsConnectionSummary, String> {
+    let host = secrets::read_secret("obs", "host")?.unwrap_or_else(|| "127.0.0.1".to_string());
+    let port_value = secrets::read_secret("obs", "port")?.unwrap_or_else(|| "4455".to_string());
+    let port: u16 = port_value
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid OBS WebSocket port '{port_value}'"))?;
+    let password = secrets::read_secret("obs", "password")?;
+
+    obs::check_connection(&host, port, password.as_deref()).await
+}
+
+#[tauri::command]
 fn store_integration_secret(namespace: String, key: String, value: String) -> Result<(), String> {
     secrets::store_secret(&namespace, &key, &value)
 }
@@ -492,7 +506,8 @@ pub fn run() {
             scan_local_asset_folder,
             store_integration_secret,
             read_integration_secret,
-            delete_integration_secret
+            delete_integration_secret,
+            check_obs_connection
         ])
         .run(tauri::generate_context!())
         .expect("failed to run PoolAuPot");
