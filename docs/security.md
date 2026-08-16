@@ -28,6 +28,56 @@ form that collects it needs to. No live adapter reads/writes secrets yet —
 this is the storage primitive Phase 5/6 live integrations will use once they
 exist.
 
+## OAuth Architecture (Twitch / YouTube)
+
+PoolAuPot never embeds a Twitch application or Google Cloud OAuth client in
+the software it distributes — that would mean either shipping a secret that
+can't stay secret in publicly distributed code, or forcing every installer
+to share one app's rate limits and review status. Instead, each organizer
+registers their own Twitch application and Google Cloud OAuth client
+(outside this app) and enters the client id (and secret, if their app
+registration has one) locally through the credentials UI described above.
+This is what makes "anyone can download the software" work: nothing
+shared or hardcoded, every installation is independently authorized.
+
+Two decisions this implies, both implemented in `src-tauri/src/oauth.rs`:
+
+- **Flow:** Authorization Code with PKCE (RFC 7636). PKCE removes the need
+  for the client secret to be kept confidential to prove the token
+  exchange came from the same app instance that started the authorization
+  request, which fits a public/native client whose source is readable by
+  anyone.
+- **Redirect capture:** a custom URI scheme (`poolaupot://...`, registered
+  via the `deep-link` Tauri plugin — see `tauri.conf.json`'s
+  `plugins.deep-link` and `poolaupot_lib::run`'s `on_open_url` handler),
+  not a local loopback HTTP server. Per RFC 8252 ("OAuth 2.0 for Native
+  Apps"), this is the recommended approach for installed desktop apps: it
+  needs no port to be free, triggers no firewall prompt, and works
+  identically for every installer without configuration.
+
+Scopes requested must stay minimal and tournament-relevant (e.g. chat
+read/write for the configured channel), not broad account access — this
+is a requirement to hold to once the actual Twitch/YouTube adapters are
+built, not something `oauth.rs`'s generic URL builder can enforce on its
+own since it takes the scope list as a parameter.
+
+Per-tournament isolation (an organizer running several tournaments should
+be able to authorize — and revoke — each one's chat integration
+independently) is a stated goal but not yet implemented: the credentials
+UI and `secrets.rs` are currently global per installation, matching the
+rest of the app's UI, which has no project-switching surface yet either.
+Scoping secrets per project is straightforward to add (the storage layer
+already namespaces by integration) but doing it before there's a UI
+concept of "the active tournament" would be speculative. Revisit this
+when a project-switcher exists.
+
+`oauth.rs` itself is a generic, provider-agnostic primitive (PKCE
+generation, authorization URL building) exposed as
+`build_oauth_authorization_request` — it does not hardcode Twitch's or
+Google's specific endpoints, scopes, or redirect URI conventions, since
+those need to be verified against each provider's actual current
+documentation when their adapter is built, not guessed at.
+
 ## Integration State
 
 The UI may show non-sensitive chat integration state such as mock mode, disconnected live adapters and missing permission names. It must not show or persist OAuth tokens, refresh tokens, cookies or raw account secrets.

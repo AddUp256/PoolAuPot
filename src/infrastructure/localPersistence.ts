@@ -394,6 +394,12 @@ export interface ObsConnectionSummary {
   authenticated: boolean;
 }
 
+export interface OauthAuthorizationRequest {
+  url: string;
+  state: string;
+  codeVerifier: string;
+}
+
 const webPreviewHealth: PersistenceHealth = {
   available: false,
   mode: "web-preview",
@@ -867,6 +873,33 @@ export async function checkObsConnection(): Promise<ObsConnectionSummary | null>
   }
 
   return invoke<ObsConnectionSummary>("check_obs_connection");
+}
+
+/**
+ * Builds an OAuth 2.0 Authorization Code + PKCE authorization-request URL.
+ * Generic on purpose — this app never embeds a Twitch or Google client
+ * secret, so the caller supplies the provider's authorize endpoint, the
+ * organizer's own client id (from storeIntegrationSecret), a
+ * poolaupot://... redirect URI registered as a deep link, and the minimal
+ * scopes needed. Not yet called from any UI — the live Twitch/YouTube
+ * adapters that will use it haven't been built.
+ */
+export async function buildOauthAuthorizationRequest(
+  authorizeEndpoint: string,
+  clientId: string,
+  redirectUri: string,
+  scopes: string[]
+): Promise<OauthAuthorizationRequest | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<OauthAuthorizationRequest>("build_oauth_authorization_request", {
+    authorizeEndpoint,
+    clientId,
+    redirectUri,
+    scopes
+  });
 }
 
 /**

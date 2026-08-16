@@ -1,6 +1,7 @@
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
+mod oauth;
 mod obs;
 mod secrets;
 mod storage;
@@ -435,6 +436,22 @@ fn scan_local_asset_folder(root: String) -> Result<Vec<storage::ScannedAssetMatc
     storage::scan_local_asset_folder(std::path::Path::new(&root)).map_err(|error| error.to_string())
 }
 
+/// Builds an OAuth 2.0 Authorization Code + PKCE authorization-request URL
+/// for an arbitrary provider. Provider-specific detail (which endpoint,
+/// which scopes, which redirect URI) is intentionally not hardcoded here —
+/// this command is a generic primitive for whichever live adapter
+/// (Twitch, YouTube, ...) is wired up to call it.
+#[tauri::command]
+fn build_oauth_authorization_request(
+    authorize_endpoint: String,
+    client_id: String,
+    redirect_uri: String,
+    scopes: Vec<String>,
+) -> Result<oauth::AuthorizationRequest, String> {
+    let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+    oauth::build_authorization_request(&authorize_endpoint, &client_id, &redirect_uri, &scope_refs)
+}
+
 #[tauri::command]
 async fn check_obs_connection() -> Result<obs::ObsConnectionSummary, String> {
     let host = secrets::read_secret("obs", "host")?.unwrap_or_else(|| "127.0.0.1".to_string());
@@ -466,6 +483,21 @@ fn delete_integration_secret(namespace: String, key: String) -> Result<(), Strin
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_deep_link::init())
+        .setup(|app| {
+            use tauri_plugin_deep_link::DeepLinkExt;
+
+            #[cfg(desktop)]
+            app.deep_link().register_all()?;
+
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                let urls: Vec<String> = event.urls().iter().map(ToString::to_string).collect();
+                let _ = handle.emit("oauth://deep-link", urls);
+            });
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             app_health,
             database_health,
@@ -507,7 +539,8 @@ pub fn run() {
             store_integration_secret,
             read_integration_secret,
             delete_integration_secret,
-            check_obs_connection
+            check_obs_connection,
+            build_oauth_authorization_request
         ])
         .run(tauri::generate_context!())
         .expect("failed to run PoolAuPot");

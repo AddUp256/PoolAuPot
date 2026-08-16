@@ -244,16 +244,42 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       (scene/source listing, live catalog sync) so the automation
       validator/planner/dispatch pipeline can use a real connection instead
       of the mock — this call only proves connectivity/auth today.
+- [x] OAuth redirect-capture architecture decided and its foundation built.
+      Chosen: Authorization Code + PKCE (RFC 7636) over a custom
+      `poolaupot://` URI scheme deep link (RFC 8252's recommended approach
+      for installed apps), not a loopback HTTP server — this is what lets
+      anyone download the software with no shared/embedded app secret and
+      no port/firewall issues, while each organizer authorizes with their
+      own Twitch/Google app registration. Full rationale in
+      `docs/security.md` → "OAuth Architecture". Implemented:
+      - `tauri-plugin-deep-link` registered (`src-tauri/capabilities/default.json`,
+        `tauri.conf.json`'s `plugins.deep-link.desktop.schemes: ["poolaupot"]`),
+        forwarding received callback URLs to the frontend via an
+        `oauth://deep-link` event.
+      - `src-tauri/src/oauth.rs`: PKCE verifier/challenge generation and a
+        generic authorization-request URL builder, exposed as
+        `build_oauth_authorization_request` and wrapped by
+        `buildOauthAuthorizationRequest` in `localPersistence.ts`. Tested
+        against the RFC 7636 Appendix B vector.
+      **Deliberately not done:** the command and TS wrapper are
+      provider-agnostic (no hardcoded Twitch/Google endpoints, scopes, or
+      redirect-URI conventions) since those need verifying against each
+      provider's current docs when its adapter is actually built, not
+      guessed at now — Google's desktop-app redirect URI rules in
+      particular are narrower than a generic custom scheme might assume.
+      Nothing calls the new authorization-request command from the UI yet.
+      Per-tournament credential isolation (see security.md) is deferred
+      until a project-switcher UI exists.
 - [ ] Implement real Twitch and YouTube chat adapters behind the existing
-      `mockChatAdapter.ts` interface, with OAuth flows that never write tokens
-      to SQLite, exports, or logs. **Needs from the project owner:** a
-      registered Twitch application (client id, redirect URI) and a Google
-      Cloud OAuth client for YouTube — these are external accounts only the
-      owner can create. Also needs a decision on the OAuth redirect-capture
-      architecture for a desktop app (local loopback HTTP server vs. a
-      registered deep-link scheme) before implementation starts — flagging
-      this now rather than guessing, since a wrong choice here has real
-      security implications (e.g. an insecure loopback listener).
+      `mockChatAdapter.ts` interface, using the OAuth foundation above.
+      **Needs from the project owner:** a registered Twitch application
+      (client id) and a Google Cloud OAuth client for YouTube — external
+      accounts only the owner can create — plus, for each provider,
+      confirming the exact redirect-URI format their OAuth client
+      registration accepts (verify against current provider docs before
+      wiring the specific authorize endpoint/scopes; do not assume the
+      generic pattern used in the architecture above applies unmodified to
+      both).
 - [ ] Add live opt-in integration tests (the mocked path is already covered).
 - [ ] Extend the CSP `connect-src` to the specific live endpoints only once
       those adapters exist (avoid loosening it further than necessary).
