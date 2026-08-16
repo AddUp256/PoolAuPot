@@ -1,0 +1,31 @@
+[package]
+name = "poolaupot-sync-server"
+version = "0.1.0"
+description = "Self-hosted sync relay for PoolAuPot multi-organizer event sync"
+authors = ["PoolAuPot contributors"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "poolaupot_sync_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "poolaupot-sync-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.23.1"
+rand = "0.10.2"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+uuid = { version = "1.24.1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

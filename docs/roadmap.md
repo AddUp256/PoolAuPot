@@ -329,21 +329,88 @@ The sections below sequence the remaining work toward the full 9-phase scope.
 
 ### Stage C — Phase 7: multi-organizer sync
 
-This is the largest remaining item and needs its own design pass before
-implementation starts:
+**Architecture decided (2026-08-16):** self-hosted, not a managed/cloud
+service. The organizer runs a small Docker container themselves (or has
+someone they trust run it); PoolAuPot's authors host nothing and no
+third-party account is required for sync to work at all. This was an
+explicit choice over "a service the project authors host" specifically
+because the latter implies an ongoing cost, a hosting provider decision
+and operational commitment that isn't the authors' call to make
+unilaterally — unlike everything else built so far, standing up a live
+multi-tenant service has real recurring cost and liability, so this one
+genuinely needed the project owner's decision rather than a judgment call.
 
-- [ ] Decide the hosting/architecture model (self-hosted service vs. managed
-      backend, chosen language/framework, database, auth provider) — this is
-      a product/infra decision, not a code change, and should be written up
-      as a short design doc before coding begins.
-- [ ] Define the account, invitation and rights model.
-- [ ] Extend the existing local event-sourced schema (`domain_events`,
-      snapshots) into a transferable sync protocol: manual, automatic and
-      real-time modes over the same event model already used locally.
-- [ ] Build conflict detection and the human-resolution queue described in
-      the Phase 7 acceptance criteria; conflict resolution decisions must
-      themselves be auditable events (already a stated principle).
-- [ ] Presence/liveness signaling between installations.
+**Built (`sync-server/`, a standalone crate — not part of the Tauri app or
+its build):**
+- Rust + axum + bundled SQLite, one binary, one Docker image
+  (`sync-server/Dockerfile`, `sync-server/docker-compose.yml`). Single
+  container, one volume for its SQLite file, no separate database service
+  to run — the whole point is that self-hosting this should be as close to
+  `docker compose up` as possible.
+- Admin-token-gated project creation and single-use invitation codes;
+  redeeming an invitation returns a project-scoped bearer access token.
+  Tokens and invite codes are stored as SHA-256 hashes only, plaintext
+  returned exactly once (`sync-server/src/auth.rs`).
+- Event relay endpoints (push/pull) shaped directly after the desktop
+  app's existing `domain_events` table (`id`, `eventType`, `projectId`,
+  `seasonId`, `actorId`, `installationId`, `occurredAt`, `payloadJson`) —
+  the server stores and forwards opaque event JSON, the same trust
+  boundary as the local SQLite journal, and does not interpret payloads.
+  Push is idempotent (re-pushing a known event id is a no-op, keyed on a
+  UNIQUE constraint). Pull is cursor-based.
+- **A real bug caught by testing, not assumed away:** the initial
+  pagination cursor used the batch's `received_at` timestamp, but events
+  pushed in the same request share one timestamp (`current_timestamp` is
+  called once per request, matching the desktop app's own convention) —
+  so `WHERE received_at > cursor` silently dropped same-batch events after
+  the cursor. Fixed by adding a strictly monotonic `seq
+  INTEGER PRIMARY KEY AUTOINCREMENT` column and using that as the cursor
+  instead; a regression test
+  (`cursor_pagination_returns_events_from_the_same_batch_after_the_cursor`)
+  guards it. Found by actually running the server and curling the full
+  flow end to end (something that's possible here in a way the Tauri
+  desktop app isn't) before writing it up as "done."
+- 10 automated tests (`sync-server/tests/api.rs` drives the router
+  in-process via `tower::ServiceExt::oneshot` against a temp SQLite file —
+  no real socket, deterministic, CI-safe) covering: admin auth
+  enforcement, duplicate project rejection, invitation single-use and
+  project-scoping, cross-project access-token isolation, event push
+  idempotency, wrong-project event rejection, and the pagination
+  regression above. Wired into CI as its own job
+  (`.github/workflows/ci.yml`: `sync-server` + `sync-server-audit`),
+  independent of the Tauri/frontend jobs since this has no npm dependency
+  at all.
+- Verified manually end to end with real HTTP requests against a real
+  running instance (not just unit tests) before any of this was written
+  up as complete: create project → create invitation → join → push events
+  → idempotent re-push → cursor pull → cross-project token rejection →
+  malformed/foreign-project event rejection. Also built and ran the
+  `--release` binary directly (the same command the Dockerfile's build
+  stage runs) to increase confidence the containerized build will behave
+  the same way — the Dockerfile itself is **not** verified by actually
+  running `docker build`, since Docker isn't available in this
+  environment; say so plainly rather than claim it.
+
+**Not built yet — this is still a large remaining item:**
+- The Tauri desktop app has no client for any of this. Nothing pushes or
+  pulls against a configured sync server yet; `sync-server/` is a
+  standalone, tested relay with no caller.
+- Manual/automatic/real-time sync *modes* as distinct client behaviors
+  (the server itself is mode-agnostic — it just relays a push or answers a
+  pull whenever asked).
+- Conflict detection and the human-resolution queue from the Phase 7
+  acceptance criteria — the server currently only deduplicates by exact
+  event id; it does not detect or surface conflicting concurrent edits to
+  the same underlying entity. Conflict resolution decisions need to
+  themselves become auditable events (already a stated project principle)
+  once this exists.
+- Presence/liveness signaling between installations.
+- Accounts/rights beyond the current single-admin-token-per-server,
+  single-role-per-invitation model (e.g. per-organizer identity, revoking
+  one organizer's access without rotating everyone's).
+- TLS/reverse-proxy guidance is mentioned in `sync-server/README.md` but
+  not automated — the organizer is expected to put a reverse proxy in
+  front of it themselves if it's reachable beyond their own LAN.
 
 ### Stage D — Phase 8: public views and templates
 

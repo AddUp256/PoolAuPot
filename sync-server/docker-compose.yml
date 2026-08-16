@@ -1,0 +1,17 @@
+services:
+  poolaupot-sync:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - poolaupot-sync-data:/app/data
+    environment:
+      # Required: set this to a long random secret before first run and
+      # keep it — it is the only credential that authorizes creating
+      # projects and invitations. Generate one with, e.g.:
+      #   openssl rand -base64 32
+      POOLAUPOT_SYNC_ADMIN_TOKEN: "change-me-before-first-run"
+
+volumes:
+  poolaupot-sync-data:

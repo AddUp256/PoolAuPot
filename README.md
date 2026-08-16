@@ -45,7 +45,15 @@ npm run typecheck
 npm test
 npm run build
 cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path sync-server/Cargo.toml
 ```
+
+## Sync Server
+
+[`sync-server/`](sync-server/) is a standalone, self-hosted relay for
+Phase 7 multi-organizer sync (see [docs/roadmap.md](docs/roadmap.md) Stage
+C) — a single Docker container the organizer runs themselves, not a
+service this project hosts. It is not yet wired into the desktop app.
 
 ## Project Principles
 

@@ -1,0 +1,344 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use poolaupot_sync_server::{build_router, db, AppState};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const ADMIN_TOKEN: &str = "test-admin-token";
+
+fn test_app() -> axum::Router {
+    let dir = tempfile::tempdir().expect("temp dir should be creatable");
+    let db_path = dir.keep().join("sync.sqlite");
+    let connection = db::open(&db_path).expect("test database should open");
+    build_router(AppState::new(connection, ADMIN_TOKEN))
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+
+    let request = if let Some(payload) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("request should complete");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body should read")
+        .to_bytes();
+
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)))
+    };
+
+    (status, value)
+}
+
+async fn create_project(app: &axum::Router, id: &str) {
+    let (status, _) = send(
+        app,
+        "POST",
+        "/admin/projects",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "id": id, "name": "Test project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+async fn invite_and_join(app: &axum::Router, project_id: &str) -> String {
+    let (status, body) = send(
+        app,
+        "POST",
+        &format!("/admin/projects/{project_id}/invitations"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "label": "Co-organizer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = body["code"].as_str().unwrap().to_string();
+
+    let (status, body) = send(
+        app,
+        "POST",
+        &format!("/projects/{project_id}/join"),
+        None,
+        Some(json!({ "inviteCode": code, "label": "Installation A" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body["accessToken"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn health_check_reports_ok() {
+    let app = test_app();
+    let (status, body) = send(&app, "GET", "/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+}
+
+#[tokio::test]
+async fn project_creation_requires_the_admin_token() {
+    let app = test_app();
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/admin/projects",
+        None,
+        Some(json!({ "id": "p1", "name": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/admin/projects",
+        Some("wrong-token"),
+        Some(json!({ "id": "p1", "name": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn duplicate_project_id_is_rejected() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/admin/projects",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "id": "p1", "name": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn invitation_codes_are_single_use_and_project_scoped() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    create_project(&app, "p2").await;
+
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/admin/projects/p1/invitations",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "label": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = body["code"].as_str().unwrap().to_string();
+
+    // Wrong project in the URL for a code minted for p1.
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p2/join",
+        None,
+        Some(json!({ "inviteCode": code, "label": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Correct project succeeds once...
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p1/join",
+        None,
+        Some(json!({ "inviteCode": code, "label": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // ...and is rejected on reuse.
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p1/join",
+        None,
+        Some(json!({ "inviteCode": code, "label": "y" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn access_tokens_are_scoped_to_a_single_project() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    create_project(&app, "p2").await;
+    let token_for_p1 = invite_and_join(&app, "p1").await;
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        "/projects/p2/events",
+        Some(&token_for_p1),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        "/projects/p1/events",
+        Some(&token_for_p1),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn event_push_and_pull_round_trip_and_are_idempotent() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token = invite_and_join(&app, "p1").await;
+
+    let event = json!({
+        "id": "event_1",
+        "projectId": "p1",
+        "eventType": "participant.registered",
+        "seasonId": null,
+        "actorId": "user_creator",
+        "installationId": "install_a",
+        "occurredAt": "2026-08-16T21:10:00.000Z",
+        "payloadJson": { "displayName": "Nova" }
+    });
+
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&token),
+        Some(json!({ "events": [event.clone()] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["acceptedCount"], 1);
+
+    // Pushing the exact same event again should be a no-op, not a duplicate.
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&token),
+        Some(json!({ "events": [event] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["acceptedCount"], 0);
+
+    let (status, body) = send(&app, "GET", "/projects/p1/events", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["id"], "event_1");
+}
+
+#[tokio::test]
+async fn pushing_an_event_for_another_project_is_rejected() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token = invite_and_join(&app, "p1").await;
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&token),
+        Some(json!({
+            "events": [{
+                "id": "event_1",
+                "projectId": "different-project",
+                "eventType": "x",
+                "seasonId": null,
+                "actorId": "a",
+                "installationId": "i",
+                "occurredAt": "now",
+                "payloadJson": {}
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Regression test: events pushed in the same batch share one `received_at`
+/// timestamp (current_timestamp is called once per request), so pagination
+/// must use the monotonic `seq` cursor, not `received_at`, or same-batch
+/// events after the cursor are silently skipped.
+#[tokio::test]
+async fn cursor_pagination_returns_events_from_the_same_batch_after_the_cursor() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token = invite_and_join(&app, "p1").await;
+
+    let make_event = |id: &str| {
+        json!({
+            "id": id,
+            "projectId": "p1",
+            "eventType": "x",
+            "seasonId": null,
+            "actorId": "a",
+            "installationId": "i",
+            "occurredAt": "2026-08-16T21:10:00.000Z",
+            "payloadJson": {}
+        })
+    };
+
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&token),
+        Some(json!({ "events": [make_event("event_1"), make_event("event_2")] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["acceptedCount"], 2);
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/projects/p1/events?since=event_1",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = body.as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], "event_2");
+}

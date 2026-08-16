@@ -47,3 +47,24 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           file: src-tauri/Cargo.lock
+
+  sync-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo check --manifest-path sync-server/Cargo.toml
+      - run: cargo test --manifest-path sync-server/Cargo.toml
+      - run: cargo clippy --manifest-path sync-server/Cargo.toml --all-targets -- -D warnings
+      - run: cargo fmt --manifest-path sync-server/Cargo.toml --check
+
+  sync-server-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          file: sync-server/Cargo.lock

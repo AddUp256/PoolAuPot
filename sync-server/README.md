@@ -1,0 +1,79 @@
+# PoolAuPot Sync Server
+
+A small, self-hosted relay for PoolAuPot's multi-organizer sync (Phase 7).
+You — the organizer — run this yourself; nothing about it depends on
+PoolAuPot's authors hosting anything, and there is no third-party account
+to create for it to work. This matches the app's local-first principle:
+sync is opt-in infrastructure you control, not a mandatory cloud service.
+
+## What it does (and does not do)
+
+It relays the desktop app's existing event journal (`domain_events`)
+between installations that are working on the same project, so multiple
+organizers can co-run a tournament. It does **not** store secrets (Twitch/
+OBS/etc. credentials never leave the desktop app — see
+`../docs/security.md`), and it does not interpret or validate event
+payloads — it stores and forwards opaque JSON, exactly like the local
+SQLite journal already does.
+
+Rust client integration inside the Tauri app (actually pushing/pulling
+against a configured server) is not built yet — this is the relay itself,
+runnable and tested standalone. See `../docs/roadmap.md` Stage C for what's
+next.
+
+## Running it
+
+```bash
+# Generate a secret first — this is the only credential that authorizes
+# creating projects and invitations on your server.
+openssl rand -base64 32
+```
+
+```bash
+POOLAUPOT_SYNC_ADMIN_TOKEN=<the secret above> docker compose up -d --build
+```
+
+Or without Docker:
+
+```bash
+POOLAUPOT_SYNC_ADMIN_TOKEN=<secret> cargo run --release --bin poolaupot-sync-server
+```
+
+### Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `POOLAUPOT_SYNC_ADMIN_TOKEN` | randomly generated per run if unset | Bearer token for admin endpoints (create projects/invitations). Set a fixed value for a real deployment — a run-only generated token means every restart invalidates admin access. |
+| `POOLAUPOT_SYNC_DB_PATH` | `data/sync.sqlite` | Where the relay's own SQLite file lives. Point this at the mounted volume in production. |
+| `POOLAUPOT_SYNC_PORT` | `8787` | Port to listen on. |
+
+Put this behind a reverse proxy (Caddy, nginx, Traefik) for TLS if it's
+reachable outside your own machine/LAN — the server itself only speaks
+plain HTTP.
+
+## API
+
+All bodies and responses are JSON, camelCase.
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET | `/health` | none | Liveness check. |
+| POST | `/admin/projects` | admin token | Register a project (`{ id, name }`). |
+| POST | `/admin/projects/:id/invitations` | admin token | Mint a single-use invite code (`{ label }` → `{ code }`). |
+| POST | `/projects/:id/join` | none (uses the invite code) | Redeem an invite code for a project-scoped access token (`{ inviteCode, label }` → `{ accessToken }`). |
+| POST | `/projects/:id/events` | access token for that project | Push a batch of events (`{ events: [...] }` → `{ acceptedCount }`). Idempotent: re-pushing an already-known event id is a no-op. |
+| GET | `/projects/:id/events?since=<eventId>` | access token for that project | Pull events after a cursor. Omit `since` for the full history. Ordered by server-assigned sequence, not by timestamp — events pushed in the same batch share one received-at timestamp, so timestamp ordering would be ambiguous. |
+
+Access tokens and invite codes are only ever returned once, in the
+response to the call that created them; only their SHA-256 hash is stored.
+
+## Testing
+
+```bash
+cargo test
+```
+
+`tests/api.rs` drives the router directly (no real network socket) against
+a temporary SQLite database per test, covering auth enforcement, invite
+single-use, cross-project token isolation, event push idempotency, and
+cursor pagination.
