@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
@@ -10,6 +12,7 @@ import {
   Download,
   Eye,
   GitBranch,
+  Image as ImageIcon,
   KeyRound,
   Link2,
   MessageSquare,
@@ -110,6 +113,7 @@ import { sampleAutomationCatalog, sampleAutomationRules } from "./data/sampleAut
 import { buildMockChatMessage, mockChatScenarios } from "./infrastructure/mockChatAdapter";
 import { buildMockObsCatalogSnapshot } from "./infrastructure/mockObsAdapter";
 import {
+  allowAssetFolder,
   applyChatCommand,
   checkObsConnection,
   checkingPersistenceHealth,
@@ -118,6 +122,7 @@ import {
   deleteOrArchiveParticipant,
   exportLocalProject,
   exportOfficialDrawAudit,
+  getProjectAssetLinks,
   getProjectAutomationRules,
   getProjectLeaderboardSettings,
   getProjectNormalizationSettings,
@@ -142,13 +147,17 @@ import {
   requestIdentityLink,
   resolveIdentityLinkRequest,
   rollbackParticipantCsvImport,
+  scanLocalAssetFolder,
   seedLocalSampleProject,
   storeIntegrationSecret,
   undoMatchResult,
+  updateProjectAssetLinks,
   updateProjectAutomationRules,
   updateProjectLeaderboardSettings,
   updateProjectNormalizationSettings,
   updateParticipantStatus,
+  type AssetLibrarySlotId,
+  type AssetLinkConfig,
   type ApplyChatCommandSummary,
   type CsvParticipantPreviewRow,
   type CsvParticipantPreviewSummary,
@@ -2311,6 +2320,7 @@ function SetupAssistant({
       ) : null}
 
       <IntegrationCredentialsPanel />
+      <AssetLibraryPanel />
     </article>
   );
 }
@@ -2568,6 +2578,205 @@ function IntegrationCredentialsPanel() {
             </div>
           ))
         : null}
+    </div>
+  );
+}
+
+const ASSET_LIBRARY_PROJECT_ID = "project_poolaupot";
+
+const assetLibrarySlots: { id: AssetLibrarySlotId; label: string }[] = [
+  { id: "queue.waiting", label: "File d'attente en attente" },
+  { id: "draw.result", label: "Résultat de tirage" },
+  { id: "leaderboard.win", label: "Victoire (leaderboard)" },
+  { id: "leaderboard.loss", label: "Défaite (leaderboard)" },
+  { id: "chat.join", label: "Chat — arrivée" },
+  { id: "chat.leave", label: "Chat — départ" },
+  { id: "automation.placeholder", label: "Automation — média par défaut" }
+];
+
+const assetFileDialogFilters = [{ name: "Images", extensions: ["png", "gif", "webp"] }];
+
+function parentDirectory(filePath: string): string {
+  const lastSeparator = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+  return lastSeparator === -1 ? filePath : filePath.slice(0, lastSeparator);
+}
+
+function AssetLibraryPanel() {
+  const [links, setLinks] = useState<Partial<Record<AssetLibrarySlotId, string>>>({});
+  const [loaded, setLoaded] = useState(!isTauriRuntime());
+  const [saving, setSaving] = useState(false);
+  const [saveNote, setSaveNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadExistingLinks() {
+      const summary = await getProjectAssetLinks(ASSET_LIBRARY_PROJECT_ID);
+      const next: Partial<Record<AssetLibrarySlotId, string>> = {};
+
+      if (summary) {
+        const parentDirs = new Set<string>();
+        for (const link of summary.links) {
+          next[link.slotId] = link.filePath;
+          parentDirs.add(parentDirectory(link.filePath));
+        }
+        for (const dir of parentDirs) {
+          await allowAssetFolder(dir);
+        }
+      }
+
+      if (!cancelled) {
+        setLinks(next);
+        setLoaded(true);
+      }
+    }
+
+    void loadExistingLinks();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleChooseFolder() {
+    const folder = await open({ directory: true, multiple: false });
+    if (!folder || Array.isArray(folder)) {
+      return;
+    }
+
+    await allowAssetFolder(folder);
+    const matches = await scanLocalAssetFolder(folder);
+
+    setLinks((current) => {
+      const next = { ...current };
+      for (const match of matches) {
+        next[match.slotId] = match.filePath;
+      }
+      return next;
+    });
+    setSaveNote(
+      matches.length > 0
+        ? `${matches.length} correspondance(s) trouvée(s) automatiquement.`
+        : "Aucune correspondance automatique — assignez les emplacements manuellement."
+    );
+  }
+
+  async function handleChooseFileForSlot(slotId: AssetLibrarySlotId) {
+    const file = await open({ directory: false, multiple: false, filters: assetFileDialogFilters });
+    if (!file || Array.isArray(file)) {
+      return;
+    }
+
+    await allowAssetFolder(parentDirectory(file));
+    setLinks((current) => ({ ...current, [slotId]: file }));
+  }
+
+  function handleClearSlot(slotId: AssetLibrarySlotId) {
+    setLinks((current) => {
+      const next = { ...current };
+      delete next[slotId];
+      return next;
+    });
+  }
+
+  async function handleSave() {
+    setSaving(true);
+    const payload: AssetLinkConfig[] = Object.entries(links).map(([slotId, filePath]) => ({
+      slotId: slotId as AssetLibrarySlotId,
+      filePath: filePath as string
+    }));
+    await updateProjectAssetLinks(ASSET_LIBRARY_PROJECT_ID, payload);
+    setSaving(false);
+    setSaveNote("Bibliothèque d'assets enregistrée.");
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Bibliothèque d'assets locaux">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Assets</p>
+          <h3>Bibliothèque d&apos;assets locaux</h3>
+        </div>
+        <ImageIcon size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Optionnel. Pointez vers un dossier d&apos;emotes/visuels personnels — rien n&apos;est copié
+        ni redistribué, seul le chemin local est mémorisé. Formats acceptés : PNG ou WebP
+        (statique), GIF (animé), carré recommandé (~112x112 à 256x256), fond transparent
+        conseillé, ~2 Mo max par fichier. Les fichiers nommés{" "}
+        <code>&lt;emplacement&gt;.png|gif|webp</code> dans le dossier choisi sont assignés
+        automatiquement.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour choisir
+          un dossier.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() && loaded ? (
+        <>
+          <div className="credential-test-row">
+            <button type="button" className="compact-command" onClick={() => void handleChooseFolder()}>
+              Choisir un dossier
+            </button>
+            {saveNote ? <small>{saveNote}</small> : null}
+          </div>
+
+          <div className="credentials-group">
+            {assetLibrarySlots.map((slot) => {
+              const filePath = links[slot.id];
+              return (
+                <div className="asset-slot-row" key={slot.id}>
+                  {filePath ? (
+                    <img className="asset-slot-preview" src={convertFileSrc(filePath)} alt="" />
+                  ) : (
+                    <div className="asset-slot-preview empty" aria-hidden="true" />
+                  )}
+                  <div className="asset-slot-info">
+                    <strong>{slot.label}</strong>
+                    <small>{filePath ?? "Non assigné"}</small>
+                  </div>
+                  <div className="asset-slot-actions">
+                    <button
+                      type="button"
+                      className="compact-command"
+                      onClick={() => void handleChooseFileForSlot(slot.id)}
+                      aria-label={`Choisir un fichier pour ${slot.label}`}
+                    >
+                      Choisir
+                    </button>
+                    {filePath ? (
+                      <button
+                        type="button"
+                        className="compact-command"
+                        onClick={() => handleClearSlot(slot.id)}
+                        aria-label={`Retirer ${slot.label}`}
+                      >
+                        Retirer
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            className="compact-command primary-soft"
+            disabled={saving}
+            onClick={() => void handleSave()}
+          >
+            Enregistrer la bibliothèque d&apos;assets
+          </button>
+        </>
+      ) : null}
     </div>
   );
 }

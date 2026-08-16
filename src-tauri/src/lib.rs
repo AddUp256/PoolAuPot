@@ -436,6 +436,18 @@ fn scan_local_asset_folder(root: String) -> Result<Vec<storage::ScannedAssetMatc
     storage::scan_local_asset_folder(std::path::Path::new(&root)).map_err(|error| error.to_string())
 }
 
+/// Grants the webview's asset protocol (`convertFileSrc`) read access to a
+/// folder the organizer picked, so a slot's image can actually be rendered.
+/// This grant is in-memory only and does not persist across app restarts —
+/// callers must re-request it for every folder backing a saved asset link
+/// each time the app starts, not just when a folder is first chosen.
+#[tauri::command]
+fn allow_asset_folder(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    app.asset_protocol_scope()
+        .allow_directory(&path, false)
+        .map_err(|error| error.to_string())
+}
+
 /// Builds an OAuth 2.0 Authorization Code + PKCE authorization-request URL
 /// for an arbitrary provider. Provider-specific detail (which endpoint,
 /// which scopes, which redirect URI) is intentionally not hardcoded here —
@@ -484,6 +496,7 @@ fn delete_integration_secret(namespace: String, key: String) -> Result<(), Strin
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -536,6 +549,7 @@ pub fn run() {
             get_project_asset_links,
             update_project_asset_links,
             scan_local_asset_folder,
+            allow_asset_folder,
             store_integration_secret,
             read_integration_secret,
             delete_integration_secret,

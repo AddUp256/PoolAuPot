@@ -661,6 +661,54 @@ h2 {
   color: var(--red);
 }
 
+.asset-slot-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  min-height: 58px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfcfe;
+}
+
+.asset-slot-preview {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-strong);
+  object-fit: contain;
+}
+
+.asset-slot-preview.empty {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--surface-strong),
+    var(--surface-strong) 6px,
+    #ffffff 6px,
+    #ffffff 12px
+  );
+}
+
+.asset-slot-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.asset-slot-info small {
+  color: var(--muted);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.asset-slot-actions {
+  display: flex;
+  gap: 6px;
+}
+
 .control-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

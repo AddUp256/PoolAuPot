@@ -849,8 +849,7 @@ export async function updateProjectAssetLinks(
 /**
  * Scans a local folder (non-recursive) for image files whose name matches a
  * known asset slot (`<slot-id>.png|gif|webp`). Never copies or reads file
- * contents. Requires a native folder picker (not yet wired into the UI) to
- * obtain `root` from the organizer.
+ * contents.
  */
 export async function scanLocalAssetFolder(root: string): Promise<ScannedAssetMatch[]> {
   if (!isTauriRuntime()) {
@@ -858,6 +857,21 @@ export async function scanLocalAssetFolder(root: string): Promise<ScannedAssetMa
   }
 
   return invoke<ScannedAssetMatch[]>("scan_local_asset_folder", { root });
+}
+
+/**
+ * Grants the webview's asset protocol (`convertFileSrc`) read access to a
+ * folder so its files can actually be rendered as <img> sources. This grant
+ * is in-memory only and does not survive an app restart — call this for
+ * every folder backing a saved asset link on load, not just when a folder
+ * is first chosen.
+ */
+export async function allowAssetFolder(path: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("allow_asset_folder", { path });
 }
 
 /**

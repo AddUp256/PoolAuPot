@@ -182,23 +182,38 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       `scan_local_asset_folder` (non-recursive, matches `<slot-id>.png|gif|webp`
       against the known slot list, copies nothing). Wrapped in
       `src/infrastructure/localPersistence.ts`. 3 new Rust tests.
-      **Still pending, deliberately not done in this pass:**
-      - `@tauri-apps/plugin-dialog` + the native folder-picker button (the
-        backend `scan_local_asset_folder` command takes a `root` path that
-        currently has no UI way to be chosen).
-      - The setup-step review screen (auto-matched vs. unmatched slots,
-        per-slot manual override, format guidance).
-      - Wiring resolved slots into the actual `App.tsx` surfaces (queue
-        waiting, draw result, leaderboard win/loss, chat join/leave,
-        automation placeholder). Left for a pass with more time; can be
-        checked via the same `npm run dev` + browser-preview + DOM/text
-        inspection approach used to verify the integration credentials UI
-        below (pixel screenshots aren't available in this environment, but
-        the rendered DOM, ARIA tree and console are, and a fake
-        `window.__TAURI_INTERNALS__.invoke` stub can exercise the
-        Tauri-only code paths from the web-preview build).
-      - The CSP `img-src` extension for Tauri's asset protocol noted in
-        `docs/assets-inventory.md`, once the rendering side exists.
+- [x] Local Asset Library UI wired up (`AssetLibraryPanel` in `src/App.tsx`,
+      under `#settings` next to the credentials panel):
+      - `@tauri-apps/plugin-dialog` added for the native folder/file picker
+        (`open({directory: true})` for the root folder, `open({filters:
+        [png/gif/webp]})` for a per-slot manual override).
+      - Tauri's asset protocol enabled (`tauri` crate's `protocol-asset`
+        feature, `app.security.assetProtocol` in `tauri.conf.json`, CSP
+        `img-src` extended to `asset: http://asset.localhost`) and granted
+        at runtime per chosen folder via a new `allow_asset_folder` command
+        (`Scope::allow_directory`) — the static config scope is
+        deliberately left empty since the organizer's folder isn't known in
+        advance; every folder backing a saved link is re-granted on load
+        since the grant doesn't survive an app restart.
+      - Review screen: choosing a folder runs `scan_local_asset_folder` and
+        pre-fills auto-matched slots (with a live thumbnail via
+        `convertFileSrc`); any slot can be manually overridden or cleared;
+        "Enregistrer" persists via `update_project_asset_links`.
+      - Verified end to end in a browser preview with a stubbed
+        `window.__TAURI_INTERNALS__` (including `convertFileSrc`, which the
+        first verification pass was missing and caught as a real crash
+        before it reached committed code): folder pick → auto-match →
+        thumbnail render → save → clear, all confirmed via the DOM/ARIA
+        tree and an `img.src` check, not just "it compiles."
+      **Still pending:** wiring the *resolved* assets into the actual
+      feedback-moment UI (queue waiting, draw result, leaderboard win/loss,
+      chat join/leave, automation placeholder) — i.e. having those 6
+      moments in the live dashboard actually render the configured image
+      when they happen, not just the settings screen showing a preview of
+      what's configured. Deferred because it's a per-surface design
+      decision (where exactly in each moment's UI does the image belong)
+      that benefits from being checked against the real running app by
+      someone who can look at it, not guessed from DOM inspection alone.
 - [x] OS-native secret storage implemented: the `keyring` crate behind
       `store_integration_secret` / `read_integration_secret` /
       `delete_integration_secret` Tauri commands
