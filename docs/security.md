@@ -12,10 +12,21 @@ Never store secrets in:
 - Logs or diagnostics.
 - Sync payloads.
 
-Planned storage:
+Storage: implemented via the `keyring` crate (`src-tauri/src/secrets.rs`),
+exposed as the `store_integration_secret` / `read_integration_secret` /
+`delete_integration_secret` Tauri commands (wrapped by
+`src/infrastructure/localPersistence.ts`). Secrets are namespaced to
+`twitch`, `youtube`, `obs`, `streamerbot` or `mixitup` — any other namespace
+is rejected — and are written to:
 - Windows Credential Manager.
 - macOS Keychain.
-- Linux Secret Service or an equivalent secure backend.
+- Linux Secret Service.
+
+The Rust layer never logs a secret value, and the JS wrappers pass it straight
+through to `invoke` without storing it in component state any longer than the
+form that collects it needs to. No live adapter reads/writes secrets yet —
+this is the storage primitive Phase 5/6 live integrations will use once they
+exist.
 
 ## Integration State
 

@@ -177,14 +177,22 @@ The sections below sequence the remaining work toward the full 9-phase scope.
       `asset_links` SQLite table, the setup-step folder picker with
       filename-convention auto-matching, and wire the resolved slots into
       the actual feedback/waiting/automation-media UI surfaces.
-- [ ] Design and implement OS-native secret storage (Windows Credential
-      Manager / macOS Keychain / Linux Secret Service) — currently only
-      documented as "planned" in `docs/security.md`, no crate or code exists.
-      A Rust `keyring`-style crate exposed through a new Tauri command is the
-      natural fit given the existing command architecture.
+- [x] OS-native secret storage implemented: the `keyring` crate behind
+      `store_integration_secret` / `read_integration_secret` /
+      `delete_integration_secret` Tauri commands
+      (`src-tauri/src/secrets.rs`, wrapped by
+      `src/infrastructure/localPersistence.ts`), namespaced to the five
+      known integrations. Round-trip verified against the real Windows
+      Credential Manager; the corresponding Rust test skips itself
+      (doesn't fail) on environments without a reachable OS store, e.g. a
+      headless Linux CI runner with no Secret Service session. See
+      `docs/security.md`.
 - [ ] Implement real Twitch and YouTube chat adapters behind the existing
       `mockChatAdapter.ts` interface, with OAuth flows that never write tokens
-      to SQLite, exports, or logs.
+      to SQLite, exports, or logs. **Needs from the project owner:** a
+      registered Twitch application (client id, redirect URI) and a Google
+      Cloud OAuth client for YouTube — these are external accounts only the
+      owner can create.
 - [ ] Implement the real OBS WebSocket adapter behind the existing
       `mockObsAdapter.ts` interface, reusing the already-built validator,
       planner, dispatch preflight and readiness checklist.

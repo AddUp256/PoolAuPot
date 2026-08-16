@@ -1,6 +1,7 @@
 use serde::Serialize;
 use tauri::Manager;
 
+mod secrets;
 mod storage;
 
 #[derive(Debug, Serialize)]
@@ -408,6 +409,21 @@ fn import_project_export_from_app_data(
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn store_integration_secret(namespace: String, key: String, value: String) -> Result<(), String> {
+    secrets::store_secret(&namespace, &key, &value)
+}
+
+#[tauri::command]
+fn read_integration_secret(namespace: String, key: String) -> Result<Option<String>, String> {
+    secrets::read_secret(&namespace, &key)
+}
+
+#[tauri::command]
+fn delete_integration_secret(namespace: String, key: String) -> Result<(), String> {
+    secrets::delete_secret(&namespace, &key)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -445,7 +461,10 @@ pub fn run() {
             list_project_exports,
             list_official_draw_audit_exports,
             read_official_draw_audit_export_from_app_data,
-            import_project_export_from_app_data
+            import_project_export_from_app_data,
+            store_integration_secret,
+            read_integration_secret,
+            delete_integration_secret
         ])
         .run(tauri::generate_context!())
         .expect("failed to run PoolAuPot");

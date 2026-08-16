@@ -347,6 +347,8 @@ export interface RecordMatchResultInput {
   forfeitParticipantId?: string | null;
 }
 
+export type SecretNamespace = "twitch" | "youtube" | "obs" | "streamerbot" | "mixitup";
+
 const webPreviewHealth: PersistenceHealth = {
   available: false,
   mode: "web-preview",
@@ -770,6 +772,47 @@ export async function importLocalExport(fileName: string): Promise<ImportSummary
   }
 
   return invoke<ImportSummary>("import_project_export_from_app_data", { fileName });
+}
+
+/**
+ * Stores a secret (OAuth token, WebSocket password, ...) in the OS-native
+ * credential store (Windows Credential Manager / macOS Keychain / Linux
+ * Secret Service). The value never touches SQLite, project exports, or logs.
+ * A no-op in web-preview mode.
+ */
+export async function storeIntegrationSecret(
+  namespace: SecretNamespace,
+  key: string,
+  value: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("store_integration_secret", { namespace, key, value });
+}
+
+/** Returns `null` when no secret has been stored for this namespace/key. */
+export async function readIntegrationSecret(
+  namespace: SecretNamespace,
+  key: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<string | null>("read_integration_secret", { namespace, key });
+}
+
+export async function deleteIntegrationSecret(
+  namespace: SecretNamespace,
+  key: string
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("delete_integration_secret", { namespace, key });
 }
 
 function isTauriRuntime(): boolean {
