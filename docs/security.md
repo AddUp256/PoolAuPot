@@ -144,7 +144,7 @@ An admin can revoke a single organizer's access token
 (`GET /admin/projects/:id/access-tokens`,
 `POST /admin/projects/:id/access-tokens/:token_id/revoke` — see
 `docs/roadmap.md` Stage C) without rotating anyone else's. Revocation
-is enforced in exactly one place, `db::project_for_access_token`, which
+is enforced in exactly one place, `db::authorize_access_token`, which
 every authenticated route already calls through
 `authorized_access_token_hash` — so it's not possible for a future
 route to forget the check the way a per-handler revocation list could
@@ -152,6 +152,20 @@ be. The token id these endpoints operate on is a separate, non-secret
 column from `token_hash`; the raw bearer token itself is never stored
 anywhere, only its hash, and is never returned again after the initial
 join response.
+
+Each access token also carries a role (`viewer` / `organizer` / `owner`
+— see `docs/roadmap.md` Stage C), and `authorize_access_token` returns
+it alongside the project id so every route can enforce its own minimum
+role through that same single check. `owner`-role tokens can reach the
+same invitation-minting and access-token-management actions as the
+admin token, but only for the one project their token is scoped to —
+`require_project_access` rejects a mismatched `project_id` before the
+role check ever runs, so an owner token for one project cannot be used
+to manage a different one. There is deliberately no limit on what role
+an owner can grant (including further owners) or whose token an owner
+can revoke (including another owner's, or their own) — see the Stage C
+roadmap entry for why that's an accepted tradeoff rather than an
+oversight.
 
 `/projects/:id/presence` (heartbeat + list, see `docs/roadmap.md` Stage
 C) is authenticated like push/pull, not public like the snapshot

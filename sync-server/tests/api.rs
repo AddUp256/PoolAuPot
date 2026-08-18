@@ -95,6 +95,37 @@ async fn invite_and_join(app: &axum::Router, project_id: &str) -> String {
     body["accessToken"].as_str().unwrap().to_string()
 }
 
+/// Mints an invitation with an explicit role via the admin endpoint and
+/// redeems it, returning the resulting access token.
+async fn invite_and_join_with_role(
+    app: &axum::Router,
+    project_id: &str,
+    label: &str,
+    role: &str,
+) -> String {
+    let (status, body) = send(
+        app,
+        "POST",
+        &format!("/admin/projects/{project_id}/invitations"),
+        Some(ADMIN_TOKEN),
+        Some(json!({ "label": label, "role": role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = body["code"].as_str().unwrap().to_string();
+
+    let (status, body) = send(
+        app,
+        "POST",
+        &format!("/projects/{project_id}/join"),
+        None,
+        Some(json!({ "inviteCode": code, "label": label })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body["accessToken"].as_str().unwrap().to_string()
+}
+
 #[tokio::test]
 async fn health_check_reports_ok() {
     let app = test_app();
@@ -767,4 +798,229 @@ async fn a_push_notifies_a_connected_stream_subscriber() {
             break;
         }
     }
+}
+
+#[tokio::test]
+async fn minting_an_invitation_with_an_unknown_role_is_rejected() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/admin/projects/p1/invitations",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "label": "x", "role": "superadmin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Regression proof that adding roles didn't change default behavior:
+/// an invitation minted the old way (no `role` field at all) still grants
+/// a token that can push, exactly like every invitation before roles
+/// existed.
+#[tokio::test]
+async fn an_invitation_with_no_role_field_defaults_to_organizer() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token = invite_and_join(&app, "p1").await;
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&token),
+        Some(json!({ "events": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_viewer_can_pull_and_read_presence_but_cannot_push_or_publish() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let viewer_token = invite_and_join_with_role(&app, "p1", "Read-only caster", "viewer").await;
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        "/projects/p1/events",
+        Some(&viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        "/projects/p1/presence",
+        Some(&viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&viewer_token),
+        Some(json!({ "events": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/projects/p1/public-snapshot",
+        Some(&viewer_token),
+        Some(json!({ "projectName": "x", "generatedAt": "now", "leaderboard": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// End-to-end proof of project-owner delegation: an `owner`-role token
+/// can mint invitations and manage access tokens for its own project
+/// without ever presenting the server's admin token, and a plain
+/// `organizer`-role token cannot.
+#[tokio::test]
+async fn an_owner_token_can_manage_its_own_projects_invitations_and_access_tokens_without_the_admin_token(
+) {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let owner_token = invite_and_join_with_role(&app, "p1", "Lead organizer", "owner").await;
+    let organizer_token = invite_and_join_with_role(&app, "p1", "Co-organizer", "organizer").await;
+
+    // A plain organizer cannot mint invitations or manage tokens.
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p1/invitations",
+        Some(&organizer_token),
+        Some(json!({ "label": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send(
+        &app,
+        "GET",
+        "/projects/p1/access-tokens",
+        Some(&organizer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The owner can mint a new invitation for their own project, no
+    // admin token involved.
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/projects/p1/invitations",
+        Some(&owner_token),
+        Some(json!({ "label": "Delegated viewer", "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code = body["code"].as_str().unwrap().to_string();
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/projects/p1/join",
+        None,
+        Some(json!({ "inviteCode": code, "label": "Delegated viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let delegated_token = body["accessToken"].as_str().unwrap().to_string();
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&delegated_token),
+        Some(json!({ "events": [] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the delegated invitation should have actually granted the viewer role, not organizer"
+    );
+
+    // The owner can also list and revoke access tokens for their own
+    // project without the admin token.
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/projects/p1/access-tokens",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let organizer_id = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|token| token["label"] == "Co-organizer")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        &format!("/projects/p1/access-tokens/{organizer_id}/revoke"),
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        "/projects/p1/events",
+        Some(&organizer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A project-scoped owner cannot reach into another project -- the same
+/// project-scoping every other access-token check in this file already
+/// enforces, now also verified for the new owner-gated routes.
+#[tokio::test]
+async fn an_owner_token_cannot_manage_a_different_projects_invitations_or_tokens() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    create_project(&app, "p2").await;
+    let owner_token_for_p1 = invite_and_join_with_role(&app, "p1", "Owner", "owner").await;
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p2/invitations",
+        Some(&owner_token_for_p1),
+        Some(json!({ "label": "x" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send(
+        &app,
+        "GET",
+        "/projects/p2/access-tokens",
+        Some(&owner_token_for_p1),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

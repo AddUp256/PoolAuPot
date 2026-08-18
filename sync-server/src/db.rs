@@ -88,8 +88,62 @@ pub fn open(path: &Path) -> DbResult<Connection> {
 
     add_access_tokens_last_seen_column(&connection)?;
     add_access_tokens_id_and_revoked_at_columns(&connection)?;
+    add_role_columns(&connection)?;
 
     Ok(connection)
+}
+
+/// The three roles a token (and the invitation that mints it) can carry,
+/// ranked so a handler can ask "does this token have at least role X"
+/// with one integer comparison. `viewer` can only read (pull, presence,
+/// the SSE stream); `organizer` additionally can push events and publish
+/// the public snapshot -- this is what every access token was, implicitly,
+/// before roles existed; `owner` additionally can mint invitations and
+/// list/revoke access tokens for its own project, without needing the
+/// server's one global admin token. Unrecognized strings rank as `None`
+/// rather than defaulting to something permissive, so a typo or bad data
+/// fails closed.
+pub const VALID_ROLES: [&str; 3] = ["viewer", "organizer", "owner"];
+
+pub fn role_rank(role: &str) -> Option<u8> {
+    match role {
+        "viewer" => Some(0),
+        "organizer" => Some(1),
+        "owner" => Some(2),
+        _ => None,
+    }
+}
+
+/// Adds `role` to both `access_tokens` and `invitations`. Same idempotent-
+/// ALTER-TABLE pattern as the other access-token column migrations, for
+/// the same reason (no `ADD COLUMN IF NOT EXISTS` in the bundled SQLite
+/// version). Backfilled to `'organizer'` for rows that predate roles --
+/// that's exactly what every access token implicitly was before this
+/// migration (could push/pull/publish, nothing more, nothing less), so
+/// this is not a behavior change for anyone already joined.
+fn add_role_columns(connection: &Connection) -> DbResult<()> {
+    for statement in [
+        "ALTER TABLE access_tokens ADD COLUMN role TEXT",
+        "ALTER TABLE invitations ADD COLUMN role TEXT",
+    ] {
+        match connection.execute(statement, []) {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message.contains("duplicate column name") => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    connection.execute(
+        "UPDATE access_tokens SET role = 'organizer' WHERE role IS NULL",
+        [],
+    )?;
+    connection.execute(
+        "UPDATE invitations SET role = 'organizer' WHERE role IS NULL",
+        [],
+    )?;
+
+    Ok(())
 }
 
 /// `access_tokens` already existed in the wild before presence tracking
@@ -171,18 +225,20 @@ pub fn create_invitation(
     code_hash: &str,
     project_id: &str,
     label: &str,
+    role: &str,
     now: &str,
 ) -> DbResult<()> {
     connection.execute(
-        "INSERT INTO invitations (code_hash, project_id, label, created_at, redeemed_at)
-         VALUES (?1, ?2, ?3, ?4, NULL)",
-        params![code_hash, project_id, label, now],
+        "INSERT INTO invitations (code_hash, project_id, label, role, created_at, redeemed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+        params![code_hash, project_id, label, role, now],
     )?;
     Ok(())
 }
 
 pub struct InvitationRecord {
     pub project_id: String,
+    pub role: String,
     pub redeemed_at: Option<String>,
 }
 
@@ -192,12 +248,13 @@ pub fn find_invitation(
 ) -> DbResult<Option<InvitationRecord>> {
     connection
         .query_row(
-            "SELECT project_id, redeemed_at FROM invitations WHERE code_hash = ?1",
+            "SELECT project_id, role, redeemed_at FROM invitations WHERE code_hash = ?1",
             params![code_hash],
             |row| {
                 Ok(InvitationRecord {
                     project_id: row.get(0)?,
-                    redeemed_at: row.get(1)?,
+                    role: row.get(1)?,
+                    redeemed_at: row.get(2)?,
                 })
             },
         )
@@ -221,32 +278,44 @@ pub fn create_access_token(
     token_hash: &str,
     project_id: &str,
     label: &str,
+    role: &str,
     now: &str,
 ) -> DbResult<()> {
     let id = Uuid::new_v4().to_string();
     connection.execute(
-        "INSERT INTO access_tokens (token_hash, project_id, label, created_at, id)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![token_hash, project_id, label, now, id],
+        "INSERT INTO access_tokens (token_hash, project_id, label, created_at, id, role)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![token_hash, project_id, label, now, id, role],
     )?;
     Ok(())
 }
 
-/// Returns the project id an access token is scoped to, if the token is
-/// valid *and not revoked* -- this is the one place that decision is
-/// made, so `revoke_access_token` takes effect on every authenticated
-/// route (push, pull, presence, the SSE stream, publishing a public
-/// snapshot) through this single check, not a list that has to be kept
-/// in sync by hand.
-pub fn project_for_access_token(
+pub struct AuthorizedToken {
+    pub project_id: String,
+    pub role: String,
+}
+
+/// Returns the project id and role an access token is authorized for, if
+/// the token is valid *and not revoked* -- this is the one place that
+/// decision is made, so `revoke_access_token` takes effect on every
+/// authenticated route (push, pull, presence, the SSE stream, publishing
+/// a public snapshot, and the owner-only invitation/token-management
+/// routes) through this single check, not a list that has to be kept in
+/// sync by hand.
+pub fn authorize_access_token(
     connection: &Connection,
     token_hash: &str,
-) -> DbResult<Option<String>> {
+) -> DbResult<Option<AuthorizedToken>> {
     connection
         .query_row(
-            "SELECT project_id FROM access_tokens WHERE token_hash = ?1 AND revoked_at IS NULL",
+            "SELECT project_id, role FROM access_tokens WHERE token_hash = ?1 AND revoked_at IS NULL",
             params![token_hash],
-            |row| row.get(0),
+            |row| {
+                Ok(AuthorizedToken {
+                    project_id: row.get(0)?,
+                    role: row.get(1)?,
+                })
+            },
         )
         .optional()
 }
@@ -268,6 +337,7 @@ pub fn touch_access_token_last_seen(
 pub struct AccessTokenSummary {
     pub id: String,
     pub label: String,
+    pub role: String,
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -283,7 +353,7 @@ pub fn list_access_tokens(
     project_id: &str,
 ) -> DbResult<Vec<AccessTokenSummary>> {
     let mut statement = connection.prepare(
-        "SELECT id, label, created_at, last_seen_at, revoked_at FROM access_tokens
+        "SELECT id, label, role, created_at, last_seen_at, revoked_at FROM access_tokens
          WHERE project_id = ?1
          ORDER BY created_at ASC",
     )?;
@@ -291,9 +361,10 @@ pub fn list_access_tokens(
         Ok(AccessTokenSummary {
             id: row.get(0)?,
             label: row.get(1)?,
-            created_at: row.get(2)?,
-            last_seen_at: row.get(3)?,
-            revoked_at: row.get(4)?,
+            role: row.get(2)?,
+            created_at: row.get(3)?,
+            last_seen_at: row.get(4)?,
+            revoked_at: row.get(5)?,
         })
     })?;
 
@@ -525,6 +596,7 @@ mod tests {
             "hash_a",
             "p1",
             "Installation A",
+            "organizer",
             "2026-08-19T10:00:00.000Z",
         )
         .expect("token A should create");
@@ -533,6 +605,7 @@ mod tests {
             "hash_b",
             "p1",
             "Installation B",
+            "organizer",
             "2026-08-19T10:00:01.000Z",
         )
         .expect("token B should create");
@@ -578,6 +651,7 @@ mod tests {
             "hash_a",
             "p1",
             "Installation A",
+            "organizer",
             "2026-08-19T10:00:00.000Z",
         )
         .expect("token A should create");
@@ -586,17 +660,22 @@ mod tests {
             "hash_b",
             "p1",
             "Installation B",
+            "organizer",
             "2026-08-19T10:00:01.000Z",
         )
         .expect("token B should create");
 
         // Both tokens are valid before either is revoked.
         assert_eq!(
-            project_for_access_token(&connection, "hash_a").unwrap(),
+            authorize_access_token(&connection, "hash_a")
+                .unwrap()
+                .map(|token| token.project_id),
             Some("p1".to_string())
         );
         assert_eq!(
-            project_for_access_token(&connection, "hash_b").unwrap(),
+            authorize_access_token(&connection, "hash_b")
+                .unwrap()
+                .map(|token| token.project_id),
             Some("p1".to_string())
         );
 
@@ -616,12 +695,13 @@ mod tests {
         // Installation A's token no longer authenticates; Installation
         // B's is completely untouched -- the whole point of revoking by
         // id instead of rotating the project's one shared secret.
+        assert!(authorize_access_token(&connection, "hash_a")
+            .unwrap()
+            .is_none());
         assert_eq!(
-            project_for_access_token(&connection, "hash_a").unwrap(),
-            None
-        );
-        assert_eq!(
-            project_for_access_token(&connection, "hash_b").unwrap(),
+            authorize_access_token(&connection, "hash_b")
+                .unwrap()
+                .map(|token| token.project_id),
             Some("p1".to_string())
         );
 
@@ -683,8 +763,8 @@ mod tests {
         .expect("project should create");
         connection
             .execute(
-                "INSERT INTO access_tokens (token_hash, project_id, label, created_at)
-                 VALUES ('legacy_hash', 'p1', 'Legacy installation', '2026-08-19T09:00:00.000Z')",
+                "INSERT INTO access_tokens (token_hash, project_id, label, role, created_at)
+                 VALUES ('legacy_hash', 'p1', 'Legacy installation', 'organizer', '2026-08-19T09:00:00.000Z')",
                 [],
             )
             .expect("simulating a pre-migration row should succeed");
@@ -705,6 +785,47 @@ mod tests {
         let found = revoke_access_token(&connection, "p1", &legacy.id, "2026-08-19T14:00:00.000Z")
             .expect("revoking the backfilled id should succeed");
         assert!(found);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn role_rank_orders_viewer_below_organizer_below_owner_and_rejects_unknown_strings() {
+        assert!(role_rank("viewer") < role_rank("organizer"));
+        assert!(role_rank("organizer") < role_rank("owner"));
+        assert_eq!(role_rank("not-a-real-role"), None);
+    }
+
+    #[test]
+    fn access_token_roles_are_backfilled_to_organizer_for_rows_that_predate_the_role_column() {
+        let path = temp_db_path();
+        let connection = open(&path).expect("database should open");
+
+        create_project(
+            &connection,
+            "p1",
+            "Test project",
+            "2026-08-19T10:00:00.000Z",
+        )
+        .expect("project should create");
+        connection
+            .execute(
+                "INSERT INTO access_tokens (token_hash, project_id, label, created_at)
+                 VALUES ('legacy_hash', 'p1', 'Legacy installation', '2026-08-19T09:00:00.000Z')",
+                [],
+            )
+            .expect("simulating a pre-role row should succeed");
+
+        // Re-running the role migration (as happens on every server
+        // restart) must backfill the legacy row to 'organizer' -- exactly
+        // what every access token implicitly was before roles existed --
+        // rather than leaving it with no role at all.
+        add_role_columns(&connection).expect("re-running the role migration should not fail");
+
+        let authorized = authorize_access_token(&connection, "legacy_hash")
+            .expect("lookup should succeed")
+            .expect("legacy token should still authorize");
+        assert_eq!(authorized.role, "organizer");
 
         let _ = std::fs::remove_file(&path);
     }

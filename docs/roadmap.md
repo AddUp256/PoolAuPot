@@ -953,6 +953,93 @@ ever revisited.
       would fail) before its connection naturally drops. Full
       accounts/rights (real per-organizer login, roles beyond "has
       access" vs. "doesn't") remains unbuilt.
+- [x] Roles (`viewer` / `organizer` / `owner`) and project-owner
+      delegation (2026-08-19) — the "roles more granular than has a
+      token vs. not" half of the accounts/rights gap, plus letting a
+      project owner administer their own project without the server's
+      one global admin token.
+
+      **The three roles, and why exactly these three:** `viewer` can
+      only read (pull events, read presence, listen on the SSE stream)
+      — for something like a caster who needs live data but shouldn't
+      be able to correct results. `organizer` additionally can push
+      events and publish the public snapshot — this is *exactly* what
+      every access token implicitly was before roles existed, which is
+      why it's the default (see below). `owner` additionally can mint
+      invitations and list/revoke access tokens for its own project.
+      Three tiers, not a general permissions matrix: this app's actual
+      shape of trust is "can this installation see the data," "can it
+      change the data," and "can it decide who else gets to" — nothing
+      observed in this codebase needed a fourth axis.
+
+      **Why `owner` solves a real structural problem:** before this,
+      *only* the single server-operator admin token could mint
+      invitations or revoke access for any project on the server. A
+      tournament organizer running someone else's shared sync-server
+      had no way to manage their own project's access without asking
+      the operator for every single invitation and revocation. Now an
+      `owner`-role token can call `POST /projects/:id/invitations` and
+      `GET`/`POST /projects/:id/access-tokens...` — the same actions the
+      admin-gated `/admin/projects/:id/...` routes already did, kept
+      unchanged and still fully capable — scoped to just their own
+      project, with no way to reach another project or mint a new one
+      (creating a project stays exclusively an operator decision, since
+      it's the operator who's choosing to host it).
+
+      **Deliberately no escalation limits:** an owner can mint an
+      invitation of *any* role for their project, including further
+      owners, and can revoke another owner's token — even their own,
+      locking every owner out (the admin token can always recover by
+      minting a fresh owner invitation). Trust is transitive within a
+      project once you're an owner, the same way admin trust is
+      transitive to whoever holds that one token — adding "owners can't
+      grant equal-or-higher roles" would be additional bookkeeping for
+      a self-hosted tool where the operator already trusts whoever they
+      handed an owner invitation to.
+
+      **Backward compatible by construction, not by a compatibility
+      shim:** `role` on `CreateInvitationRequest` is optional
+      (`#[serde(default = "default_role")]` → `"organizer"`), so every
+      pre-existing caller — including the README's `curl` examples —
+      keeps minting exactly what it always minted. Existing
+      `access_tokens`/`invitations` rows are backfilled to `'organizer'`
+      the same idempotent-`ALTER TABLE`-then-`UPDATE` way `id` and
+      `revoked_at` were for revocation, so an already-running server
+      upgraded in place doesn't reinterpret anyone's existing access.
+
+      **The one enforcement point stays one enforcement point:**
+      `db::authorize_access_token` (renamed from `project_for_access_token`
+      now that it also returns the role) is still the single function
+      every authenticated route resolves a token through; each route
+      passes its own required minimum role
+      (`require_project_access(headers, state, project_id, "organizer")`,
+      etc.) rather than each handler re-implementing the rank
+      comparison.
+
+      Built: `role` columns + `role_rank`/`VALID_ROLES` in `db.rs`;
+      `mint_invitation`/`fetch_access_tokens`/`do_revoke_access_token`
+      helpers shared between the admin-gated and owner-gated handler
+      pairs in `lib.rs`; three new owner-gated routes
+      (`POST /projects/:id/invitations`,
+      `GET /projects/:id/access-tokens`,
+      `POST /projects/:id/access-tokens/:id/revoke`). 2 new `db.rs`
+      tests (role ranking, role backfill) and 6 new `tests/api.rs`
+      tests (unknown role rejected at mint time; no-`role`-field still
+      defaults to organizer; a viewer can read but not push or publish;
+      an owner manages its own project's invitations and tokens without
+      the admin token while a plain organizer cannot; an owner cannot
+      reach a different project's routes) — 8 lib + 24 api tests
+      passing.
+
+      **Not built yet:** still no real per-organizer *identity* — a
+      role is a property of a token, not a person, so there's no login,
+      no "these three tokens across two projects are all the same
+      human," and nothing to recover a lost invitation code with beyond
+      minting a new one. That would need actual account
+      registration/login, a materially different and larger feature
+      this session deliberately didn't attempt (see the discussion that
+      led here) since it doesn't fit this app's invite-code, no-password
+      model without inventing one from scratch.
 - TLS/reverse-proxy guidance is mentioned in `sync-server/README.md` but
   not automated — the organizer is expected to put a reverse proxy in
   front of it themselves if it's reachable beyond their own LAN.
@@ -970,9 +1057,8 @@ ever revisited.
   Asset links in particular should probably never be projected at all:
   their payload is a local absolute filesystem path, meaningful only on
   the installation that set it.
-- Full accounts/rights beyond per-token revocation (see above): real
-  per-organizer identity/login, and roles more granular than "has a
-  valid access token for this project" vs. not.
+- Real per-organizer identity/login (a role is a property of a token,
+  not a person) — deliberately out of scope; see the entry above.
 
 ### Stage D — Phase 8: public views and templates
 

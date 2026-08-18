@@ -118,6 +118,18 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/projects/{project_id}/join", post(join_project))
         .route(
+            "/projects/{project_id}/invitations",
+            post(create_project_invitation),
+        )
+        .route(
+            "/projects/{project_id}/access-tokens",
+            get(list_project_access_tokens),
+        )
+        .route(
+            "/projects/{project_id}/access-tokens/{token_id}/revoke",
+            post(revoke_project_access_token),
+        )
+        .route(
             "/projects/{project_id}/events",
             post(push_events).get(pull_events),
         )
@@ -178,6 +190,16 @@ async fn create_project(
 #[derive(Deserialize)]
 struct CreateInvitationRequest {
     label: String,
+    /// Optional so every pre-existing caller (including the CLI/curl
+    /// examples in `sync-server/README.md`) keeps working unchanged --
+    /// omitting it mints exactly what every invitation used to grant,
+    /// before roles existed.
+    #[serde(default = "default_role")]
+    role: String,
+}
+
+fn default_role() -> String {
+    "organizer".to_string()
 }
 
 #[derive(Serialize)]
@@ -185,16 +207,27 @@ struct CreateInvitationResponse {
     code: String,
 }
 
-async fn create_invitation(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(project_id): Path<String>,
-    Json(body): Json<CreateInvitationRequest>,
+/// Shared by the admin-gated and owner-gated invitation-minting routes --
+/// the two differ only in *who* is allowed to call this, not in what
+/// minting an invitation does.
+async fn mint_invitation(
+    state: &AppState,
+    project_id: &str,
+    body: &CreateInvitationRequest,
 ) -> Result<Json<CreateInvitationResponse>, (StatusCode, String)> {
-    require_admin(&headers, &state)?;
+    if db::role_rank(&body.role).is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unknown role '{}'; expected one of {:?}",
+                body.role,
+                db::VALID_ROLES
+            ),
+        ));
+    }
 
     let connection = state.db.lock().await;
-    if !db::project_exists(&connection, &project_id).unwrap_or(false) {
+    if !db::project_exists(&connection, project_id).unwrap_or(false) {
         return Err((
             StatusCode::NOT_FOUND,
             format!("project {project_id} not found"),
@@ -207,8 +240,9 @@ async fn create_invitation(
     db::create_invitation(
         &connection,
         &auth::hash_token(&code),
-        &project_id,
+        project_id,
         &body.label,
+        &body.role,
         &timestamp,
     )
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -216,41 +250,85 @@ async fn create_invitation(
     Ok(Json(CreateInvitationResponse { code }))
 }
 
-/// Lists every access token ever issued for a project, including
-/// already-revoked ones -- the admin-facing audit trail for "who currently
-/// has access," not just the active set.
+/// Admin-gated: the server operator can mint an invitation for any
+/// project, of any role -- including the very first `owner` invitation a
+/// project needs, since nothing else can create one.
+async fn create_invitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(body): Json<CreateInvitationRequest>,
+) -> Result<Json<CreateInvitationResponse>, (StatusCode, String)> {
+    require_admin(&headers, &state)?;
+    mint_invitation(&state, &project_id, &body).await
+}
+
+/// Owner-gated: once a project has at least one `owner`-role access
+/// token, that installation can mint further invitations -- of any role,
+/// including more owners -- for its own project, without the server
+/// operator's admin token. This is the actual point of the `owner` role:
+/// delegating project administration without widening who holds
+/// server-wide power over every other project.
+async fn create_project_invitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(body): Json<CreateInvitationRequest>,
+) -> Result<Json<CreateInvitationResponse>, (StatusCode, String)> {
+    require_project_access(&headers, &state, &project_id, "owner").await?;
+    mint_invitation(&state, &project_id, &body).await
+}
+
+/// Shared listing logic for the admin-gated and owner-gated access-token
+/// routes. Lists every token ever issued for a project, including
+/// already-revoked ones -- the audit trail for "who currently has
+/// access," not just the active set.
+async fn fetch_access_tokens(
+    state: &AppState,
+    project_id: &str,
+) -> Result<Json<Vec<db::AccessTokenSummary>>, (StatusCode, String)> {
+    let connection = state.db.lock().await;
+    let tokens = db::list_access_tokens(&connection, project_id)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+
+    Ok(Json(tokens))
+}
+
 async fn list_access_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<Json<Vec<db::AccessTokenSummary>>, (StatusCode, String)> {
     require_admin(&headers, &state)?;
-
-    let connection = state.db.lock().await;
-    let tokens = db::list_access_tokens(&connection, &project_id)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-
-    Ok(Json(tokens))
+    fetch_access_tokens(&state, &project_id).await
 }
 
-/// Revokes one organizer's access token by its `id` (from
-/// `list_access_tokens`, not the token itself, which this server never
-/// exposes once issued) -- the point of this endpoint is that a departed
-/// or compromised organizer's access can be cut off without rotating
-/// every other installation's token, unlike the single admin token. Takes
-/// effect immediately: `db::project_for_access_token`, the one check
-/// every authenticated route goes through, excludes revoked tokens.
-async fn revoke_access_token(
+async fn list_project_access_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((project_id, token_id)): Path<(String, String)>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    require_admin(&headers, &state)?;
+    Path(project_id): Path<String>,
+) -> Result<Json<Vec<db::AccessTokenSummary>>, (StatusCode, String)> {
+    require_project_access(&headers, &state, &project_id, "owner").await?;
+    fetch_access_tokens(&state, &project_id).await
+}
 
+/// Shared revocation logic for the admin-gated and owner-gated revoke
+/// routes. Revokes one access token by its `id` (from
+/// `list_access_tokens`/`fetch_access_tokens`, not the token itself,
+/// which this server never exposes once issued) -- the point of this
+/// endpoint is that a departed or compromised organizer's access can be
+/// cut off without rotating every other installation's token. Takes
+/// effect immediately: `db::authorize_access_token`, the one check every
+/// authenticated route goes through, excludes revoked tokens.
+async fn do_revoke_access_token(
+    state: &AppState,
+    project_id: &str,
+    token_id: &str,
+) -> Result<StatusCode, (StatusCode, String)> {
     let connection = state.db.lock().await;
     let timestamp = db::current_timestamp(&connection)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let found = db::revoke_access_token(&connection, &project_id, &token_id, &timestamp)
+    let found = db::revoke_access_token(&connection, project_id, token_id, &timestamp)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
     if !found {
@@ -261,6 +339,29 @@ async fn revoke_access_token(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_access_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, token_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_admin(&headers, &state)?;
+    do_revoke_access_token(&state, &project_id, &token_id).await
+}
+
+/// Owner-gated: a project owner can revoke another token for their own
+/// project -- including another owner's, or even their own (there is no
+/// protection against an owner locking every owner out of a project; the
+/// server operator's admin token can always mint a fresh owner invitation
+/// to recover, see `create_invitation`).
+async fn revoke_project_access_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, token_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_project_access(&headers, &state, &project_id, "owner").await?;
+    do_revoke_access_token(&state, &project_id, &token_id).await
 }
 
 #[derive(Deserialize)]
@@ -312,6 +413,7 @@ async fn join_project(
         &auth::hash_token(&access_token),
         &project_id,
         &body.label,
+        &invitation.role,
         &timestamp,
     )
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -338,7 +440,7 @@ async fn push_events(
     Path(project_id): Path<String>,
     Json(body): Json<PushEventsRequest>,
 ) -> Result<Json<PushEventsResponse>, (StatusCode, String)> {
-    require_project_access(&headers, &state, &project_id).await?;
+    require_project_access(&headers, &state, &project_id, "organizer").await?;
 
     let connection = state.db.lock().await;
     let timestamp = db::current_timestamp(&connection)
@@ -383,7 +485,7 @@ async fn stream_events(
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
-    require_project_access(&headers, &state, &project_id).await?;
+    require_project_access(&headers, &state, &project_id, "viewer").await?;
 
     let receiver = project_event_sender(&state, &project_id).subscribe();
     let stream = BroadcastStream::new(receiver).filter_map(|notification| {
@@ -410,7 +512,7 @@ async fn pull_events(
     Path(project_id): Path<String>,
     Query(query): Query<PullEventsQuery>,
 ) -> Result<Json<Vec<db::RelayedEvent>>, (StatusCode, String)> {
-    require_project_access(&headers, &state, &project_id).await?;
+    require_project_access(&headers, &state, &project_id, "viewer").await?;
 
     let connection = state.db.lock().await;
     let events = db::events_since(&connection, &project_id, query.since.as_deref(), 500)
@@ -429,7 +531,7 @@ async fn send_presence_heartbeat(
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let token_hash = authorized_access_token_hash(&headers, &state, &project_id).await?;
+    let token_hash = authorized_access_token_hash(&headers, &state, &project_id, "viewer").await?;
 
     let connection = state.db.lock().await;
     let timestamp = db::current_timestamp(&connection)
@@ -449,7 +551,7 @@ async fn get_presence(
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<Json<Vec<db::PresenceEntry>>, (StatusCode, String)> {
-    require_project_access(&headers, &state, &project_id).await?;
+    require_project_access(&headers, &state, &project_id, "viewer").await?;
 
     let connection = state.db.lock().await;
     let entries = db::list_presence(&connection, &project_id)
@@ -472,7 +574,7 @@ async fn publish_public_snapshot(
     Path(project_id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_project_access(&headers, &state, &project_id).await?;
+    require_project_access(&headers, &state, &project_id, "organizer").await?;
 
     let connection = state.db.lock().await;
     let timestamp = db::current_timestamp(&connection)
@@ -623,25 +725,39 @@ fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<(), (StatusCod
 
 /// Returns the presented token's hash on success, so callers that also
 /// need to look up or update that token's own row (like the presence
-/// heartbeat) don't have to re-derive it.
+/// heartbeat) don't have to re-derive it. `minimum_role` is one of
+/// `db::VALID_ROLES` -- every call site in this file passes a literal, so
+/// the `expect` on an invalid one is a programming error, not something a
+/// caller of this server can trigger.
 async fn authorized_access_token_hash(
     headers: &HeaderMap,
     state: &AppState,
     project_id: &str,
+    minimum_role: &str,
 ) -> Result<String, (StatusCode, String)> {
     let token = bearer_token(headers)
         .ok_or((StatusCode::UNAUTHORIZED, "missing bearer token".to_string()))?;
     let token_hash = auth::hash_token(token);
 
     let connection = state.db.lock().await;
-    let scoped_project = db::project_for_access_token(&connection, &token_hash)
+    let authorized = db::authorize_access_token(&connection, &token_hash)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         .ok_or((StatusCode::UNAUTHORIZED, "invalid access token".to_string()))?;
 
-    if scoped_project != project_id {
+    if authorized.project_id != project_id {
         return Err((
             StatusCode::FORBIDDEN,
             "token is not authorized for this project".to_string(),
+        ));
+    }
+
+    let required_rank =
+        db::role_rank(minimum_role).expect("minimum_role literals in this file are always valid");
+    let granted_rank = db::role_rank(&authorized.role).unwrap_or(0);
+    if granted_rank < required_rank {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("this action requires the '{minimum_role}' role or higher"),
         ));
     }
 
@@ -652,7 +768,8 @@ async fn require_project_access(
     headers: &HeaderMap,
     state: &AppState,
     project_id: &str,
+    minimum_role: &str,
 ) -> Result<(), (StatusCode, String)> {
-    authorized_access_token_hash(headers, state, project_id).await?;
+    authorized_access_token_hash(headers, state, project_id, minimum_role).await?;
     Ok(())
 }
