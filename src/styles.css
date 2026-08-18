@@ -12,7 +12,7 @@
   --ink: #1d2430;
   --teal: #0f766e;
   --blue: #2563eb;
-  --amber: #b7791f;
+  --amber: #946015;
   --red: #b42318;
   --green: #177245;
   --shadow: 0 14px 36px rgba(29, 36, 48, 0.08);
@@ -45,7 +45,9 @@ button {
 
 button:focus-visible,
 a:focus-visible,
-input:focus-visible {
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
   outline: 3px solid rgba(37, 99, 235, 0.35);
   outline-offset: 2px;
 }

@@ -491,10 +491,40 @@ delete for it archives rather than removing the row).
 
 ### Stage E — Phase 9: hardening and beta
 
-- [ ] Accessibility review (keyboard nav, contrast, reduced motion) — ties
-      back to the Stage A test-coverage item. `jest-axe` (Stage A) cannot
-      evaluate real keyboard-trap behavior or color contrast, so this still
-      needs a manual browser pass per `docs/testing.md`.
+- [x] Accessibility review (keyboard nav, contrast, reduced motion) —
+      manual browser pass (2026-08-18), since `jest-axe` (Stage A) cannot
+      evaluate real keyboard-trap behavior or color contrast:
+      - **Reduced motion:** already correct — a global
+        `@media (prefers-reduced-motion: reduce)` block in `src/styles.css`
+        collapses all transition/animation durations to near-zero.
+      - **Keyboard navigation:** verified via real `Tab` key presses (not
+        simulated `.focus()` calls, which don't reliably trigger
+        `:focus-visible` the way actual keyboard input does) — sequential
+        focus through the sidebar nav and into form controls, no traps.
+        The app has no modal/dialog surfaces, so there's no focus-trap
+        concern to design for.
+      - **Focus indicator gap, fixed:** the `:focus-visible` outline rule
+        only listed `button`, `a`, `input` — `select` and `textarea` fell
+        back to the browser default outline. Added them to the rule
+        (`src/styles.css`), confirmed via the live stylesheet that the
+        selector now matches and via a real `Tab`-driven focus that the
+        outline actually renders.
+      - **Color contrast, real WCAG AA failure found and fixed:** `--amber`
+        (`#b7791f`) is used as text color in 13 places (status badges,
+        warning notes, `<strong>` emphasis), most at ~12.5px/800-weight or
+        16px/700-weight — neither qualifies for the WCAG large-text 3:1
+        exception (needs ≥18.66px bold or ≥24px), so the 4.5:1 threshold
+        applies. Measured via actual `getComputedStyle` contrast
+        calculations against each class's real resolved background (not
+        guessed from CSS source order): badges on `#fff4d6` scored
+        3.32:1, `<strong>` text on the page background scored 3.94:1 —
+        both fail. Darkened `--amber` to `#946015` (same hue family, one
+        CSS variable, no callers changed): re-measured at 4.86:1 for
+        badges and 5.1–5.2:1 for `<strong>` text, comfortably clearing
+        4.5:1 everywhere the variable is used. `--muted`, `--teal`,
+        `--blue`, `--red`, `--green` all already clear 4.5:1 against every
+        background they pair with; `--line` is border-only, not text, so
+        its low ratio is expected and not a finding.
 - [x] Security review pass over the Stage B/C network and auth surfaces
       (2026-08-18): reviewed `oauth.rs` (PKCE correctness, no embedded
       secret), `secrets.rs` (namespace allow-list, no secret logging),
