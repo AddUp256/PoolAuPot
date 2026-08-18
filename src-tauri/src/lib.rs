@@ -502,8 +502,7 @@ struct PushLocalEventsSummary {
 }
 
 /// Pushes every not-yet-synced local domain event to the configured sync
-/// server. One-way (local -> server) only for now; nothing pulls events
-/// back down or applies them to local state yet.
+/// server. See `pull_remote_events` below for the other direction.
 #[tauri::command]
 async fn push_local_events(
     app: tauri::AppHandle,

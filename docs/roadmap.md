@@ -492,13 +492,30 @@ delete for it archives rather than removing the row).
 ### Stage E — Phase 9: hardening and beta
 
 - [ ] Accessibility review (keyboard nav, contrast, reduced motion) — ties
-      back to the Stage A test-coverage item.
-- [ ] Security review pass once Stage B/C introduce real network and auth
-      surfaces (current audit only covered the local-only Phase 0-4 surface).
+      back to the Stage A test-coverage item. `jest-axe` (Stage A) cannot
+      evaluate real keyboard-trap behavior or color contrast, so this still
+      needs a manual browser pass per `docs/testing.md`.
+- [x] Security review pass over the Stage B/C network and auth surfaces
+      (2026-08-18): reviewed `oauth.rs` (PKCE correctness, no embedded
+      secret), `secrets.rs` (namespace allow-list, no secret logging),
+      `sync.rs`/`lib.rs`'s sync commands (no TLS-bypass, CSP already
+      scopes the webview's own `connect-src` so it cannot reach the sync
+      server directly — only the Rust layer does), and all of
+      `sync-server/` (parameterized SQL throughout, no injection surface).
+      **One real finding, fixed:** `require_admin` in
+      `sync-server/src/lib.rs` compared the admin bearer token with plain
+      `==`, unlike the invitation/access-token paths which already
+      compared SHA-256 hashes — a non-constant-time string comparison
+      that could in principle leak the token via a timing side channel.
+      Fixed to hash both sides before comparing, matching the existing
+      pattern (see `docs/security.md` → Sync). No other findings from
+      this pass; the previous Stage A audit already covered the
+      local-only Phase 0-4 surface.
 - [ ] Diagnostics bundle implementation matching the redaction rules already
       specified in `docs/security.md` (version, platform, non-sensitive
       integration state; tokens/paths redacted by default).
-- [ ] Load tests for chat bursts and large leaderboards.
+- [x] Load tests for chat bursts and large leaderboards — done in Stage A
+      (`src/domain/load.test.ts`); this line is a duplicate of that item.
 - [ ] Signed release pipeline: Windows Authenticode certificate, Apple
       Developer ID + notarization, Linux packaging targets (deb/AppImage/rpm)
       via `tauri-action` or equivalent, with CI matrixed across

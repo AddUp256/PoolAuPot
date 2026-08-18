@@ -278,9 +278,19 @@ async fn pull_events(
     Ok(Json(events))
 }
 
+/// Compares the presented token against the admin token by hash rather
+/// than `==` on the raw secret. A direct string comparison short-circuits
+/// on the first differing byte, which leaks a timing side channel an
+/// attacker could in principle use to guess the token byte by byte;
+/// hashing first defeats that (finding a token whose hash matches a
+/// target byte sequence incrementally is infeasible thanks to SHA-256's
+/// avalanche property), matching the same reasoning already applied to
+/// invitation codes and access tokens elsewhere in this file.
 fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<(), (StatusCode, String)> {
     match bearer_token(headers) {
-        Some(token) if token == state.admin_token.as_ref() => Ok(()),
+        Some(token) if auth::hash_token(token) == auth::hash_token(state.admin_token.as_ref()) => {
+            Ok(())
+        }
         _ => Err((
             StatusCode::UNAUTHORIZED,
             "missing or invalid admin token".to_string(),

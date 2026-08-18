@@ -103,3 +103,17 @@ CSV and project imports must validate:
 ## Sync
 
 Sync should transfer events and conflict metadata, not raw local secrets. Conflict resolution decisions are themselves auditable events.
+
+`sync-server/` (see `docs/roadmap.md` Stage C) never stores an admin
+token, invitation code, or access token in plaintext — only a SHA-256
+hash (`sync-server/src/auth.rs::hash_token`), with the plaintext
+returned to the caller exactly once. All three token checks
+(`require_admin`, invitation redemption, `require_project_access`)
+compare hashes rather than raw secrets, specifically so a non-constant-
+time `==` comparison — which short-circuits on the first differing byte
+— cannot leak a timing side channel about the secret itself: finding a
+token whose hash matches a target byte sequence incrementally is
+infeasible thanks to SHA-256's avalanche property. (`require_admin`
+originally compared the raw admin token directly rather than its hash;
+fixed during a 2026-08-18 security pass over the Stage B/C network and
+auth surfaces.)
