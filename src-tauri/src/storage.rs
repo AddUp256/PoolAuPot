@@ -1094,6 +1094,119 @@ pub fn list_projects(path: &Path) -> StorageResult<Vec<ProjectSummary>> {
     Ok(projects)
 }
 
+const VALID_SYNC_MODES: &[&str] = &["manual", "automatic", "realtime"];
+
+/// `sync_mode` is a per-project column, but its *effect* is purely local:
+/// each installation reads its own copy of this value and decides for
+/// itself whether to run push/pull on a timer — see
+/// `src/App.tsx`'s `SyncPanel`, which is where that timer actually lives
+/// (this module only stores the preference). It is deliberately not
+/// synced between installations the way `configuration.changed` is: two
+/// organizers co-running a project may reasonably want different sync
+/// cadences on their own machines, and there is no projector for
+/// `sync_mode.changed` in `apply_event_projection` for exactly that
+/// reason.
+pub fn get_project_sync_mode(path: &Path, project_id: &str) -> StorageResult<String> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    Ok(connection.query_row(
+        "SELECT sync_mode FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSyncModeSummary {
+    pub status: String,
+    pub sync_mode: String,
+    pub event_id: Option<String>,
+}
+
+/// `"manual"` (the default): sync only happens when the organizer clicks
+/// Pousser/Récupérer. `"automatic"`: a periodic background push+pull
+/// while the app is open (see `SyncPanel`'s interval, roughly once a
+/// minute). `"realtime"`: the same push+pull loop on a much shorter
+/// interval (roughly every few seconds) — an honest name for "poll
+/// frequently," not a claim of server-pushed notifications; true
+/// push-based real-time would need the sync server to support a
+/// persistent connection (SSE/WebSocket), which it doesn't yet — see
+/// `docs/roadmap.md` Stage C.
+pub fn update_project_sync_mode(
+    path: &Path,
+    project_id: &str,
+    sync_mode: &str,
+) -> StorageResult<UpdateSyncModeSummary> {
+    if !VALID_SYNC_MODES.contains(&sync_mode) {
+        return Err(StorageError::InvalidInput(format!(
+            "unknown sync mode '{sync_mode}', expected one of {VALID_SYNC_MODES:?}"
+        )));
+    }
+
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let current_mode: String = connection.query_row(
+        "SELECT sync_mode FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+
+    if current_mode == sync_mode {
+        return Ok(UpdateSyncModeSummary {
+            status: "unchanged".to_string(),
+            sync_mode: current_mode,
+            event_id: None,
+        });
+    }
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+
+    transaction.execute(
+        "UPDATE projects SET sync_mode = ?1, updated_at = ?2 WHERE id = ?3",
+        params![sync_mode, now, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'sync_mode.changed', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "previousMode": current_mode,
+                "nextMode": sync_mode
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(UpdateSyncModeSummary {
+        status: "updated".to_string(),
+        sync_mode: sync_mode.to_string(),
+        event_id: Some(event_id),
+    })
+}
+
 pub fn list_project_participants(
     path: &Path,
     project_id: &str,
@@ -9003,6 +9116,69 @@ mod tests {
         assert!(!settings.case_sensitive);
         assert!(settings.trim_whitespace);
         assert!(settings.ignored_separators.is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_sync_mode_defaults_to_manual() {
+        let path = test_database_path("project_sync_mode_defaults");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let mode = get_project_sync_mode(&path, "project_poolaupot").expect("mode should read");
+
+        assert_eq!(mode, "manual");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn update_project_sync_mode_changes_the_mode_and_is_audited() {
+        let path = test_database_path("update_project_sync_mode_changes");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let health_before = database_health(&path).expect("health should pass");
+
+        let updated = update_project_sync_mode(&path, "project_poolaupot", "automatic")
+            .expect("sync mode update should pass");
+        assert_eq!(updated.status, "updated");
+        assert_eq!(updated.sync_mode, "automatic");
+        assert!(updated.event_id.is_some());
+
+        let mode = get_project_sync_mode(&path, "project_poolaupot").expect("mode should read");
+        assert_eq!(mode, "automatic");
+
+        let health_after = database_health(&path).expect("health should pass");
+        assert_eq!(health_after.event_count, health_before.event_count + 1);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn update_project_sync_mode_is_a_no_op_when_already_set() {
+        let path = test_database_path("update_project_sync_mode_unchanged");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        // Already "manual" from the seed -- setting it again should not
+        // record a spurious audit event.
+        let updated = update_project_sync_mode(&path, "project_poolaupot", "manual")
+            .expect("sync mode update should pass");
+
+        assert_eq!(updated.status, "unchanged");
+        assert!(updated.event_id.is_none());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn update_project_sync_mode_rejects_an_unknown_mode() {
+        let path = test_database_path("update_project_sync_mode_rejects_unknown");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = update_project_sync_mode(&path, "project_poolaupot", "turbo")
+            .expect_err("an unknown sync mode should be rejected");
+
+        assert!(matches!(error, StorageError::InvalidInput(_)));
 
         cleanup_database_files(&path);
     }

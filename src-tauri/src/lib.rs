@@ -42,6 +42,27 @@ fn list_projects(app: tauri::AppHandle) -> Result<Vec<storage::ProjectSummary>, 
 }
 
 #[tauri::command]
+fn get_project_sync_mode(app: tauri::AppHandle, project_id: String) -> Result<String, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::get_project_sync_mode(&path, &project_id).map_err(|error| error.to_string())
+}
+
+/// `sync_mode` controls whether `SyncPanel` (frontend) runs push/pull on a
+/// timer and how often — see `storage::update_project_sync_mode` for what
+/// each mode actually means, including the honest caveat that `"realtime"`
+/// here means frequent polling, not server-pushed notifications.
+#[tauri::command]
+fn update_project_sync_mode(
+    app: tauri::AppHandle,
+    project_id: String,
+    sync_mode: String,
+) -> Result<storage::UpdateSyncModeSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::update_project_sync_mode(&path, &project_id, &sync_mode)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn list_project_participants(
     app: tauri::AppHandle,
     project_id: String,
@@ -831,6 +852,8 @@ pub fn run() {
             database_health,
             seed_sample_project,
             list_projects,
+            get_project_sync_mode,
+            update_project_sync_mode,
             list_project_participants,
             list_project_queue_entries,
             list_project_matches,

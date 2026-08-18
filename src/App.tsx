@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -136,6 +136,8 @@ import {
   importLocalExport,
   isTauriRuntime,
   joinSyncServer,
+  getProjectSyncMode,
+  updateProjectSyncMode,
   listIdentityLinkRequests,
   listLocalExports,
   listLocalOfficialDrawAuditExports,
@@ -200,6 +202,7 @@ import {
   type PublicSnapshot,
   type PullRemoteEventsSummary,
   type SyncConflictSummary,
+  type SyncMode,
   type PushLocalEventsSummary,
   type ReadOfficialDrawAuditExportSummary,
   type SecretNamespace,
@@ -2895,6 +2898,8 @@ export function SyncPanel() {
   const [joinError, setJoinError] = useState<string | null>(null);
   const [pushState, setPushState] = useState<SyncPushState>({ status: "idle" });
   const [pullState, setPullState] = useState<SyncPullState>({ status: "idle" });
+  const [syncMode, setSyncMode] = useState<SyncMode>("manual");
+  const [syncModeError, setSyncModeError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -2904,9 +2909,15 @@ export function SyncPanel() {
     let cancelled = false;
 
     async function loadConfiguredState() {
-      const baseUrl = await readIntegrationSecret("sync", "baseUrl");
+      const [baseUrl, mode] = await Promise.all([
+        readIntegrationSecret("sync", "baseUrl"),
+        getProjectSyncMode(SYNC_PROJECT_ID)
+      ]);
       if (!cancelled) {
         setConfigured(baseUrl !== null);
+        if (mode) {
+          setSyncMode(mode);
+        }
         setLoaded(true);
       }
     }
@@ -2941,7 +2952,7 @@ export function SyncPanel() {
     setPushState({ status: "idle" });
   }
 
-  async function handlePush() {
+  const handlePush = useCallback(async () => {
     setPushState({ status: "pushing" });
 
     try {
@@ -2957,9 +2968,9 @@ export function SyncPanel() {
         message: error instanceof Error ? error.message : String(error)
       });
     }
-  }
+  }, []);
 
-  async function handlePull() {
+  const handlePull = useCallback(async () => {
     setPullState({ status: "pulling" });
 
     try {
@@ -2975,7 +2986,49 @@ export function SyncPanel() {
         message: error instanceof Error ? error.message : String(error)
       });
     }
+  }, []);
+
+  async function handleSyncModeChange(nextMode: SyncMode) {
+    const previousMode = syncMode;
+    setSyncMode(nextMode);
+    setSyncModeError(null);
+
+    try {
+      const result = await updateProjectSyncMode(SYNC_PROJECT_ID, nextMode);
+      if (result) {
+        setSyncMode(result.syncMode);
+      } else {
+        setSyncMode(previousMode);
+        setSyncModeError("Indisponible en prévisualisation web.");
+      }
+    } catch (error) {
+      setSyncMode(previousMode);
+      setSyncModeError(error instanceof Error ? error.message : String(error));
+    }
   }
+
+  // "automatic"/"realtime" run push then pull on a timer while this panel
+  // is mounted (in practice, for as long as a project is open, since the
+  // Setup Assistant is never unmounted) -- see getProjectSyncMode's doc
+  // comment in localPersistence.ts for what "realtime" actually means
+  // here (frequent polling, not server-pushed notifications).
+  useEffect(() => {
+    if (!isTauriRuntime() || !configured || syncMode === "manual") {
+      return;
+    }
+
+    const intervalMs = syncMode === "realtime" ? 5_000 : 60_000;
+    const intervalId = window.setInterval(() => {
+      void (async () => {
+        await handlePush();
+        await handlePull();
+      })();
+    }, intervalMs);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [configured, syncMode, handlePush, handlePull]);
 
   return (
     <div className="integration-credentials" aria-label="Synchronisation multi-organisateurs">
@@ -3010,6 +3063,19 @@ export function SyncPanel() {
             <button type="button" className="compact-command" onClick={() => void handleDisconnect()}>
               Se déconnecter
             </button>
+            <div className="credential-field">
+              <label htmlFor="sync-mode">Mode de synchronisation</label>
+              <select
+                id="sync-mode"
+                value={syncMode}
+                onChange={(event) => void handleSyncModeChange(event.target.value as SyncMode)}
+              >
+                <option value="manual">Manuel</option>
+                <option value="automatic">Automatique (~1 min)</option>
+                <option value="realtime">Temps réel (~5 s)</option>
+              </select>
+            </div>
+            {syncModeError ? <small className="credential-test-error">{syncModeError}</small> : null}
             <button
               type="button"
               className="compact-command primary-soft"

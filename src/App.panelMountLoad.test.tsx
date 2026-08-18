@@ -29,6 +29,7 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
       if (namespace === "sync" && key === "baseUrl") return "http://sync.example:8787";
       return null;
     }),
+    getProjectSyncMode: vi.fn().mockResolvedValue("automatic"),
     getProjectAssetLinks: vi.fn().mockResolvedValue({
       projectId: "project_poolaupot",
       links: [
@@ -114,6 +115,14 @@ describe("SyncPanel mount load", () => {
     });
 
     expect(queryByLabelText("URL du serveur")).toBeNull();
+  });
+
+  it("pre-selects the project's already-saved sync mode instead of defaulting to manual", async () => {
+    const { getByLabelText } = render(<SyncPanel />);
+
+    await waitFor(() => {
+      expect(getByLabelText("Mode de synchronisation")).toHaveValue("automatic");
+    });
   });
 });
 

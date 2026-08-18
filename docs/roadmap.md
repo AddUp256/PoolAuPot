@@ -649,6 +649,67 @@ ever revisited.
       indicator elsewhere in the app surfacing "you have N pending
       conflicts" outside this one panel.
 
+- [x] Manual/automatic/real-time sync *modes* as distinct client
+      behaviors (2026-08-19).
+
+      **Where the mode lives:** `projects.sync_mode` already existed as a
+      schema column (seeded to `'manual'`, exposed on `ProjectSummary`
+      since before this session) but had no setter and no effect —
+      `list_projects` returned it, nothing ever changed it or acted on
+      it. `storage::update_project_sync_mode` (validates one of
+      `manual`/`automatic`/`realtime`, no-ops without an audit event if
+      unchanged, records `sync_mode.changed` when it does change) fills
+      that gap.
+
+      **Where the behavior lives, and why:** the sync server stays fully
+      mode-agnostic — it only ever relays a push or answers a pull when
+      asked, exactly as before. All three modes are a *client-side*
+      question of when to ask, not a server capability, so the interval
+      logic lives entirely in `SyncPanel` (`src/App.tsx`): `"manual"`
+      does nothing extra (the existing Pousser/Récupérer buttons only);
+      `"automatic"` runs `handlePush` → `handlePull` on a ~60s
+      `setInterval` while the panel is mounted; `"realtime"` runs the
+      same loop on a ~5s interval. Because this app renders its whole
+      dashboard on one continuous page rather than routing between
+      screens, `SyncPanel` is mounted for the entire time a project is
+      open, so in practice this behaves as continuous background sync
+      while the app window is open — without needing a Rust-side
+      background task, which would have meant new lifecycle-management
+      code (start/stop/restart on mode change) with no existing
+      precedent in this codebase to build on.
+
+      **Named honestly, not oversold:** `"realtime"` here means
+      *frequent polling*, not server-pushed notifications. True
+      push-based real-time would need the sync server to hold a
+      persistent connection (SSE or WebSocket) and notify clients the
+      moment new events land — a genuinely different, larger feature
+      (see "Not built yet" below) — not just a shorter polling interval.
+      Calling this mode `"realtime"` while documenting exactly what it
+      is under the hood was a deliberate choice over inventing a fourth,
+      less recognizable mode name.
+
+      **Also deliberately excluded:** `sync_mode` is *not* synced between
+      installations — no projector exists for `sync_mode.changed` in
+      `apply_event_projection`. Two organizers co-running a project may
+      reasonably want different sync cadences on their own machines; it
+      is stored per-project only because that is where the pre-existing
+      schema column already was, but its effect is entirely
+      per-installation.
+
+      `handlePush`/`handlePull` were refactored to `useCallback` (empty
+      deps — they only close over `SYNC_PROJECT_ID` and stable setState
+      setters) specifically so the new interval `useEffect` could
+      include them in its dependency array correctly, rather than
+      either disabling `react-hooks/exhaustive-deps` or duplicating the
+      push/pull logic inline.
+
+      4 new `storage.rs` tests (defaults to manual, update is audited,
+      no-op-when-unchanged records no event, unknown mode rejected) plus
+      2 new Vitest tests for `SyncPanel` (existing "shows Connecté"
+      case, plus a new one asserting the mode `<select>` pre-selects the
+      project's already-saved mode on mount rather than defaulting to
+      "manual").
+
 **Not built yet — this is still a large remaining item:**
 - Projectors for the remaining event types (automation rules,
   game-name normalization settings, asset links) — the dispatch point
@@ -662,9 +723,13 @@ ever revisited.
   Asset links in particular should probably never be projected at all:
   their payload is a local absolute filesystem path, meaningful only on
   the installation that set it.
-- Manual/automatic/real-time sync *modes* as distinct client behaviors
-  (the server itself is mode-agnostic — it just relays a push or answers a
-  pull whenever asked). Only a manual "push now" button exists.
+- True push-based real-time sync (server-initiated notification —
+  SSE or WebSocket — the moment new events land, rather than any client
+  polling interval, however short). Would need `sync-server` to hold a
+  persistent per-project connection and broadcast on push, plus a
+  client-side listener that triggers a pull instead of running one on a
+  timer. Deliberately not attempted alongside the mode-switching work
+  above — it's a materially larger, separate feature.
 - Presence/liveness signaling between installations.
 - Accounts/rights beyond the current single-admin-token-per-server,
   single-role-per-invitation model (e.g. per-organizer identity, revoking

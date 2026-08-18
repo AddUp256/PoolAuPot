@@ -1057,6 +1057,43 @@ export async function joinSyncServer(
   await invoke("join_sync_server", { projectId, baseUrl, inviteCode, label });
 }
 
+export type SyncMode = "manual" | "automatic" | "realtime";
+
+/**
+ * `"manual"` (the default): sync only happens when the organizer clicks
+ * Pousser/Récupérer. `"automatic"`/`"realtime"`: `SyncPanel` runs a
+ * periodic push+pull loop while the app is open, at a slower or faster
+ * cadence respectively. `"realtime"` is an honest name for "poll
+ * frequently" here, not a claim of server-pushed notifications — see
+ * `docs/roadmap.md` Stage C. This setting is per-installation in effect
+ * even though it's stored per-project: it is never synced to or from
+ * other installations.
+ */
+export async function getProjectSyncMode(projectId: string): Promise<SyncMode | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<SyncMode>("get_project_sync_mode", { projectId });
+}
+
+export interface UpdateSyncModeSummary {
+  status: "updated" | "unchanged";
+  syncMode: SyncMode;
+  eventId: string | null;
+}
+
+export async function updateProjectSyncMode(
+  projectId: string,
+  syncMode: SyncMode
+): Promise<UpdateSyncModeSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<UpdateSyncModeSummary>("update_project_sync_mode", { projectId, syncMode });
+}
+
 /**
  * Pushes every not-yet-synced local domain event for a project to the
  * configured sync server. One-way (local -> server) only — nothing pulls
