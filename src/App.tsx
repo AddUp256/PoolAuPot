@@ -15,9 +15,11 @@ import {
   Image as ImageIcon,
   KeyRound,
   Link2,
+  LogIn,
   MessageSquare,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Save,
   Settings,
@@ -548,7 +550,24 @@ export function App() {
     checkingPersistenceHealth
   );
   const [seedSummary, setSeedSummary] = useState<SeedSummary | null>(null);
+  // Shown before any project is opened -- see ProjectHub. Defaults to true
+  // so a fresh launch always gates on the Hub first, regardless of
+  // whether local projects already exist (per docs/ux-corrective-roadmap.md
+  // UX-R2: "au lancement, afficher un Project Hub").
+  const [hubVisible, setHubVisible] = useState(true);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  // Set by ProjectHub's "Rejoindre un projet" action -- there's no
+  // routing, so dismissing the Hub and scrolling to the existing Sync
+  // section (reusing SyncPanel as-is, see docs/ux-corrective-roadmap.md
+  // UX-R2) is how joining a shared project is reached today.
+  const [pendingScrollTarget, setPendingScrollTarget] = useState<string | null>(null);
   const [localProjects, setLocalProjects] = useState<ProjectSummary[]>([]);
+  // The project every operational panel below reads from. Falls back to
+  // the first local project when nothing has been explicitly opened from
+  // the Hub yet (e.g. right after a fresh seed, before its id round-trips
+  // back through activeProjectId) -- matches this app's pre-Hub behavior
+  // of always operating on whichever project came back first.
+  const activeProject = localProjects.find((project) => project.id === activeProjectId) ?? localProjects[0];
   const [localExports, setLocalExports] = useState<LocalExportSummary[]>([]);
   const [localAuditExports, setLocalAuditExports] = useState<LocalExportSummary[]>([]);
   const [localParticipants, setLocalParticipants] = useState<LocalParticipantSummary[]>([]);
@@ -856,13 +875,37 @@ export function App() {
     void refreshPersistenceHealth();
   }, []);
 
-  async function refreshPersistenceHealth() {
+  useEffect(() => {
+    if (!pendingScrollTarget || hubVisible) {
+      return;
+    }
+
+    const element = document.getElementById(pendingScrollTarget);
+    // jsdom (used by the Vitest suite) doesn't implement scrollIntoView --
+    // caught by a real test run, not assumed. Guarding it is also just
+    // more correct regardless of environment: don't let a missing DOM API
+    // throw out of a passive effect.
+    if (typeof element?.scrollIntoView === "function") {
+      element.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    setPendingScrollTarget(null);
+  }, [pendingScrollTarget, hubVisible]);
+
+  // `preferredProjectId` lets a caller that just opened, created, or
+  // imported a specific project (see ProjectHub) load data for *that*
+  // project rather than whichever one happens to sort first -- falling
+  // back to the first project preserves the exact behavior every
+  // existing call site (including the mount effect below) already relied
+  // on before project selection existed.
+  async function refreshPersistenceHealth(preferredProjectId?: string | null) {
     const [health, projects, exports, auditExports] = await Promise.all([
       readDatabaseHealth(),
       listLocalProjects(),
       listLocalExports(),
       listLocalOfficialDrawAuditExports()
     ]);
+    const targetProject =
+      projects.find((project) => project.id === preferredProjectId) ?? projects[0];
     let projectParticipants: LocalParticipantSummary[] = [];
     let projectQueueEntries: LocalQueueEntrySummary[] = [];
     let projectMatches: MatchSummary[] = [];
@@ -872,7 +915,7 @@ export function App() {
     let projectLeaderboardSettings: LeaderboardSettings | null = defaultLeaderboardSettings;
     let projectAutomationRulesSummary: ProjectAutomationRulesSummary | null = null;
 
-    if (projects[0]) {
+    if (targetProject) {
       [
         projectParticipants,
         projectQueueEntries,
@@ -883,15 +926,16 @@ export function App() {
         projectOfficialDrawAudits,
         projectAutomationRulesSummary
       ] = await Promise.all([
-        listProjectParticipants(projects[0].id),
-        listProjectQueueEntries(projects[0].id),
-        listProjectMatches(projects[0].id),
-        listIdentityLinkRequests(projects[0].id),
-        getProjectNormalizationSettings(projects[0].id),
-        getProjectLeaderboardSettings(projects[0].id),
-        listOfficialDrawAudits(projects[0].id, 8),
-        getProjectAutomationRules(projects[0].id)
+        listProjectParticipants(targetProject.id),
+        listProjectQueueEntries(targetProject.id),
+        listProjectMatches(targetProject.id),
+        listIdentityLinkRequests(targetProject.id),
+        getProjectNormalizationSettings(targetProject.id),
+        getProjectLeaderboardSettings(targetProject.id),
+        listOfficialDrawAudits(targetProject.id, 8),
+        getProjectAutomationRules(targetProject.id)
       ]);
+      setActiveProjectId(targetProject.id);
     }
 
     setPersistenceHealth(health);
@@ -927,21 +971,22 @@ export function App() {
   async function handleSeedLocalProject() {
     const summary = await seedLocalSampleProject();
     setSeedSummary(summary);
-    await refreshPersistenceHealth();
+    await refreshPersistenceHealth(summary?.projectId);
   }
 
   async function handleExportLocalProject(projectId: string) {
     setExportSummary(await exportLocalProject(projectId));
-    await refreshPersistenceHealth();
+    await refreshPersistenceHealth(activeProjectId);
   }
 
   async function handleImportLocalExport(fileName: string) {
-    setImportSummary(await importLocalExport(fileName));
-    await refreshPersistenceHealth();
+    const summary = await importLocalExport(fileName);
+    setImportSummary(summary);
+    await refreshPersistenceHealth(summary?.projectId);
   }
 
   async function handleSaveAutomationRules() {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       setAutomationRulesMutation("Aucun projet SQLite actif");
@@ -964,7 +1009,7 @@ export function App() {
   }
 
   async function handleResetAutomationRules() {
-    const project = localProjects[0];
+    const project = activeProject;
 
     setAutomationRules(sampleAutomationRules);
     setAutomationRulesSummary(null);
@@ -1007,7 +1052,7 @@ export function App() {
   }
 
   async function handleCreateManualParticipant() {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project || manualParticipantName.trim().length === 0) {
       return;
@@ -1026,7 +1071,7 @@ export function App() {
   }
 
   async function handlePreviewParticipantCsv() {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project || participantCsvText.trim().length === 0) {
       return;
@@ -1044,7 +1089,7 @@ export function App() {
   }
 
   async function handleImportParticipantCsv() {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project || participantCsvText.trim().length === 0) {
       return;
@@ -1064,7 +1109,7 @@ export function App() {
   }
 
   async function handleRollbackParticipantCsvImport() {
-    const project = localProjects[0];
+    const project = activeProject;
     const importBatchId = participantCsvImportSummary?.importBatchId;
 
     if (!project || !importBatchId) {
@@ -1093,7 +1138,7 @@ export function App() {
   }
 
   async function handleRequestIdentityLink() {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project || !identityDisplayName.trim() || !identityStableId.trim()) {
       return;
@@ -1127,7 +1172,7 @@ export function App() {
     requestId: string,
     decision: "approve" | "reject"
   ) {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       return;
@@ -1145,7 +1190,7 @@ export function App() {
   }
 
   async function handleUpdateNormalizationSettings() {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       return;
@@ -1178,7 +1223,7 @@ export function App() {
     index: number,
     tieBreaker: LeaderboardTieBreaker
   ) {
-    const project = localProjects[0];
+    const project = activeProject;
     const currentTieBreakers = normalizeTieBreakers(leaderboardSettings.tieBreakers);
     const nextTieBreakers = currentTieBreakers.map((current, currentIndex) =>
       currentIndex === index ? tieBreaker : current
@@ -1216,7 +1261,7 @@ export function App() {
     participantId: string,
     status: LocalParticipantSummary["status"]
   ) {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       return;
@@ -1234,7 +1279,7 @@ export function App() {
   }
 
   async function handleRenameParticipant(participantId: string) {
-    const project = localProjects[0];
+    const project = activeProject;
     const draftName = participantDraftNames[participantId]?.trim();
 
     if (!project || !draftName) {
@@ -1259,7 +1304,7 @@ export function App() {
   }
 
   async function handleDeleteOrArchiveParticipant(participantId: string) {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       return;
@@ -1284,7 +1329,7 @@ export function App() {
     winnerId: string | null = null,
     forfeitParticipantId: string | null = null
   ) {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       return;
@@ -1331,7 +1376,7 @@ export function App() {
   }
 
   async function handleUndoMatchResult(matchId: string) {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       return;
@@ -1414,7 +1459,7 @@ export function App() {
       return;
     }
 
-    const project = localProjects[0];
+    const project = activeProject;
     if (project) {
       try {
         const applied = await applyChatCommand(project.id, {
@@ -1449,7 +1494,7 @@ export function App() {
       {
         id: `event_${message.id}`,
         type: eventType,
-        projectId: localProjects[0]?.id ?? "project_poolaupot",
+        projectId: activeProject?.id ?? "project_poolaupot",
         seasonId: "season_ygo_2026",
         actorId: "chat_mock",
         installationId: "install_local",
@@ -1520,7 +1565,7 @@ export function App() {
       return;
     }
 
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       setDrawPersistenceNote({
@@ -1568,7 +1613,7 @@ export function App() {
   }
 
   async function handleExportOfficialDrawAudit(snapshotId: string) {
-    const project = localProjects[0];
+    const project = activeProject;
 
     if (!project) {
       setDrawPersistenceNote({
@@ -1725,12 +1770,43 @@ export function App() {
       )
     })) ?? [];
 
+  if (hubVisible) {
+    return (
+      <ProjectHub
+        localProjects={localProjects}
+        localExports={localExports}
+        onOpenProject={(projectId) => {
+          void refreshPersistenceHealth(projectId);
+          setHubVisible(false);
+        }}
+        onExploreDemo={async () => {
+          await handleSeedLocalProject();
+          setHubVisible(false);
+        }}
+        onImportExport={async (fileName) => {
+          await handleImportLocalExport(fileName);
+          setHubVisible(false);
+        }}
+        onJoinProject={() => {
+          setHubVisible(false);
+          setPendingScrollTarget("settings");
+        }}
+      />
+    );
+  }
+
   return (
     <main className="app-shell">
       <aside className="sidebar" aria-label="Navigation principale">
-        <div className="brand-mark" aria-hidden="true">
+        <button
+          type="button"
+          className="brand-mark"
+          aria-label="Retour au Project Hub"
+          title="Retour au Project Hub"
+          onClick={() => setHubVisible(true)}
+        >
           PP
-        </div>
+        </button>
         <nav className="sidebar-nav">
           <a href="#dock" aria-label="Dock">
             <Activity size={20} />
@@ -1807,13 +1883,13 @@ export function App() {
               className="icon-command primary"
               type="button"
               title={
-                localProjects[0]
+                activeProject
                   ? "Lancer un tirage officiel"
                   : "Projet local requis pour un tirage officiel"
               }
               aria-label="Lancer un tirage officiel"
               onClick={handleOfficialDraw}
-              disabled={!localProjects[0]}
+              disabled={!activeProject}
             >
               <Save size={18} />
               <span>Officiel</span>
@@ -1852,7 +1928,7 @@ export function App() {
             onSeedLocalProject={handleSeedLocalProject}
             onExportLocalProject={handleExportLocalProject}
             onImportLocalExport={handleImportLocalExport}
-            onProjectCreatedFromTemplate={() => void refreshPersistenceHealth()}
+            onProjectCreatedFromTemplate={(projectId) => void refreshPersistenceHealth(projectId)}
           />
           <DrawWorkbench
             preview={preview}
@@ -1886,12 +1962,12 @@ export function App() {
               void handleOpenOfficialDrawAuditExport(fileName);
             }}
             onSelectOfficialDraw={handleSelectOfficialDraw}
-            canRecordOfficialDraw={Boolean(localProjects[0])}
+            canRecordOfficialDraw={Boolean(activeProject)}
           />
           <ParticipantPanel
             participants={participants}
             localParticipants={localParticipants}
-            localProject={localProjects[0]}
+            localProject={activeProject}
             identityLinkRequests={identityLinkRequests}
             identityPlatform={identityPlatform}
             identityDisplayName={identityDisplayName}
@@ -1931,7 +2007,7 @@ export function App() {
           />
           <MatchPanel
             matches={localMatches}
-            localProject={localProjects[0]}
+            localProject={activeProject}
             matchMutation={matchMutation}
             onRecordMatchResult={handleRecordMatchResult}
             onUndoMatchResult={handleUndoMatchResult}
@@ -1987,7 +2063,7 @@ export function App() {
           <LeaderboardPanel
             rows={leaderboard}
             settings={leaderboardSettings}
-            localProject={localProjects[0]}
+            localProject={activeProject}
             leaderboardMutation={leaderboardMutation}
             onTieBreakerChange={handleUpdateLeaderboardTieBreaker}
           />
@@ -2152,6 +2228,173 @@ function projectReadinessDetail(report: ProjectReadinessReport): string {
   return `${report.readyCount}/${report.checks.length} OK · ${report.warningCount} alerte(s) · ${report.pendingCount} à faire · ${report.blockedCount} bloqué(s)`;
 }
 
+interface ProjectHubProps {
+  localProjects: ProjectSummary[];
+  localExports: LocalExportSummary[];
+  onOpenProject(projectId: string): void;
+  onExploreDemo(): Promise<void>;
+  onImportExport(fileName: string): Promise<void>;
+  onJoinProject(): void;
+}
+
+// Launch gate (docs/ux-corrective-roadmap.md UX-R2): the app opens here,
+// never straight onto the operational screen. Deliberately shows nothing
+// about how the project is stored -- no SQLite, no tokens, no mocks. A
+// full multi-step creation wizard is UX-R3's job; "Créer un projet" here
+// is honest about only offering what already exists today (the demo
+// project, or importing something the user already has) rather than
+// pretending a wizard is behind it before one is built.
+export function ProjectHub({
+  localProjects,
+  localExports,
+  onOpenProject,
+  onExploreDemo,
+  onImportExport,
+  onJoinProject
+}: ProjectHubProps) {
+  const [busyAction, setBusyAction] = useState<"demo" | "import" | null>(null);
+  const [importingFileName, setImportingFileName] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [showCreateNotice, setShowCreateNotice] = useState(false);
+
+  async function handleExploreDemo() {
+    setBusyAction("demo");
+    setActionError(null);
+
+    try {
+      await onExploreDemo();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleImport(fileName: string) {
+    setBusyAction("import");
+    setImportingFileName(fileName);
+    setActionError(null);
+
+    try {
+      await onImportExport(fileName);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyAction(null);
+      setImportingFileName(null);
+    }
+  }
+
+  return (
+    <div className="project-hub">
+      <div className="project-hub-card">
+        <div className="project-hub-brand">
+          <div className="project-hub-brand-mark" aria-hidden="true">
+            PP
+          </div>
+          <h1>PoolAuPot</h1>
+        </div>
+
+        <section className="project-hub-section" aria-label="Mes projets">
+          <h2 className="project-hub-section-title">Mes projets</h2>
+          {localProjects.length === 0 ? (
+            <p className="project-hub-empty">
+              Aucun projet pour l&apos;instant. Explorez la démonstration ou importez un projet
+              existant ci-dessous.
+            </p>
+          ) : (
+            <div className="project-hub-list">
+              {localProjects.map((project) => (
+                <div className="project-hub-row" key={project.id}>
+                  <div className="project-hub-row-info">
+                    <strong>{project.name}</strong>
+                    <small>
+                      Dernière activité :{" "}
+                      {new Date(project.updatedAt).toLocaleDateString("fr-FR", {
+                        day: "numeric",
+                        month: "long",
+                        year: "numeric"
+                      })}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className="compact-command primary-soft"
+                    onClick={() => onOpenProject(project.id)}
+                  >
+                    Ouvrir
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <hr className="project-hub-divider" />
+
+        <section className="project-hub-section" aria-label="Actions">
+          <div className="project-hub-actions">
+            <button
+              type="button"
+              className="compact-command primary-soft"
+              disabled={busyAction === "demo"}
+              onClick={() => void handleExploreDemo()}
+            >
+              <Trophy size={16} aria-hidden="true" />
+              {busyAction === "demo"
+                ? "Préparation…"
+                : "Explorer un projet de démonstration"}
+            </button>
+            <button
+              type="button"
+              className="compact-command"
+              aria-expanded={showCreateNotice}
+              onClick={() => setShowCreateNotice((current) => !current)}
+            >
+              <Plus size={16} aria-hidden="true" />
+              Créer un projet
+            </button>
+            {showCreateNotice ? (
+              <p className="project-hub-note">
+                L&apos;assistant de création complet arrive dans une prochaine étape. En
+                attendant, explorez la démonstration ou importez un projet existant ci-dessous.
+              </p>
+            ) : null}
+            <button type="button" className="compact-command" onClick={onJoinProject}>
+              <LogIn size={16} aria-hidden="true" />
+              Rejoindre un projet
+            </button>
+          </div>
+        </section>
+
+        {localExports.length > 0 ? (
+          <section className="project-hub-section" aria-label="Importer un projet">
+            <h2 className="project-hub-section-title">Importer</h2>
+            <div className="project-hub-import-list">
+              {localExports.map((exportItem) => (
+                <div className="project-hub-import-row" key={exportItem.fileName}>
+                  <small>{exportItem.fileName}</small>
+                  <button
+                    type="button"
+                    className="compact-command"
+                    disabled={busyAction === "import" && importingFileName === exportItem.fileName}
+                    onClick={() => void handleImport(exportItem.fileName)}
+                  >
+                    <Upload size={16} aria-hidden="true" />
+                    Importer
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        {actionError ? <small className="credential-test-error">{actionError}</small> : null}
+      </div>
+    </div>
+  );
+}
+
 interface SetupAssistantProps {
   setupType: SetupType;
   sources: Set<SourceKey>;
@@ -2168,7 +2411,7 @@ interface SetupAssistantProps {
   onSeedLocalProject(): void;
   onExportLocalProject(projectId: string): void;
   onImportLocalExport(fileName: string): void;
-  onProjectCreatedFromTemplate(): void;
+  onProjectCreatedFromTemplate(projectId: string): void;
 }
 
 function SetupAssistant({
@@ -2189,6 +2432,8 @@ function SetupAssistant({
   onImportLocalExport,
   onProjectCreatedFromTemplate
 }: SetupAssistantProps) {
+  const activeProject = localProjects[0];
+
   return (
     <article className="panel setup-panel" id="settings">
       <div className="panel-heading">
@@ -2360,11 +2605,11 @@ function SetupAssistant({
       <SyncPanel />
       <SyncConflictsPanel />
       <SyncPresencePanel />
-      <PublicViewPanel leaderboard={leaderboard} projectName={localProjects[0]?.name ?? "PoolAuPot"} />
-      <SeasonsPanel projectId={localProjects[0]?.id ?? null} />
+      <PublicViewPanel leaderboard={leaderboard} projectName={activeProject?.name ?? "PoolAuPot"} />
+      <SeasonsPanel projectId={activeProject?.id ?? null} />
       <TemplatesPanel
-        projectId={localProjects[0]?.id ?? null}
-        projectName={localProjects[0]?.name ?? "PoolAuPot"}
+        projectId={activeProject?.id ?? null}
+        projectName={activeProject?.name ?? "PoolAuPot"}
         onProjectCreated={onProjectCreatedFromTemplate}
       />
       <DiagnosticsPanel />
@@ -3873,7 +4118,7 @@ type TemplatesImportState =
 interface TemplatesPanelProps {
   projectId: string | null;
   projectName: string;
-  onProjectCreated(): void;
+  onProjectCreated(projectId: string): void;
 }
 
 export function TemplatesPanel({ projectId, projectName, onProjectCreated }: TemplatesPanelProps) {
@@ -3955,7 +4200,7 @@ export function TemplatesPanel({ projectId, projectName, onProjectCreated }: Tem
       const summary = await importLocalProjectTemplate(template.fileName, draftName);
       if (summary) {
         setImportState({ status: "done", summary });
-        onProjectCreated();
+        onProjectCreated(summary.projectId);
       } else {
         setImportState({ status: "error", message: "Indisponible en prévisualisation web." });
       }

@@ -225,9 +225,58 @@ l'éditer manuellement — viendra avec l'Administration (UX-R5) et
 l'assistant (UX-R3). Pas de migration pour les projets pré-refonte —
 UX-R15.
 
-### UX-R2 — Project Hub
-**Fichiers :** `src/App.tsx` (nouveau composant `ProjectHub`, point d'entrée conditionnel), CSS nouveau.
+### UX-R2 — Project Hub — ✅ livré (2026-08-19)
+**Fichiers :** `src/App.tsx` (nouveau composant `ProjectHub`, point d'entrée conditionnel), `src/styles.css` (nouvelles classes `.project-hub*`), `src/App.projectHub.test.tsx` (nouveau), `src/App.a11y.test.tsx` (étendu).
 **Critère d'acceptation :** au lancement sans projet, le Project Hub s'affiche, pas l'écran opérationnel actuel. Aucune trace de SQLite/OBS/tokens/seed/mocks visible à cet écran (vérifié par un test de rendu qui échoue si ces textes apparaissent).
+
+**Livré :** `App()` s'ouvre désormais sur `<ProjectHub>` (état `hubVisible`,
+vrai par défaut) au lieu du tableau de bord opérationnel. Trois actions
+réelles : « Explorer un projet de démonstration » (réutilise
+`seedLocalSampleProject`, existant), la liste « Importer » (réutilise
+`importLocalExport`, alimentée par les vrais exports locaux déjà
+chargés), « Rejoindre un projet » (ferme le Hub et fait défiler jusqu'à
+la section Sync existante — pas de nouvelle logique de jointure,
+réutilise `SyncPanel` tel quel). « Créer un projet » affiche une note
+honnête (« l'assistant de création complet arrive dans une prochaine
+étape ») plutôt que de simuler un assistant qui n'existe pas encore —
+UX-R3 le remplacera par le vrai assistant. Retour au Hub possible en
+cliquant la marque PoolAuPot dans la barre latérale.
+
+**Écart architectural corrigé au passage, pas seulement contourné :**
+avant cet incrément, la quasi-totalité de l'écran opérationnel lisait
+`localProjects[0]` directement (28 occurrences) — c'est-à-dire qu'il n'y
+avait aucune notion de « projet actif » distincte du premier élément de
+la liste. Cliquer « Ouvrir » sur un deuxième projet dans le Hub aurait
+donc silencieusement continué d'afficher les données du premier. Corrigé
+en profondeur plutôt que contourné : nouvel état `activeProjectId`,
+constante dérivée `activeProject` (remplace les 28 occurrences),
+`refreshPersistenceHealth` accepte désormais un `preferredProjectId`
+optionnel et charge réellement les données du projet demandé — chaque
+point d'entrée qui crée/importe/ouvre un projet (seed, import, import
+de template, ouverture depuis le Hub) transmet maintenant l'id exact du
+projet concerné plutôt que de compter sur l'ordre de la liste.
+
+**Un vrai bug attrapé par les tests, pas supposé :** le test
+d'accessibilité étendu (rendu réel de `<App/>` puis clic pour révéler
+l'écran opérationnel) a fait planter le composant sur
+`element?.scrollIntoView is not a function` — jsdom n'implémente pas
+cette API DOM, contrairement à un vrai navigateur. Corrigé en gardant
+l'appel derrière une vérification `typeof === "function"`, plus robuste
+dans tous les environnements, pas seulement pour faire passer le test.
+
+**Testé :** 94 tests frontend passants (85 baseline + 1 nouveau test
+a11y sur l'écran opérationnel révélé + 8 nouveaux tests `ProjectHub`
+dédiés — état vide, ouverture d'un projet précis parmi plusieurs,
+absence totale de mention SQLite/OBS/token/seed/mock, actions
+démo/création/jonction/import, gestion d'erreur visible). Vérifié
+manuellement dans un vrai navigateur (pas seulement jsdom) : le Hub
+s'affiche au lancement, chaque action fonctionne, l'écran opérationnel
+se révèle sans erreur console, le retour au Hub fonctionne.
+**Pas encore fait :** « Créer un projet » n'ouvre pas encore de vrai
+formulaire (UX-R3). La navigation entre projets multiples reste
+fonctionnelle mais rudimentaire (pas de bascule à chaud entre deux
+projets déjà ouverts sans repasser par le Hub) — suffisant pour cet
+incrément, à revisiter si un besoin réel de bascule rapide émerge.
 
 ### UX-R3 — Assistant de création
 **Fichiers :** nouveau composant wizard, écrit le Feature Manifest (UX-R1) à la fin.

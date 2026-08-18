@@ -1456,7 +1456,13 @@ built):**
       `configuration.changed`/scope pattern, sync projector) — 2026-08-19,
       see `docs/ux-corrective-roadmap.md` for full detail. 127
       `src-tauri` tests passing (123 baseline + 4 new), no regressions.
-- [ ] UX-R2 — Project Hub launch screen.
+- [x] UX-R2 — Project Hub launch screen — 2026-08-19, see
+      `docs/ux-corrective-roadmap.md`. Also fixed a real architectural
+      gap found along the way: every operational panel read
+      `localProjects[0]` directly (no active-project concept existed),
+      so opening a second project from the Hub would have silently kept
+      showing the first one's data. 94 frontend tests passing (85 + 9
+      new), verified in a real browser, not just jsdom.
 - [ ] UX-R3 — Real project-creation wizard (progressive disclosure).
 - [ ] UX-R4 — Feature-Manifest-driven conditional navigation.
 - [ ] UX-R5 — Administration / Control Room separation.
