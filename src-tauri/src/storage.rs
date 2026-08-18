@@ -6185,8 +6185,144 @@ fn apply_event_projection(
         }
         "identity.linked" => apply_identity_linked(transaction, event),
         "configuration.changed" => apply_configuration_changed(transaction, event),
+        "participation.joined" => apply_participation_joined(transaction, event),
+        "participation.left" => apply_participation_left(transaction, event),
         _ => Ok(false),
     }
+}
+
+/// Neither `participation.joined` nor `participation.left`'s payload
+/// carries a stable `queueEntryId` (the local command never needed one —
+/// it looks the row up by `(queue_id, participant_id)` instead). For
+/// `joined`, a row still has to be created with *some* id, so one is
+/// synthesized from the event id (`queue_entry_remote_<event id>`),
+/// making `INSERT OR IGNORE` idempotent across replays the same way the
+/// other projectors are. For `left`, no synthesized id is needed at all —
+/// it looks up the currently-active entry for `(queue_id,
+/// participant_id)` exactly like the local command's own
+/// `find_active_queue_entry_summary` does, and updates that.
+///
+/// Both skip (return `Ok(false)`) rather than error when their
+/// dependency isn't present yet: `joined` requires the participant to
+/// already exist locally (same page-boundary caveat as
+/// `apply_identity_linked`), and `left` requires a matching active entry
+/// to exist (e.g. its `joined` event hasn't been applied here yet, or it
+/// was already left). Neither is retried automatically once the cursor
+/// moves past it.
+///
+/// Not handled: two installations can each independently open their own
+/// queue for the same season (`find_or_create_open_participation_queue`
+/// generates a fresh id when no open queue exists locally), so a synced
+/// project can end up with more than one "open" queue instead of the two
+/// installations converging on one. That's the same class of gap as
+/// every other projector here — no conflict detection exists yet (see
+/// `docs/roadmap.md` Stage C) — not something new introduced by queue
+/// projection specifically.
+fn ensure_participation_queue_exists(
+    transaction: &rusqlite::Transaction<'_>,
+    queue_id: &str,
+    project_id: &str,
+    season_id: &str,
+    now: &str,
+) -> StorageResult<()> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO participation_queues
+          (id, project_id, season_id, label, state, snapshot_json, opened_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'File chat', 'open', NULL, ?4, ?4, ?4)",
+        params![queue_id, project_id, season_id, now],
+    )?;
+    Ok(())
+}
+
+fn apply_participation_joined(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<bool> {
+    let participant_id =
+        json_string_field(&event.payload_json, "participantId").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participation.joined event is missing participantId".to_string(),
+            )
+        })?;
+    let queue_id = json_string_field(&event.payload_json, "queueId").ok_or_else(|| {
+        StorageError::InvalidExport("participation.joined event is missing queueId".to_string())
+    })?;
+    let season_id = event.season_id.clone().ok_or_else(|| {
+        StorageError::InvalidExport("participation.joined event is missing a season id".to_string())
+    })?;
+
+    let participant_exists = transaction
+        .query_row(
+            "SELECT 1 FROM participants WHERE id = ?1 AND project_id = ?2",
+            params![participant_id, event.project_id],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !participant_exists {
+        return Ok(false);
+    }
+
+    ensure_participation_queue_exists(
+        transaction,
+        &queue_id,
+        &event.project_id,
+        &season_id,
+        &event.occurred_at,
+    )?;
+
+    let queue_entry_id = format!("queue_entry_remote_{}", event.id);
+    let platform =
+        json_string_field(&event.payload_json, "platform").unwrap_or_else(|| "remote".to_string());
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO queue_entries
+          (id, queue_id, participant_id, state, joined_at, source)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
+        params![
+            queue_entry_id,
+            queue_id,
+            participant_id,
+            event.occurred_at,
+            format!("chat.{platform}")
+        ],
+    )?;
+
+    Ok(true)
+}
+
+fn apply_participation_left(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<bool> {
+    let participant_id =
+        json_string_field(&event.payload_json, "participantId").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participation.left event is missing participantId".to_string(),
+            )
+        })?;
+    let queue_id = json_string_field(&event.payload_json, "queueId").ok_or_else(|| {
+        StorageError::InvalidExport("participation.left event is missing queueId".to_string())
+    })?;
+
+    let active_entry_id: Option<String> = transaction
+        .query_row(
+            "SELECT id FROM queue_entries WHERE queue_id = ?1 AND participant_id = ?2 AND left_at IS NULL",
+            params![queue_id, participant_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let Some(entry_id) = active_entry_id else {
+        return Ok(false);
+    };
+
+    transaction.execute(
+        "UPDATE queue_entries SET state = 'left', left_at = ?1 WHERE id = ?2",
+        params![event.occurred_at, entry_id],
+    )?;
+
+    Ok(true)
 }
 
 /// `configuration.changed` covers more than one setting, disambiguated by
@@ -8518,6 +8654,156 @@ mod tests {
             health_after.participant_count,
             health_before.participant_count
         );
+
+        cleanup_database_files(&path);
+    }
+
+    fn remote_participation_event(
+        id: &str,
+        event_type: &str,
+        participant_id: &str,
+        queue_id: &str,
+        occurred_at: &str,
+    ) -> RemoteEvent {
+        RemoteEvent {
+            id: id.to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: event_type.to_string(),
+            season_id: Some("season_ygo_2026".to_string()),
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: occurred_at.to_string(),
+            payload_json: json!({
+                "participantId": participant_id,
+                "queueId": queue_id,
+                "platform": "twitch",
+                "stablePlatformId": "tw_dragon",
+                "displayName": "DragonYGO",
+                "messageId": "msg_1",
+                "rawText": "!join",
+                "source": "chat.mock"
+            }),
+        }
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_participation_joined_and_creates_the_queue() {
+        let path = test_database_path("apply_remote_events_participation_joined");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = remote_participation_event(
+            "event_remote_joined",
+            "participation.joined",
+            "participant_dragonygo",
+            "queue_remote_1",
+            "2026-08-18T17:00:00.000Z",
+        );
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a participation.joined event should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let entries = list_project_queue_entries(&path, "project_poolaupot")
+            .expect("queue entries should list");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.queue_id == "queue_remote_1")
+            .expect("the remote queue entry should exist");
+        assert_eq!(entry.participant_id, "participant_dragonygo");
+        assert_eq!(entry.state, "active");
+        assert!(entry.left_at.is_none());
+
+        // Idempotent: reapplying does not create a second entry.
+        apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("reapplying should pass");
+        let entries_again = list_project_queue_entries(&path, "project_poolaupot")
+            .expect("queue entries should list");
+        assert_eq!(
+            entries_again
+                .iter()
+                .filter(|entry| entry.queue_id == "queue_remote_1")
+                .count(),
+            1
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_participation_left_after_joined() {
+        let path = test_database_path("apply_remote_events_participation_left");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let joined = remote_participation_event(
+            "event_remote_joined_2",
+            "participation.joined",
+            "participant_dragonygo",
+            "queue_remote_2",
+            "2026-08-18T17:05:00.000Z",
+        );
+        let left = remote_participation_event(
+            "event_remote_left_2",
+            "participation.left",
+            "participant_dragonygo",
+            "queue_remote_2",
+            "2026-08-18T17:06:00.000Z",
+        );
+
+        apply_remote_events(&path, "project_poolaupot", &[joined, left])
+            .expect("applying joined then left should pass");
+
+        let entries = list_project_queue_entries(&path, "project_poolaupot")
+            .expect("queue entries should list");
+        let entry = entries
+            .iter()
+            .find(|entry| entry.queue_id == "queue_remote_2")
+            .expect("the remote queue entry should exist");
+        assert_eq!(entry.state, "left");
+        assert!(entry.left_at.is_some());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_skips_participation_joined_for_an_unknown_participant() {
+        let path = test_database_path("apply_remote_events_participation_joined_unknown");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = remote_participation_event(
+            "event_remote_joined_orphan",
+            "participation.joined",
+            "participant_not_yet_local",
+            "queue_remote_3",
+            "2026-08-18T17:10:00.000Z",
+        );
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying for an unknown participant should not error");
+        assert_eq!(summary.applied_count, 0);
+        assert_eq!(summary.recorded_count, 1);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_skips_participation_left_without_a_matching_active_entry() {
+        let path = test_database_path("apply_remote_events_participation_left_orphan");
+
+        // No participation.joined was ever applied for this queue, so
+        // there is no active entry for "left" to find.
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = remote_participation_event(
+            "event_remote_left_orphan",
+            "participation.left",
+            "participant_dragonygo",
+            "queue_remote_4",
+            "2026-08-18T17:11:00.000Z",
+        );
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a left event with no active entry should not error");
+        assert_eq!(summary.applied_count, 0);
+        assert_eq!(summary.recorded_count, 1);
 
         cleanup_database_files(&path);
     }

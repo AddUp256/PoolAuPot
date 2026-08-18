@@ -507,20 +507,42 @@ leaderboard projection (including that it doesn't clobber the sibling
 `gameNameNormalization` key in the same `configuration_json` blob), and
 that a `gameNameNormalization`-scoped event is recorded but not applied.
 
+**Read-model coverage extended to the chat queue** (`participation.joined`
+/ `participation.left`, ten projected event types total now). This was
+flagged as needing its own design pass rather than copying the
+participant pattern, and it did: neither event's payload carries a
+stable `queueEntryId` (the local command never needed one — it looks
+`queue_entries` up by `(queue_id, participant_id)` instead), so:
+- `apply_participation_joined` synthesizes an id from the event id
+  (`queue_entry_remote_<event id>`) so `INSERT OR IGNORE` is idempotent
+  across replays. It also upserts the `participation_queues` row itself
+  (`ensure_participation_queue_exists`) if this installation hasn't seen
+  that queue id yet, since `queue_entries.queue_id` foreign-keys to it.
+- `apply_participation_left` needs no synthesized id — it looks up the
+  currently-active entry for `(queue_id, participant_id)` exactly like
+  the local command's `find_active_queue_entry_summary`, and updates
+  that. If no matching active entry exists (its `joined` event hasn't
+  landed yet, or it was already left), it skips rather than erroring —
+  same "recorded, not applied, not retried" treatment as
+  `apply_identity_linked`'s missing-participant case, applied here for
+  both a missing participant *and* a missing active entry.
+
+**Known, accepted gap, not a bug:** two installations can each
+independently open their own queue for the same season
+(`find_or_create_open_participation_queue` mints a fresh id whenever no
+*locally visible* open queue exists), so a synced project can end up with
+two "open" queues instead of the installations converging on one. This is
+the same class of gap as every other projector here — no conflict
+detection exists yet — not something new introduced by queue projection.
+4 new tests cover joined-creates-the-queue (idempotent re-apply included),
+joined-then-left, and both skip cases (unknown participant, no matching
+active entry).
+
 **Not built yet — this is still a large remaining item:**
-- Projectors for the remaining event types (draw completion, queue
-  joins/leaves, `gameNameNormalization` config changes, automation
-  rules, CSV import, asset links, ...) — the dispatch point
+- Projectors for the remaining event types (draw completion,
+  automation rules, CSV import, asset links, ...) — the dispatch point
   (`apply_event_projection` in `storage.rs`) is ready, but each needs
-  its own projector written and tested the same way. Queue joins/leaves
-  in particular are more involved than the projectors built so far:
-  they touch two additional tables (`participation_queues`,
-  `queue_entries`), the origin's queue entry id isn't in the event
-  payload (a stable id would need to be synthesized, e.g. from the
-  event id, for idempotent replay), and `participation.left` has no way
-  to find its matching entry without also replaying
-  `participation.joined` first — not attempted yet since it needs its
-  own design pass, not a copy of the participant pattern. Asset links in
+  its own projector written and tested the same way. Asset links in
   particular should probably never be projected at all: their payload
   is a local absolute filesystem path, meaningful only on the
   installation that set it.
