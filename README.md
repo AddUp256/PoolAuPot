@@ -74,6 +74,7 @@ Leaderboard rules are tracked in [docs/leaderboard.md](docs/leaderboard.md).
 Chat command details are tracked in [docs/chat-commands.md](docs/chat-commands.md).
 Automation details are tracked in [docs/automation.md](docs/automation.md).
 Project readiness details are tracked in [docs/project-readiness.md](docs/project-readiness.md).
+Cutting a signed release is documented in [docs/release.md](docs/release.md).
 
 ## License
 

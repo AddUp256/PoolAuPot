@@ -1342,8 +1342,47 @@ ever revisited.
       `storage.rs` test for the write/list helper.
 - [x] Load tests for chat bursts and large leaderboards — done in Stage A
       (`src/domain/load.test.ts`); this line is a duplicate of that item.
-- [ ] Signed release pipeline: Windows Authenticode certificate, Apple
-      Developer ID + notarization, Linux packaging targets (deb/AppImage/rpm)
-      via `tauri-action` or equivalent, with CI matrixed across
-      windows-latest/macos-latest/ubuntu-latest (today's CI only runs on
-      ubuntu-latest, which doesn't validate the actual release targets).
+- [ ] Release pipeline scaffolded (2026-08-19); not yet actually signed —
+      that half needs real, purchased certificates this agent cannot
+      obtain, so the box above stays unchecked even though the pipeline
+      itself is built and runnable.
+
+      **What exists now:** `.github/workflows/release.yml`, a new
+      workflow separate from `ci.yml` (that one stays push/PR-triggered
+      and ubuntu-latest-only, as before) triggered by a `v*` tag or
+      manual dispatch. A `verify` job runs the same typecheck/lint/test/
+      build/clippy/fmt checks `ci.yml` does — duplicated rather than
+      shared via `workflow_call`, since a pushed tag isn't guaranteed to
+      point at a commit `ci.yml` already ran against — and gates a
+      `windows-latest`/`macos-latest`/`ubuntu-latest` matrix build via
+      `tauri-apps/tauri-action`, attaching each platform's installer to
+      a **draft** GitHub Release for a human to review before publishing.
+      `docs/release.md` documents the cut-a-release steps, exactly which
+      secrets each platform's signing needs
+      (`WINDOWS_CERTIFICATE`/`WINDOWS_CERTIFICATE_PASSWORD` for
+      Authenticode; `APPLE_CERTIFICATE`/`APPLE_CERTIFICATE_PASSWORD`/
+      `APPLE_SIGNING_IDENTITY`/`APPLE_ID`/`APPLE_PASSWORD`/
+      `APPLE_TEAM_ID` for Developer ID + notarization; nothing for
+      Linux, which has no equivalent OS-level signing gate), and how to
+      verify after the fact that signing actually happened rather than
+      silently degrading to unsigned.
+
+      **Why "scaffolded" rather than "done":** `tauri-action` treats
+      every signing secret as optional — if unset, it produces an
+      unsigned (Windows) or ad-hoc-signed/non-notarized (macOS) build
+      rather than failing the job. That's a deliberate property (the
+      pipeline is runnable and its *build* correctness testable today,
+      with `workflow_dispatch`, before any certificate exists), but it
+      also means the actual acceptance criterion this roadmap item names
+      — "Windows, macOS and Linux builds are reproducible [and signed]"
+      — isn't met until real secrets are added, which requires an
+      organizer/maintainer to purchase a Windows code-signing certificate
+      and enroll in the (paid, annual) Apple Developer Program; neither
+      is something to fabricate or stand in for.
+
+      **Not built:** no auto-update / signed update manifest generation
+      (no `updater` plugin is configured at all — a separate, larger,
+      not-yet-decided feature with its own signing key pair, distinct
+      from Authenticode/notarization). No automated version bumping or
+      changelog generation — `tauri.conf.json`/`package.json` versions
+      are still bumped by hand before tagging.

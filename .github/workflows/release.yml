@@ -1,0 +1,119 @@
+name: Release
+
+# Builds and (when the signing secrets below are configured) code-signs
+# PoolAuPot installers for Windows, macOS and Linux, then attaches them to
+# a draft GitHub Release. See docs/release.md for what secrets to add and
+# how to cut a release.
+#
+# Deliberately a separate workflow from ci.yml: this one produces real,
+# user-facing artifacts and should only run when a release is actually
+# intended (a version tag), not on every push/PR.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  # Gate the (slow, multi-platform) build/sign matrix below on the same
+  # checks ci.yml already runs, so a tag that fails tests never produces
+  # a release draft. Duplicated here rather than shared via
+  # workflow_call because a version tag isn't guaranteed to point at a
+  # commit ci.yml has already run against (e.g. a tag pushed to an
+  # already-merged commit, or re-tagging after the fact).
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ""
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+          - platform: ubuntu-latest
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      # Tauri 2's Linux build links against the system webview + packaging
+      # tools (deb/rpm/AppImage) — none of this is bundled with the Rust
+      # toolchain, so ubuntu-latest needs it installed explicitly.
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential \
+            libssl-dev \
+            libgtk-3-dev \
+            file
+
+      - run: npm ci
+
+      # Signing is opt-in via secrets, not a hard requirement of this
+      # workflow: tauri-action produces an unsigned (Windows) or
+      # ad-hoc-signed, non-notarized (macOS) build when the corresponding
+      # secrets are unset, rather than failing. That keeps this pipeline
+      # runnable — and its output testable — before real certificates
+      # exist, while becoming a fully signed/notarized release the moment
+      # they're added. See docs/release.md for exactly which secrets each
+      # platform needs and how to obtain them.
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Windows Authenticode (base64-encoded .pfx + its password).
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          # Apple Developer ID signing + notarization.
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "PoolAuPot ${{ github.ref_name }}"
+          releaseBody: "See docs/roadmap.md for what changed. Signed only if the release secrets were configured — check the asset names/checksums before distributing a draft."
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
