@@ -659,6 +659,33 @@ async fn pull_remote_events(
     storage::apply_remote_events(&path, &project_id, &events).map_err(|error| error.to_string())
 }
 
+/// Publishes a project's public view snapshot (Stage D — see
+/// `docs/roadmap.md`) to the configured sync server, overwriting whatever
+/// was published before. `snapshot` is passed through as opaque JSON —
+/// this command does not itself decide what's safe to include; the
+/// frontend builds it from data it already computed (the leaderboard,
+/// see `computeLeaderboard` in `src/domain/leaderboard.ts`), which is
+/// where the allow-list decision belongs, since only the frontend knows
+/// what a `LeaderboardRow` actually contains. Requires a sync server to
+/// already be configured (same `join_sync_server` prerequisite as push
+/// and pull) — the public snapshot rides on the same project-scoped
+/// access token, it just lands on a different, publicly-readable
+/// endpoint server-side.
+#[tauri::command]
+async fn publish_public_snapshot(
+    project_id: String,
+    snapshot: serde_json::Value,
+) -> Result<String, String> {
+    let base_url = secrets::read_secret("sync", "baseUrl")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+    let access_token = secrets::read_secret("sync", "accessToken")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+
+    sync::publish_public_snapshot(&base_url, &project_id, &access_token, &snapshot).await?;
+
+    Ok(sync::public_snapshot_view_url(&base_url, &project_id))
+}
+
 #[tauri::command]
 fn store_integration_secret(namespace: String, key: String, value: String) -> Result<(), String> {
     secrets::store_secret(&namespace, &key, &value)
@@ -742,7 +769,8 @@ pub fn run() {
             build_oauth_authorization_request,
             join_sync_server,
             push_local_events,
-            pull_remote_events
+            pull_remote_events,
+            publish_public_snapshot
         ])
         .run(tauri::generate_context!())
         .expect("failed to run PoolAuPot");

@@ -69,6 +69,19 @@ pub fn open(path: &Path) -> DbResult<Connection> {
 
         CREATE INDEX IF NOT EXISTS relayed_events_project_idx
           ON relayed_events(project_id, seq);
+
+        -- One row per project: the latest published public view snapshot,
+        -- overwritten on each publish rather than appended (a cache, not
+        -- an event log). payload_json is opaque here on purpose, same as
+        -- relayed_events -- the desktop app is the only thing that knows
+        -- what shape it is (an allow-listed leaderboard, see
+        -- docs/roadmap.md Stage D), this server just stores and serves it.
+        CREATE TABLE IF NOT EXISTS public_snapshots (
+          project_id TEXT PRIMARY KEY,
+          payload_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
         ",
     )?;
 
@@ -254,4 +267,46 @@ pub fn events_since(
         events.push(row?);
     }
     Ok(events)
+}
+
+pub fn upsert_public_snapshot(
+    connection: &Connection,
+    project_id: &str,
+    payload_json: &str,
+    now: &str,
+) -> DbResult<()> {
+    connection.execute(
+        "INSERT INTO public_snapshots (project_id, payload_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(project_id) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at",
+        params![project_id, payload_json, now],
+    )?;
+    Ok(())
+}
+
+pub struct PublicSnapshotRecord {
+    pub payload_json: serde_json::Value,
+    pub updated_at: String,
+}
+
+pub fn find_public_snapshot(
+    connection: &Connection,
+    project_id: &str,
+) -> DbResult<Option<PublicSnapshotRecord>> {
+    connection
+        .query_row(
+            "SELECT payload_json, updated_at FROM public_snapshots WHERE project_id = ?1",
+            params![project_id],
+            |row| {
+                let payload_text: String = row.get(0)?;
+                Ok(PublicSnapshotRecord {
+                    payload_json: serde_json::from_str(&payload_text)
+                        .unwrap_or(serde_json::Value::Null),
+                    updated_at: row.get(1)?,
+                })
+            },
+        )
+        .optional()
 }

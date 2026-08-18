@@ -53,6 +53,7 @@ import {
   computeLeaderboard,
   defaultLeaderboardRules,
   normalizeTieBreakers,
+  type LeaderboardRow,
   type MatchResult
 } from "./domain/leaderboard";
 import type { DomainEvent } from "./domain/events";
@@ -148,6 +149,7 @@ import {
   recordMatchResult,
   recordOfficialDraw,
   pullRemoteEvents,
+  publishPublicSnapshot,
   requestIdentityLink,
   resolveIdentityLinkRequest,
   pushLocalEvents,
@@ -186,6 +188,7 @@ import {
   type ProjectAutomationRulesSummary,
   type ProjectSummary,
   type ObsConnectionSummary,
+  type PublicSnapshot,
   type PullRemoteEventsSummary,
   type PushLocalEventsSummary,
   type ReadOfficialDrawAuditExportSummary,
@@ -1824,6 +1827,7 @@ export function App() {
             exportSummary={exportSummary}
             importSummary={importSummary}
             projectReadinessReport={projectReadinessReport}
+            leaderboard={leaderboard}
             onSetupTypeChange={setSetupType}
             onToggleSource={toggleSource}
             onSeedLocalProject={handleSeedLocalProject}
@@ -2138,6 +2142,7 @@ interface SetupAssistantProps {
   exportSummary: ExportSummary | null;
   importSummary: ImportSummary | null;
   projectReadinessReport: ProjectReadinessReport;
+  leaderboard: LeaderboardRow[];
   onSetupTypeChange(value: SetupType): void;
   onToggleSource(value: SourceKey): void;
   onSeedLocalProject(): void;
@@ -2155,6 +2160,7 @@ function SetupAssistant({
   exportSummary,
   importSummary,
   projectReadinessReport,
+  leaderboard,
   onSetupTypeChange,
   onToggleSource,
   onSeedLocalProject,
@@ -2330,6 +2336,7 @@ function SetupAssistant({
       <IntegrationCredentialsPanel />
       <AssetLibraryPanel />
       <SyncPanel />
+      <PublicViewPanel leaderboard={leaderboard} projectName={localProjects[0]?.name ?? "PoolAuPot"} />
       <DiagnosticsPanel />
     </article>
   );
@@ -3203,6 +3210,98 @@ export function DiagnosticsPanel() {
               )
               .join(" · ")}
           </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+type PublicViewPublishState =
+  | { status: "idle" }
+  | { status: "publishing" }
+  | { status: "done"; url: string }
+  | { status: "error"; message: string };
+
+interface PublicViewPanelProps {
+  leaderboard: LeaderboardRow[];
+  projectName: string;
+}
+
+function PublicViewPanel({ leaderboard, projectName }: PublicViewPanelProps) {
+  const [publishState, setPublishState] = useState<PublicViewPublishState>({ status: "idle" });
+
+  async function handlePublish() {
+    setPublishState({ status: "publishing" });
+
+    try {
+      const snapshot: PublicSnapshot = {
+        projectName,
+        generatedAt: new Date().toISOString(),
+        leaderboard: leaderboard.map((row) => ({
+          displayName: row.displayName,
+          played: row.played,
+          wins: row.wins,
+          draws: row.draws,
+          losses: row.losses,
+          points: row.points,
+          winRate: row.winRate
+        }))
+      };
+      const url = await publishPublicSnapshot(SYNC_PROJECT_ID, snapshot);
+      if (url) {
+        setPublishState({ status: "done", url });
+      } else {
+        setPublishState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setPublishState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Vue publique">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Public</p>
+          <h3>Vue publique du classement</h3>
+        </div>
+        <Eye size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Publie un classement en lecture seule sur votre serveur de synchronisation
+        auto-hébergé, accessible sans jeton d&apos;accès. Ne contient que le nom des
+        participants et leurs statistiques — aucun identifiant de plateforme, jeton ou
+        information privée d&apos;organisateur. Nécessite un serveur de synchronisation
+        déjà connecté ci-dessus.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour
+          publier une vue publique.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() ? (
+        <div className="credential-test-row">
+          <button
+            type="button"
+            className="compact-command primary-soft"
+            disabled={publishState.status === "publishing" || leaderboard.length === 0}
+            onClick={() => void handlePublish()}
+          >
+            Publier
+          </button>
+          {publishState.status === "publishing" ? <small>Publication en cours…</small> : null}
+          {publishState.status === "done" ? (
+            <small className="credential-test-success">{publishState.url}</small>
+          ) : null}
+          {publishState.status === "error" ? (
+            <small className="credential-test-error">{publishState.message}</small>
+          ) : null}
         </div>
       ) : null}
     </div>

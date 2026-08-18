@@ -232,3 +232,55 @@ async fn push_fails_with_an_access_token_from_a_different_project() {
     let result = sync::push_events(&base_url, "project_b", &token_for_a, &events).await;
     assert!(result.is_err());
 }
+
+/// End-to-end proof for Stage D: an organizer's installation publishes a
+/// leaderboard snapshot, and anyone — not just installations that joined
+/// the project — can read it back with no access token at all, at the
+/// exact URL public_snapshot_view_url() constructs.
+#[tokio::test]
+async fn a_published_public_snapshot_is_readable_by_anyone_with_no_access_token() {
+    let base_url = spawn_test_sync_server().await;
+    let project_id = "project_poolaupot";
+    let invite_code = create_project_and_invite(&base_url, project_id).await;
+    let token = sync::join(&base_url, project_id, &invite_code, "Installation A")
+        .await
+        .expect("join should succeed");
+
+    let snapshot = serde_json::json!({
+        "projectName": "PoolAuPot",
+        "generatedAt": "2026-08-19T09:00:00.000Z",
+        "leaderboard": [
+            { "displayName": "Nova", "played": 1, "wins": 1, "draws": 0, "losses": 0, "points": 3, "winRate": 1.0 }
+        ]
+    });
+
+    sync::publish_public_snapshot(&base_url, project_id, &token, &snapshot)
+        .await
+        .expect("publishing the snapshot should succeed");
+
+    let view_url = sync::public_snapshot_view_url(&base_url, project_id);
+    assert_eq!(
+        view_url,
+        format!("{base_url}/public/projects/{project_id}/view")
+    );
+
+    // Read it back over plain HTTP with no Authorization header at all --
+    // the point of "public".
+    let read_url = format!("{base_url}/public/projects/{project_id}");
+    let response = reqwest::Client::new()
+        .get(&read_url)
+        .send()
+        .await
+        .expect("public read request should complete");
+    assert!(response.status().is_success());
+    let body: serde_json::Value = response.json().await.expect("response should be json");
+    assert_eq!(body, snapshot);
+
+    // The static view page itself is also reachable with no token.
+    let view_response = reqwest::Client::new()
+        .get(&view_url)
+        .send()
+        .await
+        .expect("view page request should complete");
+    assert!(view_response.status().is_success());
+}

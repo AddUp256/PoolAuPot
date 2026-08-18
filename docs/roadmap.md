@@ -616,9 +616,65 @@ ever revisited.
 
 ### Stage D — Phase 8: public views and templates
 
-- [ ] Read-only public view surface (web-facing) that reveals no organizer-only
-      data — needs an explicit allow-list of fields per entity, not a
-      block-list.
+- [x] Read-only public view surface (web-facing), leaderboard only
+      (2026-08-19).
+
+      **Architecture decision:** public views ride on the existing
+      Stage C sync-server rather than introducing a second always-on
+      server concept. Building this into the desktop app itself would
+      mean the Tauri app has to keep running and be port-forwarded for
+      the view to be reachable — a poor fit for a desktop app, and a new
+      "the app is now also a public web server" surface with its own
+      exposure questions. `sync-server` is already the one component
+      designed to run continuously and be organizer-hosted; extending it
+      needed no new hosting/cost decision the way choosing to build
+      sync-server in the first place did.
+
+      A second, smaller decision: `sync-server` never computes the
+      leaderboard itself. Doing that server-side would mean re-deriving
+      match/participant read-model logic in Rust on the server — largely
+      duplicating the projector work Stage C already did in
+      `storage.rs` — and it would mean the server has to *understand*
+      event payloads to decide what's safe to expose, breaking the
+      opaque-payload trust boundary every other endpoint keeps. Instead:
+      the frontend, which already computes the leaderboard locally via
+      `computeLeaderboard` (`src/domain/leaderboard.ts`) for the on-screen
+      leaderboard panel, builds an allow-listed `PublicSnapshot` (project
+      name, generated-at timestamp, and `displayName`/`played`/`wins`/
+      `draws`/`losses`/`points`/`winRate` per row — no `participantId`,
+      no platform identities) and a new `PublicViewPanel`
+      (`src/App.tsx`, in the Setup Assistant) publishes it on demand via
+      a new `publish_public_snapshot` Tauri command
+      (`src-tauri/src/lib.rs` → `sync::publish_public_snapshot`). The
+      server (`sync-server/`) only ever stores and serves opaque JSON —
+      same trust model as `relayed_events` — via a new `public_snapshots`
+      table (one row per project, overwritten on each publish, not
+      appended) and three routes: `PUT /projects/:id/public-snapshot`
+      (authenticated with the same project access token as push/pull),
+      `GET /public/projects/:id` (no auth — the JSON), and
+      `GET /public/projects/:id/view` (no auth — a static,
+      project-agnostic HTML page that fetches the JSON client-side and
+      renders a table; every dynamic value goes through `textContent`,
+      never `innerHTML`, since a snapshot's contents, participant display
+      names in particular, aren't something the server can vouch for).
+
+      Verified end-to-end against a real running sync-server (not a
+      mock): `src-tauri/tests/sync_integration.rs` publishes a snapshot
+      with a real access token, then reads it back over plain HTTP with
+      **no** Authorization header at all — proving the "public" half
+      actually is — and confirms the static view page is reachable the
+      same way. 12 sync-server router tests cover auth-required-to-write /
+      no-auth-to-read, 404-before-publish, overwrite-not-append, and the
+      view page's content-type and markup. `PublicViewPanel` verified in
+      a browser preview (publish success showing the shareable URL, and
+      the error path) via direct DOM/click testing, same technique used
+      for `DiagnosticsPanel` earlier.
+
+      **Not built yet:** only the leaderboard is exposed — no bracket,
+      queue, or draw-result public views. No way to un-publish (only
+      overwrite). No rate limiting on the public read endpoints (same
+      accepted gap as the rest of `sync-server` — see the Stage C
+      "TLS/reverse-proxy... not automated" note, which applies here too).
 - [ ] Project templates: define what is copied (structure/config) vs. excluded
       by default (historical results, per Phase 8 acceptance).
 - [ ] Season duplication flow reusing the template mechanism.

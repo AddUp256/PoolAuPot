@@ -129,3 +129,24 @@ infeasible thanks to SHA-256's avalanche property. (`require_admin`
 originally compared the raw admin token directly rather than its hash;
 fixed during a 2026-08-18 security pass over the Stage B/C network and
 auth surfaces.)
+
+## Public Views (Stage D)
+
+`sync-server`'s `GET /public/projects/:id` and `GET /public/projects/:id/view`
+are the one part of that API deliberately reachable with **no** access
+token — that's the point of a public view. This is safe only because of
+where the allow-listing happens: the desktop app builds the published
+snapshot from `LeaderboardRow` (`src/domain/leaderboard.ts`), a shape
+that already excludes `participantId` and everything else not needed to
+render a public leaderboard, *before* it ever reaches the network. The
+server never decides what's safe to expose — it stores and serves
+whatever JSON it's given, same trust boundary as `relayed_events`. If a
+future public view exposes a different entity, the same rule applies:
+build the allow-listed shape client-side, don't ship a broader read model
+to the server and filter on the way out.
+
+The static HTML view page (`PUBLIC_SNAPSHOT_VIEW_HTML` in
+`sync-server/src/lib.rs`) writes every dynamic value — participant
+display names in particular — via `textContent`, never `innerHTML` or
+string-interpolated markup, since a snapshot's contents aren't something
+the server (or the page rendering it) can vouch for.

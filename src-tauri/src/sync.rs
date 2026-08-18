@@ -159,6 +159,47 @@ pub async fn pull_events(
         .map_err(|error| error.to_string())
 }
 
+/// Publishes (overwrites) a project's public view snapshot on the sync
+/// server. `snapshot` is opaque to this function — the caller (a Tauri
+/// command, see `lib.rs`) builds it from data the frontend already
+/// computed (the leaderboard), keeping the allow-list decision entirely
+/// on the desktop side rather than trusting the server to filter
+/// anything.
+pub async fn publish_public_snapshot(
+    base_url: &str,
+    project_id: &str,
+    access_token: &str,
+    snapshot: &serde_json::Value,
+) -> SyncResult<()> {
+    let url = format!(
+        "{}/projects/{project_id}/public-snapshot",
+        base_url.trim_end_matches('/')
+    );
+    let response = client()?
+        .put(url)
+        .bearer_auth(access_token)
+        .json(snapshot)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(describe_error_response(response).await);
+    }
+
+    Ok(())
+}
+
+/// The URL an organizer can share for anyone to view the published
+/// snapshot in a browser — no access token needed to read it. Pure string
+/// construction, no network call.
+pub fn public_snapshot_view_url(base_url: &str, project_id: &str) -> String {
+    format!(
+        "{}/public/projects/{project_id}/view",
+        base_url.trim_end_matches('/')
+    )
+}
+
 async fn describe_error_response(response: reqwest::Response) -> String {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
@@ -227,5 +268,26 @@ mod tests {
     async fn pull_events_fails_cleanly_when_the_server_is_unreachable() {
         let result = pull_events("http://127.0.0.1:1", "project_poolaupot", "token", None).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn publish_public_snapshot_fails_cleanly_when_the_server_is_unreachable() {
+        let snapshot = serde_json::json!({ "projectName": "x", "leaderboard": [] });
+        let result = publish_public_snapshot(
+            "http://127.0.0.1:1",
+            "project_poolaupot",
+            "token",
+            &snapshot,
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn public_snapshot_view_url_points_at_the_static_view_page() {
+        assert_eq!(
+            public_snapshot_view_url("http://mon-serveur:8787/", "project_poolaupot"),
+            "http://mon-serveur:8787/public/projects/project_poolaupot/view"
+        );
     }
 }

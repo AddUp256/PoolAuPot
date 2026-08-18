@@ -974,6 +974,40 @@ export async function pullRemoteEvents(projectId: string): Promise<PullRemoteEve
   return invoke<PullRemoteEventsSummary>("pull_remote_events", { projectId });
 }
 
+/** Allow-listed leaderboard row for the public view (Stage D) -- deliberately excludes participantId and anything else not needed to render a public leaderboard. */
+export interface PublicLeaderboardRow {
+  displayName: string;
+  played: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  points: number;
+  winRate: number;
+}
+
+export interface PublicSnapshot {
+  projectName: string;
+  generatedAt: string;
+  leaderboard: PublicLeaderboardRow[];
+}
+
+/**
+ * Publishes a project's public view snapshot to the configured sync
+ * server, overwriting whatever was published before. Requires a sync
+ * server to already be configured (`joinSyncServer`). Returns the
+ * shareable, unauthenticated URL on success.
+ */
+export async function publishPublicSnapshot(
+  projectId: string,
+  snapshot: PublicSnapshot
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<string>("publish_public_snapshot", { projectId, snapshot });
+}
+
 /**
  * Stores a secret (OAuth token, WebSocket password, ...) in the OS-native
  * credential store (Windows Credential Manager / macOS Keychain / Linux

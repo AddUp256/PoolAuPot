@@ -65,9 +65,17 @@ All bodies and responses are JSON, camelCase.
 | POST | `/projects/:id/join` | none (uses the invite code) | Redeem an invite code for a project-scoped access token (`{ inviteCode, label }` → `{ accessToken }`). |
 | POST | `/projects/:id/events` | access token for that project | Push a batch of events (`{ events: [...] }` → `{ acceptedCount }`). Idempotent: re-pushing an already-known event id is a no-op. |
 | GET | `/projects/:id/events?since=<eventId>` | access token for that project | Pull events after a cursor. Omit `since` for the full history. Ordered by server-assigned sequence, not by timestamp — events pushed in the same batch share one received-at timestamp, so timestamp ordering would be ambiguous. |
+| PUT | `/projects/:id/public-snapshot` | access token for that project | Publish (overwrite) the project's public view snapshot — an arbitrary JSON body, opaque to this server just like events. |
+| GET | `/public/projects/:id` | **none, by design** | Read the currently published snapshot as JSON. 404 if nothing has been published yet. |
+| GET | `/public/projects/:id/view` | **none, by design** | A static, project-agnostic HTML page that fetches the JSON endpoint above client-side and renders it as a leaderboard table. Every dynamic value is written via `textContent`, never `innerHTML`, since the snapshot's fields (participant display names in particular) aren't something this server can vouch for. |
 
 Access tokens and invite codes are only ever returned once, in the
 response to the call that created them; only their SHA-256 hash is stored.
+
+The two `/public/...` routes are the one part of this server meant to be
+reachable by anyone, not just an installation that joined the project —
+that's the whole point of a public view (see `../docs/roadmap.md` Stage
+D). Nothing else in this API is unauthenticated.
 
 ## Testing
 

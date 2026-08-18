@@ -342,3 +342,120 @@ async fn cursor_pagination_returns_events_from_the_same_batch_after_the_cursor()
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["id"], "event_2");
 }
+
+#[tokio::test]
+async fn publish_public_snapshot_requires_a_valid_project_access_token() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    create_project(&app, "p2").await;
+    let token_for_p1 = invite_and_join(&app, "p1").await;
+
+    let snapshot = json!({ "projectName": "Test", "generatedAt": "now", "leaderboard": [] });
+
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/projects/p1/public-snapshot",
+        None,
+        Some(snapshot.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/projects/p2/public-snapshot",
+        Some(&token_for_p1),
+        Some(snapshot),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn public_snapshot_returns_404_before_anything_is_published() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+
+    let (status, _) = send(&app, "GET", "/public/projects/p1", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn publish_and_fetch_public_snapshot_round_trip_with_no_auth_on_the_read_side() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token = invite_and_join(&app, "p1").await;
+
+    let snapshot = json!({
+        "projectName": "PoolAuPot",
+        "generatedAt": "2026-08-19T09:00:00.000Z",
+        "leaderboard": [
+            { "displayName": "Nova", "played": 3, "wins": 2, "draws": 0, "losses": 1, "points": 6, "winRate": 0.6666666666666666 }
+        ]
+    });
+
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/projects/p1/public-snapshot",
+        Some(&token),
+        Some(snapshot.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // No bearer token at all -- this is the public, unauthenticated read.
+    let (status, body) = send(&app, "GET", "/public/projects/p1", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, snapshot);
+
+    // Publishing again overwrites rather than appending.
+    let updated = json!({ "projectName": "PoolAuPot", "generatedAt": "later", "leaderboard": [] });
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/projects/p1/public-snapshot",
+        Some(&token),
+        Some(updated.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = send(&app, "GET", "/public/projects/p1", None, None).await;
+    assert_eq!(body, updated);
+}
+
+#[tokio::test]
+async fn public_snapshot_view_serves_a_static_html_page() {
+    let app = test_app();
+
+    let request = Request::builder()
+        .method("GET")
+        .uri("/public/projects/p1/view")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.expect("request should complete");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(content_type.starts_with("text/html"));
+
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body should read")
+        .to_bytes();
+    let html = String::from_utf8_lossy(&bytes);
+    // The page is static and project-agnostic -- it fetches
+    // /public/projects/<id> client-side rather than being templated
+    // server-side, so it doesn't need a real project to serve correctly.
+    assert!(html.contains("leaderboard-table"));
+    assert!(html.contains("/public/projects/"));
+}

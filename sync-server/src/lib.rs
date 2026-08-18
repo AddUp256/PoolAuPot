@@ -4,7 +4,8 @@ pub mod db;
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{get, post},
+    response::Html,
+    routing::{get, post, put},
     Json, Router,
 };
 use rusqlite::Connection;
@@ -77,6 +78,15 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/projects/{project_id}/events",
             post(push_events).get(pull_events),
+        )
+        .route(
+            "/projects/{project_id}/public-snapshot",
+            put(publish_public_snapshot),
+        )
+        .route("/public/projects/{project_id}", get(get_public_snapshot))
+        .route(
+            "/public/projects/{project_id}/view",
+            get(get_public_snapshot_view),
         )
         .with_state(state)
 }
@@ -277,6 +287,149 @@ async fn pull_events(
 
     Ok(Json(events))
 }
+
+/// Publishes (overwrites) the project's public view snapshot. The body is
+/// stored as opaque JSON, same trust boundary as `relayed_events` -- this
+/// server never interprets its shape, only the desktop app (which builds
+/// it) and the static page served by `get_public_snapshot_view` (which
+/// fetches it back over the public read endpoint) need to agree on what's
+/// inside. Gated by the same project-scoped access token as push/pull:
+/// only an installation that has joined the project can publish on its
+/// behalf.
+async fn publish_public_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_project_access(&headers, &state, &project_id).await?;
+
+    let connection = state.db.lock().await;
+    let timestamp = db::current_timestamp(&connection)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    db::upsert_public_snapshot(&connection, &project_id, &body.to_string(), &timestamp)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// No auth on purpose: this is the one endpoint meant to be reachable by
+/// anyone, not just installations that joined the project. Whatever was
+/// published is exactly what's returned -- the allow-listing happened on
+/// the desktop app's side when it built the snapshot, not here.
+async fn get_public_snapshot(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let connection = state.db.lock().await;
+    let record = db::find_public_snapshot(&connection, &project_id)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "no public snapshot has been published for this project".to_string(),
+        ))?;
+
+    Ok(Json(record.payload_json))
+}
+
+/// Serves a static, project-agnostic HTML page (`PUBLIC_SNAPSHOT_VIEW_HTML`)
+/// that fetches `get_public_snapshot` client-side and renders it. Keeping
+/// the rendering in static JS rather than server-side templating means
+/// this handler — like every other one that touches `payload_json` — never
+/// has to parse or trust the snapshot's contents; only the browser
+/// receiving its own fetch response does, and every dynamic value it
+/// writes goes through `textContent`, never `innerHTML`, since the
+/// snapshot's fields (organizer- and participant-supplied display names in
+/// particular) are not something this server can vouch for.
+async fn get_public_snapshot_view(Path(_project_id): Path<String>) -> Html<&'static str> {
+    Html(PUBLIC_SNAPSHOT_VIEW_HTML)
+}
+
+const PUBLIC_SNAPSHOT_VIEW_HTML: &str = r#"<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Classement</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 2rem; }
+  h1 { margin: 0 0 0.25rem; }
+  .meta { color: #94a3b8; font-size: 0.9rem; margin-bottom: 1.5rem; }
+  table { border-collapse: collapse; width: 100%; max-width: 640px; }
+  th, td { text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid #1e293b; }
+  th { color: #94a3b8; font-weight: 600; font-size: 0.85rem; text-transform: uppercase; }
+  tbody tr:first-child td { font-weight: 700; }
+  .error { color: #fca5a5; }
+</style>
+</head>
+<body>
+<h1 id="project-name">Classement</h1>
+<p class="meta" id="generated-at"></p>
+<table id="leaderboard-table" hidden>
+  <thead>
+    <tr><th>#</th><th>Participant</th><th>Pts</th><th>V</th><th>N</th><th>D</th><th>%V</th></tr>
+  </thead>
+  <tbody id="leaderboard-body"></tbody>
+</table>
+<p id="status"></p>
+<script>
+(function () {
+  var parts = window.location.pathname.split('/').filter(Boolean);
+  var projectId = parts[parts.length - 2];
+  var apiUrl = '/public/projects/' + encodeURIComponent(projectId);
+
+  fetch(apiUrl)
+    .then(function (response) {
+      if (!response.ok) {
+        throw new Error(
+          response.status === 404
+            ? "Aucune vue publique n'a encore ete publiee pour ce projet."
+            : 'Erreur ' + response.status
+        );
+      }
+      return response.json();
+    })
+    .then(function (snapshot) {
+      var projectName = typeof snapshot.projectName === 'string' ? snapshot.projectName : 'Classement';
+      document.getElementById('project-name').textContent = projectName;
+      document.title = projectName + ' - Classement';
+      if (typeof snapshot.generatedAt === 'string') {
+        document.getElementById('generated-at').textContent = 'Mis a jour : ' + snapshot.generatedAt;
+      }
+
+      var rows = Array.isArray(snapshot.leaderboard) ? snapshot.leaderboard : [];
+      var body = document.getElementById('leaderboard-body');
+      rows.forEach(function (row, index) {
+        var tr = document.createElement('tr');
+        var winRatePercent = Math.round((Number(row.winRate) || 0) * 100);
+        var cells = [
+          index + 1,
+          row.displayName,
+          row.points,
+          row.wins,
+          row.draws,
+          row.losses,
+          winRatePercent + '%'
+        ];
+        cells.forEach(function (value) {
+          var td = document.createElement('td');
+          td.textContent = String(value);
+          tr.appendChild(td);
+        });
+        body.appendChild(tr);
+      });
+      document.getElementById('leaderboard-table').hidden = false;
+    })
+    .catch(function (error) {
+      var status = document.getElementById('status');
+      status.textContent = error.message;
+      status.className = 'error';
+    });
+})();
+</script>
+</body>
+</html>
+"#;
 
 /// Compares the presented token against the admin token by hash rather
 /// than `==` on the raw secret. A direct string comparison short-circuits
