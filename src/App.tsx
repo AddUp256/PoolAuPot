@@ -124,6 +124,9 @@ import {
   exportDiagnosticsBundle,
   exportLocalProject,
   exportOfficialDrawAudit,
+  exportProjectTemplate,
+  importLocalProjectTemplate,
+  listLocalProjectTemplates,
   getDiagnosticsBundle,
   getProjectAssetLinks,
   getProjectAutomationRules,
@@ -173,6 +176,8 @@ import {
   type DiagnosticsBundle,
   type ExportOfficialDrawAuditSummary,
   type ExportSummary,
+  type ExportTemplateSummary,
+  type ImportTemplateSummary,
   type GameNameNormalizationSettings,
   type IdentityLinkRequestSummary,
   type IdentityPlatform,
@@ -1837,6 +1842,7 @@ export function App() {
             onSeedLocalProject={handleSeedLocalProject}
             onExportLocalProject={handleExportLocalProject}
             onImportLocalExport={handleImportLocalExport}
+            onProjectCreatedFromTemplate={() => void refreshPersistenceHealth()}
           />
           <DrawWorkbench
             preview={preview}
@@ -2152,6 +2158,7 @@ interface SetupAssistantProps {
   onSeedLocalProject(): void;
   onExportLocalProject(projectId: string): void;
   onImportLocalExport(fileName: string): void;
+  onProjectCreatedFromTemplate(): void;
 }
 
 function SetupAssistant({
@@ -2169,7 +2176,8 @@ function SetupAssistant({
   onToggleSource,
   onSeedLocalProject,
   onExportLocalProject,
-  onImportLocalExport
+  onImportLocalExport,
+  onProjectCreatedFromTemplate
 }: SetupAssistantProps) {
   return (
     <article className="panel setup-panel" id="settings">
@@ -2342,6 +2350,11 @@ function SetupAssistant({
       <SyncPanel />
       <PublicViewPanel leaderboard={leaderboard} projectName={localProjects[0]?.name ?? "PoolAuPot"} />
       <SeasonsPanel projectId={localProjects[0]?.id ?? null} />
+      <TemplatesPanel
+        projectId={localProjects[0]?.id ?? null}
+        projectName={localProjects[0]?.name ?? "PoolAuPot"}
+        onProjectCreated={onProjectCreatedFromTemplate}
+      />
       <DiagnosticsPanel />
     </article>
   );
@@ -3467,6 +3480,223 @@ export function SeasonsPanel({ projectId }: SeasonsPanelProps) {
       ) : null}
       {duplicateState.status === "error" ? (
         <small className="credential-test-error">{duplicateState.message}</small>
+      ) : null}
+    </div>
+  );
+}
+
+type TemplatesLoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded"; templates: LocalExportSummary[] }
+  | { status: "error"; message: string };
+
+type TemplatesExportState =
+  | { status: "idle" }
+  | { status: "exporting" }
+  | { status: "done"; summary: ExportTemplateSummary }
+  | { status: "error"; message: string };
+
+type TemplatesImportState =
+  | { status: "idle" }
+  | { status: "importing"; fileName: string }
+  | { status: "done"; summary: ImportTemplateSummary }
+  | { status: "error"; message: string };
+
+interface TemplatesPanelProps {
+  projectId: string | null;
+  projectName: string;
+  onProjectCreated(): void;
+}
+
+export function TemplatesPanel({ projectId, projectName, onProjectCreated }: TemplatesPanelProps) {
+  const [loadState, setLoadState] = useState<TemplatesLoadState>({ status: "idle" });
+  const [exportState, setExportState] = useState<TemplatesExportState>({ status: "idle" });
+  const [importState, setImportState] = useState<TemplatesImportState>({ status: "idle" });
+  const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadTemplates() {
+      setLoadState({ status: "loading" });
+
+      try {
+        const templates = await listLocalProjectTemplates();
+        if (!cancelled) {
+          setLoadState({ status: "loaded", templates });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setLoadState({
+            status: "error",
+            message: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+    }
+
+    void loadTemplates();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function refreshTemplates() {
+    try {
+      const templates = await listLocalProjectTemplates();
+      setLoadState({ status: "loaded", templates });
+    } catch {
+      // Keep whatever was already shown -- the export state above already
+      // reports the actual error to the user.
+    }
+  }
+
+  async function handleExport() {
+    if (!projectId) {
+      return;
+    }
+
+    setExportState({ status: "exporting" });
+
+    try {
+      const summary = await exportProjectTemplate(projectId);
+      if (summary) {
+        setExportState({ status: "done", summary });
+        await refreshTemplates();
+      } else {
+        setExportState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setExportState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  async function handleImport(template: LocalExportSummary) {
+    const draftName = nameDrafts[template.fileName]?.trim() || `${projectName} (copie)`;
+    setImportState({ status: "importing", fileName: template.fileName });
+
+    try {
+      const summary = await importLocalProjectTemplate(template.fileName, draftName);
+      if (summary) {
+        setImportState({ status: "done", summary });
+        onProjectCreated();
+      } else {
+        setImportState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setImportState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Modèles de projet">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Modèles</p>
+          <h3>Modèles de projet</h3>
+        </div>
+        <Save size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Exporte les réglages réutilisables du projet actif (classement, normalisation,
+        règles d&apos;automation, commandes de chat de la saison principale) dans un
+        modèle, puis crée un nouveau projet indépendant à partir d&apos;un modèle — sans
+        jamais copier participants, matchs ou historique.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour
+          gérer les modèles.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() ? (
+        <div className="credential-test-row">
+          <button
+            type="button"
+            className="compact-command primary-soft"
+            disabled={exportState.status === "exporting" || !projectId}
+            onClick={() => void handleExport()}
+          >
+            Exporter comme modèle
+          </button>
+          {exportState.status === "exporting" ? <small>Export en cours…</small> : null}
+          {exportState.status === "done" ? (
+            <small className="credential-test-success">
+              {exportState.summary.templateName} · {Math.ceil(exportState.summary.bytes / 1024)} Ko
+            </small>
+          ) : null}
+          {exportState.status === "error" ? (
+            <small className="credential-test-error">{exportState.message}</small>
+          ) : null}
+        </div>
+      ) : null}
+
+      {loadState.status === "loaded" ? (
+        <div className="local-export-list" aria-label="Modèles locaux">
+          {loadState.templates.length === 0 ? (
+            <div className="empty-local-project">
+              <span>Aucun modèle local</span>
+            </div>
+          ) : (
+            loadState.templates.map((template) => (
+              <div className="local-project-row" key={template.fileName}>
+                <div>
+                  <strong>{template.fileName}</strong>
+                  <small>{Math.ceil(template.bytes / 1024)} Ko</small>
+                </div>
+                <input
+                  type="text"
+                  aria-label={`Nom du projet créé depuis ${template.fileName}`}
+                  placeholder={`${projectName} (copie)`}
+                  value={nameDrafts[template.fileName] ?? ""}
+                  onChange={(event) =>
+                    setNameDrafts((current) => ({
+                      ...current,
+                      [template.fileName]: event.target.value
+                    }))
+                  }
+                />
+                <button
+                  type="button"
+                  className="compact-command"
+                  disabled={
+                    importState.status === "importing" &&
+                    importState.fileName === template.fileName
+                  }
+                  onClick={() => void handleImport(template)}
+                >
+                  Créer un projet
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      ) : null}
+      {loadState.status === "error" ? (
+        <small className="credential-test-error">{loadState.message}</small>
+      ) : null}
+
+      {importState.status === "done" ? (
+        <small className="credential-test-success">
+          Projet « {importState.summary.projectName} » créé.
+        </small>
+      ) : null}
+      {importState.status === "error" ? (
+        <small className="credential-test-error">{importState.message}</small>
       ) : null}
     </div>
   );

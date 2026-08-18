@@ -439,6 +439,60 @@ fn import_project_export_from_app_data(
         .map_err(|error| error.to_string())
 }
 
+/// Exports reusable structure/config only (Stage D) — never participants,
+/// matches, or other history. See `storage::export_project_template_to_directory`.
+#[tauri::command]
+fn export_project_template_to_app_data(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::ExportTemplateSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::export_project_template_to_directory(&path, &export_dir, &project_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_project_templates(
+    app: tauri::AppHandle,
+) -> Result<Vec<storage::LocalExportSummary>, String> {
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::list_project_templates(&export_dir).map_err(|error| error.to_string())
+}
+
+/// Creates a brand new project from a template file. See
+/// `storage::import_project_template_from_directory` — always mints a
+/// fresh project, unlike importing a full export, which refuses to
+/// overwrite an already-present project id.
+#[tauri::command]
+fn import_project_template_from_app_data(
+    app: tauri::AppHandle,
+    file_name: String,
+    new_project_name: String,
+) -> Result<storage::ImportTemplateSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("exports");
+    storage::import_project_template_from_directory(
+        &path,
+        &export_dir,
+        &file_name,
+        &new_project_name,
+    )
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn get_project_asset_links(
     app: tauri::AppHandle,
@@ -784,6 +838,9 @@ pub fn run() {
             list_official_draw_audit_exports,
             read_official_draw_audit_export_from_app_data,
             import_project_export_from_app_data,
+            export_project_template_to_app_data,
+            list_project_templates,
+            import_project_template_from_app_data,
             get_project_asset_links,
             update_project_asset_links,
             scan_local_asset_folder,

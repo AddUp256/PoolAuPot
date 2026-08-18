@@ -906,6 +906,68 @@ export async function updateProjectAssetLinks(
   return invoke<UpdateAssetLinksSummary>("update_project_asset_links", { projectId, links });
 }
 
+export interface ExportTemplateSummary {
+  projectId: string;
+  templateName: string;
+  path: string;
+  bytes: number;
+  exportedAt: string;
+}
+
+/**
+ * Exports reusable structure/config only (leaderboard settings,
+ * normalization rules, automation rules, the primary season's
+ * registration/chat commands) — never participants, matches, or other
+ * history, and never asset links (local file paths, not portable across
+ * installations).
+ */
+export async function exportProjectTemplate(
+  projectId: string
+): Promise<ExportTemplateSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ExportTemplateSummary>("export_project_template_to_app_data", { projectId });
+}
+
+export async function listLocalProjectTemplates(): Promise<LocalExportSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<LocalExportSummary[]>("list_project_templates");
+}
+
+export interface ImportTemplateSummary {
+  status: "created";
+  projectId: string;
+  projectName: string;
+  seasonId: string;
+  automationRuleCount: number;
+  eventId: string;
+}
+
+/**
+ * Creates a brand new, independent project from a template file. Unlike
+ * importing a full project export, this always creates a new project —
+ * running the same template twice produces two separate projects, never
+ * an "already present" no-op.
+ */
+export async function importLocalProjectTemplate(
+  fileName: string,
+  newProjectName: string
+): Promise<ImportTemplateSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ImportTemplateSummary>("import_project_template_from_app_data", {
+    fileName,
+    newProjectName
+  });
+}
+
 /**
  * Scans a local folder (non-recursive) for image files whose name matches a
  * known asset slot (`<slot-id>.png|gif|webp`). Never copies or reads file

@@ -1,6 +1,12 @@
 import { render, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { AssetLibraryPanel, IntegrationCredentialsPanel, SeasonsPanel, SyncPanel } from "./App";
+import {
+  AssetLibraryPanel,
+  IntegrationCredentialsPanel,
+  SeasonsPanel,
+  SyncPanel,
+  TemplatesPanel
+} from "./App";
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
@@ -42,6 +48,13 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
         endsAt: null,
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z"
+      }
+    ]),
+    listLocalProjectTemplates: vi.fn().mockResolvedValue([
+      {
+        fileName: "PoolAuPot-2026-01-01T00-00-00.000Z.poolaupot.template.json",
+        path: "C:/fake/exports/PoolAuPot-2026-01-01T00-00-00.000Z.poolaupot.template.json",
+        bytes: 1024
       }
     ])
   };
@@ -93,6 +106,24 @@ describe("SeasonsPanel mount load", () => {
 
     await waitFor(() => {
       expect(getByText("Championnat ouvert Yu-Gi-Oh! 2026")).toBeInTheDocument();
+    });
+  });
+});
+
+describe("TemplatesPanel mount load", () => {
+  it("lists local templates fetched on mount", async () => {
+    const { getByText } = render(
+      <TemplatesPanel
+        projectId="project_poolaupot"
+        projectName="PoolAuPot"
+        onProjectCreated={() => {}}
+      />
+    );
+
+    await waitFor(() => {
+      expect(
+        getByText("PoolAuPot-2026-01-01T00-00-00.000Z.poolaupot.template.json")
+      ).toBeInTheDocument();
     });
   });
 });

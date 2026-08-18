@@ -3514,6 +3514,279 @@ pub fn list_project_exports(export_dir: &Path) -> StorageResult<Vec<LocalExportS
     list_exports_with_suffix(export_dir, ".poolaupot.json")
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectTemplateAutomationRule {
+    label: String,
+    enabled: bool,
+    trigger: String,
+    actions: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectTemplateSeason {
+    name: String,
+    configuration: serde_json::Value,
+}
+
+/// A project template is deliberately a different, ID-less shape from
+/// `ProjectExport` — it captures reusable *structure/config* to start a
+/// brand new project from, not a snapshot of one specific project's
+/// state. Everything historical (participants, matches, queue entries,
+/// domain events, snapshots) is excluded by construction: there is no
+/// field for them here, so there is nothing to accidentally carry over,
+/// matching the Phase 8 acceptance criterion that templates do not copy
+/// historical results by default. Asset links are excluded too — their
+/// payload is a local absolute filesystem path, meaningful only on the
+/// installation that set it (the same reasoning already applied to why
+/// asset links are never projected during sync — see `docs/roadmap.md`
+/// Stage C).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectTemplate {
+    format: String,
+    format_version: i64,
+    exported_at: String,
+    app: String,
+    schema_version: i64,
+    template_name: String,
+    configuration: serde_json::Value,
+    automation_rules: Vec<ProjectTemplateAutomationRule>,
+    season: ProjectTemplateSeason,
+}
+
+fn build_project_template(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<ProjectTemplate> {
+    let project = query_project_record(connection, project_id)?;
+    let exported_at = current_timestamp(connection)?;
+    let schema_version = connection.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+
+    let primary_season_id = find_primary_season_id(connection, project_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("season for project {project_id}")))?;
+    let source_season = query_seasons(connection, project_id)?
+        .into_iter()
+        .find(|season| season.id == primary_season_id)
+        .ok_or_else(|| StorageError::NotFound(format!("season {primary_season_id}")))?;
+
+    let automation_rules = query_automation_rule_records(connection, project_id)?
+        .into_iter()
+        .map(|rule| ProjectTemplateAutomationRule {
+            label: rule.label,
+            enabled: rule.enabled,
+            trigger: rule.trigger,
+            actions: rule.actions,
+        })
+        .collect();
+
+    Ok(ProjectTemplate {
+        format: "poolaupot.project.template".to_string(),
+        format_version: 1,
+        exported_at,
+        app: "PoolAuPot".to_string(),
+        schema_version,
+        template_name: project.name,
+        configuration: project.configuration,
+        automation_rules,
+        season: ProjectTemplateSeason {
+            name: source_season.name,
+            configuration: source_season.configuration,
+        },
+    })
+}
+
+fn validate_project_template(template: &ProjectTemplate) -> StorageResult<()> {
+    if template.format != "poolaupot.project.template" {
+        return Err(StorageError::InvalidExport(format!(
+            "unsupported template format {}",
+            template.format
+        )));
+    }
+    if template.format_version != 1 {
+        return Err(StorageError::InvalidExport(format!(
+            "unsupported template version {}",
+            template.format_version
+        )));
+    }
+    if template.schema_version > LATEST_SCHEMA_VERSION {
+        return Err(StorageError::InvalidExport(format!(
+            "template schema {} is newer than local schema {}",
+            template.schema_version, LATEST_SCHEMA_VERSION
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTemplateSummary {
+    pub project_id: String,
+    pub template_name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub exported_at: String,
+}
+
+pub fn export_project_template_to_directory(
+    path: &Path,
+    export_dir: &Path,
+    project_id: &str,
+) -> StorageResult<ExportTemplateSummary> {
+    let connection = open_initialized_connection(path)?;
+    let template = build_project_template(&connection, project_id)?;
+    fs::create_dir_all(export_dir)?;
+
+    let file_name = format!(
+        "{}-{}.poolaupot.template.json",
+        sanitize_file_name(&template.template_name),
+        sanitize_file_name(&template.exported_at)
+    );
+    let export_path = export_dir.join(file_name);
+    let payload = serde_json::to_vec_pretty(&template)?;
+    fs::write(&export_path, &payload)?;
+
+    Ok(ExportTemplateSummary {
+        project_id: project_id.to_string(),
+        template_name: template.template_name,
+        path: export_path.display().to_string(),
+        bytes: payload.len() as u64,
+        exported_at: template.exported_at,
+    })
+}
+
+pub fn list_project_templates(export_dir: &Path) -> StorageResult<Vec<LocalExportSummary>> {
+    list_exports_with_suffix(export_dir, ".poolaupot.template.json")
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportTemplateSummary {
+    pub status: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub season_id: String,
+    pub automation_rule_count: usize,
+    pub event_id: String,
+}
+
+/// Creates a brand new project from a template — the first way to create
+/// a project in this app that isn't `seed_sample_project`'s hardcoded
+/// sample data or importing a full history export. Always mints fresh
+/// ids (project, season, every automation rule) rather than reusing
+/// anything from the template file, since running the same template
+/// twice should produce two independent projects, not a collision.
+pub fn import_project_template_from_directory(
+    path: &Path,
+    export_dir: &Path,
+    file_name: &str,
+    new_project_name: &str,
+) -> StorageResult<ImportTemplateSummary> {
+    let export_path =
+        safe_export_path_with_suffix(export_dir, file_name, ".poolaupot.template.json")?;
+    let payload = fs::read_to_string(export_path)?;
+    let template: ProjectTemplate = serde_json::from_str(&payload)?;
+    validate_project_template(&template)?;
+
+    let trimmed_name = new_project_name.trim();
+    if trimmed_name.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "project name cannot be empty".to_string(),
+        ));
+    }
+
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    let new_project_id = format!("project_{}", uuid::Uuid::new_v4());
+    let new_season_id = format!("season_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+
+    transaction.execute(
+        "INSERT INTO projects (id, name, local_state, sync_mode, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, 'active', 'manual', ?3, ?4, ?4)",
+        params![
+            new_project_id,
+            trimmed_name,
+            json_string(template.configuration)?,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO seasons (id, project_id, name, status, starts_at, ends_at, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', NULL, NULL, ?4, ?5, ?5)",
+        params![
+            new_season_id,
+            new_project_id,
+            template.season.name,
+            json_string(template.season.configuration)?,
+            now
+        ],
+    )?;
+
+    let mut automation_rule_count = 0usize;
+    for rule in &template.automation_rules {
+        let rule_id = format!("rule_{}", uuid::Uuid::new_v4());
+        transaction.execute(
+            "INSERT INTO automation_rules (id, project_id, label, enabled, trigger, actions_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                rule_id,
+                new_project_id,
+                rule.label,
+                if rule.enabled { 1_i64 } else { 0_i64 },
+                rule.trigger,
+                json_string(serde_json::Value::Array(rule.actions.clone()))?,
+                now
+            ],
+        )?;
+        automation_rule_count += 1;
+    }
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'project.created_from_template', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            new_project_id,
+            new_season_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "templateName": template.template_name,
+                "projectId": new_project_id,
+                "projectName": trimmed_name,
+                "seasonId": new_season_id,
+                "automationRuleCount": automation_rule_count
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(ImportTemplateSummary {
+        status: "created".to_string(),
+        project_id: new_project_id,
+        project_name: trimmed_name.to_string(),
+        season_id: new_season_id,
+        automation_rule_count,
+        event_id,
+    })
+}
+
 /// Writes any `Serialize` value (in practice, a diagnostics bundle
 /// assembled in `lib.rs` from both this module and `secrets.rs`) to its
 /// own timestamped file in `export_dir`. Generic rather than tied to a
@@ -10500,6 +10773,146 @@ mod tests {
         );
         assert!(value.get("oauthTokens").is_none());
         assert!(value.get("obsCredentials").is_none());
+
+        cleanup_database_files(&path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn project_template_export_excludes_all_historical_data() {
+        let path = test_database_path("project_template_export_excludes_history");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_template_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let summary = export_project_template_to_directory(&path, &export_dir, "project_poolaupot")
+            .expect("template export should pass");
+
+        assert_eq!(summary.template_name, "PoolAuPot");
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary.path).expect("template should read"))
+                .expect("template should parse");
+
+        // Structurally impossible to smuggle history in -- ProjectTemplate
+        // has no field for any of these -- but assert on the actual file
+        // contents anyway, not just the Rust type.
+        for excluded_key in [
+            "participants",
+            "matches",
+            "queueEntries",
+            "domainEvents",
+            "snapshots",
+            "platformIdentities",
+            "assetLinks",
+        ] {
+            assert!(
+                value.get(excluded_key).is_none(),
+                "template should not include {excluded_key}"
+            );
+        }
+        assert_eq!(value["season"]["configuration"]["joinCommand"], "!join");
+        assert_eq!(value["automationRules"].as_array().unwrap().len(), 5);
+
+        cleanup_database_files(&path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn project_template_import_creates_an_independent_project_with_no_history() {
+        let path = test_database_path("project_template_import_creates_project");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_template_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let export_summary =
+            export_project_template_to_directory(&path, &export_dir, "project_poolaupot")
+                .expect("template export should pass");
+        let templates = list_project_templates(&export_dir).expect("templates should list");
+        assert_eq!(templates.len(), 1);
+
+        let file_name = std::path::Path::new(&export_summary.path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let imported = import_project_template_from_directory(
+            &path,
+            &export_dir,
+            &file_name,
+            "Championnat printemps 2027",
+        )
+        .expect("template import should pass");
+
+        assert_eq!(imported.status, "created");
+        assert_eq!(imported.project_name, "Championnat printemps 2027");
+        assert_ne!(imported.project_id, "project_poolaupot");
+        assert_eq!(imported.automation_rule_count, 5);
+
+        let projects = list_projects(&path).expect("projects should list");
+        assert_eq!(
+            projects.len(),
+            2,
+            "the original seeded project plus the new one"
+        );
+        let new_project = projects
+            .iter()
+            .find(|project| project.id == imported.project_id)
+            .expect("the new project should be in the list");
+        assert_eq!(new_project.participant_count, 0);
+        assert_eq!(
+            new_project.event_count, 1,
+            "only project.created_from_template"
+        );
+
+        let new_project_rules = get_project_automation_rules(&path, &imported.project_id)
+            .expect("new project's automation rules should load");
+        assert_eq!(new_project_rules.rule_count, 5);
+        assert_eq!(new_project_rules.enabled_count, 3);
+
+        let new_project_matches = list_project_matches(&path, &imported.project_id)
+            .expect("new project's matches should list");
+        assert!(new_project_matches.is_empty());
+
+        // Running the same template again creates a second, independent
+        // project rather than colliding or being treated as "already
+        // present" the way a full export/import would be.
+        let imported_again = import_project_template_from_directory(
+            &path,
+            &export_dir,
+            &file_name,
+            "Championnat printemps 2027",
+        )
+        .expect("importing the same template twice should pass");
+        assert_ne!(imported_again.project_id, imported.project_id);
+
+        cleanup_database_files(&path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn project_template_import_rejects_an_empty_project_name() {
+        let path = test_database_path("project_template_import_rejects_empty_name");
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_template_{}", uuid::Uuid::new_v4()));
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let export_summary =
+            export_project_template_to_directory(&path, &export_dir, "project_poolaupot")
+                .expect("template export should pass");
+        let file_name = std::path::Path::new(&export_summary.path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let error = import_project_template_from_directory(&path, &export_dir, &file_name, "   ")
+            .expect_err("an empty project name should be rejected");
+
+        assert!(matches!(error, StorageError::InvalidInput(_)));
 
         cleanup_database_files(&path);
         let _ = fs::remove_dir_all(export_dir);

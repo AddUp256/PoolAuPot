@@ -710,15 +710,69 @@ ever revisited.
       `IntegrationCredentialsPanel`/`AssetLibraryPanel`/`SyncPanel`
       already are, not via the browser).
 
-      **Not built yet:** full project templates (bootstrapping a *new*
-      project, potentially on a different installation, from a
-      structure/config-only export) — this needs its own design pass on
-      what's portable across installations (asset link file paths, for
-      one, are local absolute paths and wouldn't be, the same concern
-      already documented for why they're excluded from Stage C sync).
-      No UI yet for creating a season from scratch (only duplicating an
-      existing one) — there was no season-creation flow before this at
-      all, seasons were only ever seeded.
+      **Not built yet:** no UI for creating a season from scratch (only
+      duplicating an existing one) — there was no season-creation flow
+      before this at all, seasons were only ever seeded.
+
+- [x] Project templates: bootstrapping a *new* project (2026-08-19) —
+      the piece the season-duplication entry above deferred.
+
+      A template is deliberately a different, ID-less shape from the
+      existing full project export (`ProjectExport`/`.poolaupot.json`):
+      it captures reusable structure/config to *start* a project from,
+      not a snapshot of one project's state. `ProjectTemplate`
+      (`storage.rs`) has no field at all for participants, matches,
+      queue entries, domain events, or snapshots — nothing to
+      accidentally carry over, satisfying "templates do not copy
+      historical results" by construction rather than by filtering.
+      Asset links are excluded for the same reason they're excluded from
+      Stage C sync: their payload is a local absolute filesystem path,
+      meaningful only on the installation that set it.
+
+      What a template *does* capture: the project's own
+      `configuration_json` (project type, sources, leaderboard
+      tie-breakers, game-name normalization), every automation rule
+      (label/trigger/actions, not the DB-assigned id), and the primary
+      season's own `configuration_json` (registration state, chat
+      commands) — reusing the exact same "season template" concept
+      `duplicate_season` established just above. `export_project_template_to_directory`
+      writes it as `<name>-<timestamp>.poolaupot.template.json`;
+      `import_project_template_from_directory` always mints a *fresh*
+      project id, season id, and per-rule id — unlike importing a full
+      export, which refuses to overwrite an already-present project id,
+      running the same template twice deliberately produces two
+      independent projects, since that's the actual use case (a
+      recurring tournament format, reused season after season).
+
+      This is also the first way to create a project in this app that
+      isn't `seed_sample_project`'s hardcoded sample data or importing a
+      full history export — there was no minimal "create a blank
+      project" primitive before this either.
+
+      Tauri commands: `export_project_template_to_app_data`,
+      `list_project_templates`, `import_project_template_from_app_data`.
+      New `TemplatesPanel` in the Setup Assistant (export button, local
+      template list, per-template rename field + "Créer un projet"
+      button); importing calls back up to `App` via an
+      `onProjectCreated` prop so the newly created project shows up in
+      "Projets locaux" without a manual reload — the same
+      refresh-after-mutate pattern already used for the existing
+      export/import flow (`handleImportLocalExport` →
+      `refreshPersistenceHealth`), not a new one invented for this.
+
+      3 new `storage.rs` tests (export excludes every historical field —
+      asserted against the actual JSON file, not just the Rust type;
+      import creates an independent project with zero participants/
+      matches and the right automation rule count; importing the same
+      template twice yields two different project ids; empty name
+      rejected) plus a Vitest mount-load test for `TemplatesPanel`
+      (same browser-stub-race reasoning as `SeasonsPanel`).
+
+      **Not built yet:** no cross-installation portability check beyond
+      excluding asset links — if a future template field turns out to
+      reference something installation-specific, it needs the same
+      scrutiny. No template deletion/management UI (only export, list,
+      and import).
 
 ### Stage E — Phase 9: hardening and beta
 
