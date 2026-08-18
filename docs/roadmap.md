@@ -1386,3 +1386,97 @@ ever revisited.
       from Authenticode/notarization). No automated version bumping or
       changelog generation — `tauri.conf.json`/`package.json` versions
       are still bumped by hand before tagging.
+
+### Stage F — Product/UI/UX corrective compliance (kicked off 2026-08-19)
+
+**Why this stage exists.** Every `[x]` above is backed by real code and
+real tests — re-verified independently in `docs/audit-2026-08-19.md`,
+which cross-checked every cited test name against the actual codebase
+before that document was written. The work these checkmarks describe
+genuinely happened. What this stage adds is a **stricter, separate bar**:
+a phase's original acceptance criteria (e.g. Phase 6's "OBS scene/source
+catalog sync is modelled locally with mock data before live WebSocket
+credentials are introduced") could be — and were — satisfied by
+something that is not yet the finished product experience. Full
+architecture, phased plan, and honest scope decisions (in particular: the
+draw engine implements exactly one system today, weighted-without-
+replacement, single or block-structured — bracket/Swiss/round-robin/
+elimination/pools/seeding/teams/draft do not exist in code, and building
+eight new tournament engines is out of scope for a UX-corrective pass)
+are in `docs/ux-corrective-roadmap.md`. This section is the roadmap-side
+tracking entry for that plan's phases (UX-R1 through UX-R15), following
+the same `[x]`/`[ ]` convention as Stages A-E.
+
+**A feature is no longer "done" just because the domain exists, a mock
+works, the technical component exists, or one unit test passes.** Where
+a requirement concerns real-world usage, acceptance now also requires,
+and must be checked for each feature area before it's marked `[x]`:
+
+- **Presence in the right journey** — the control appears where the
+  organizer actually needs it during that journey (Control Room during a
+  live session, Administration for one-time setup, Dock for stream
+  operation), not wherever it happened to be added.
+- **Absence when unused** — a project whose Feature Manifest disables a
+  capability shows *no trace* of it (no grayed-out button, no empty
+  section, no mention) in the operational surfaces (Control Room, Dock).
+  Data and engine stay intact; only presentation is gated.
+- **Ergonomics** — the primary action for the current state is visually
+  dominant; secondary/rare actions do not compete with it for attention.
+- **Responsive behavior** — verified, not assumed, at the breakpoints
+  named in `docs/ux-corrective-roadmap.md` §4.2, with real layout changes
+  (reflow, label shortening, section collapse), not just shrinking.
+- **Dock availability** — if a control is needed during a live stream, it
+  must work in the dedicated Dock view, not merely be theoretically
+  reachable by squeezing the desktop Administration screen.
+
+**Named reconciliations** (mission brief §88's own examples, applied
+here explicitly rather than left implicit):
+- A real OBS WebSocket client (Stage B) proves *connectivity*; it is not
+  a finished OBS integration until the scene/source catalog it drives is
+  real, not mocked — tracked as UX-R12.
+- Showing Twitch/OBS/etc. status on a desktop page (`HealthStrip`,
+  `.dock` section in the single-page layout) is not a Stream Dock — a
+  dedicated, width-tested view is required — tracked as UX-R7.
+- `SetupAssistant`'s "Configuration active" card is not a creation
+  wizard: it has no steps, no conditional questions, and its `SetupType`
+  selector (`leaderboard`/`bracket`/`matchmaking`/`advanced`) is
+  currently a cosmetic label with zero effect on rendering or
+  persistence — confirmed by code inspection, not assumed. A real wizard
+  is tracked as UX-R3.
+- Owning a capable dice engine (`src/domain/dice.ts`) does not mean a
+  dice control belongs in every project's Control Room — it must be
+  gated by the Feature Manifest (UX-R1/R4) like every other optional
+  capability.
+
+**Tracking (see `docs/ux-corrective-roadmap.md` for full detail per
+phase — file paths, exact acceptance tests, what's reused vs. newly
+built):**
+
+- [ ] UX-R1 — Feature Manifest (schema, persistence via the existing
+      `configuration.changed`/scope pattern, sync projector).
+- [ ] UX-R2 — Project Hub launch screen.
+- [ ] UX-R3 — Real project-creation wizard (progressive disclosure).
+- [ ] UX-R4 — Feature-Manifest-driven conditional navigation.
+- [ ] UX-R5 — Administration / Control Room separation.
+- [ ] UX-R6 — Control Room state machine.
+- [ ] UX-R7 — Stream Dock, dedicated responsive view.
+- [ ] UX-R8 — Leaderboard admin/live/compact/public views.
+- [ ] UX-R9 — Simulation/Diagnostics/Tools relocation.
+- [ ] UX-R10 — Identity decisions, configurable ban scope, granular
+      permissions, link-based invitations.
+- [ ] UX-R11 — Streamer.bot/Mix It Up as optional per-installation
+      acquisition modes, plus a new local HTTP API (none exists in the
+      shipped app today — `axum` is currently a dev-only dependency used
+      solely to spawn `sync-server` in integration tests).
+- [ ] UX-R12 — Real OBS scene/source catalog wired into the UI.
+- [ ] UX-R13 — No-show/replacement/PANIC controls.
+- [ ] UX-R14 — E2E scenario tests (mission brief's scenarios A-J) and
+      responsive verification at named breakpoints.
+- [ ] UX-R15 — Existing-project migration, final documentation pass,
+      Definition-of-Done verification.
+
+**Baseline before this stage's work began (2026-08-19):** 240 automated
+tests passing (85 frontend + 123 `src-tauri` + 32 `sync-server`) — see
+`docs/ux-corrective-roadmap.md` §0. This number is the floor: any
+regression below it must be explicitly justified in the commit that
+causes it, not silently accepted.

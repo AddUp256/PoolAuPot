@@ -1,0 +1,286 @@
+# Roadmap corrective UX/Produit — PoolAuPot
+
+**Date :** 2026-08-19
+**Déclencheur :** mission de refonte corrective complète (voir résumé §0). Le moteur métier est riche et testé ; l'expérience produit ne reflète pas le principe « configuration très riche, utilisation quotidienne extrêmement simple ». Ce document planifie la correction, sans réécrire le moteur existant.
+
+**Statut du document :** plan de référence. Chaque phase UX-R*, une fois implémentée, est cochée ici avec preuves (fichiers, tests), suivant exactement la convention déjà en usage dans `docs/roadmap.md`.
+
+---
+
+## 0. Baseline vérifiée avant toute modification (2026-08-19)
+
+Exécutée avant d'écrire une seule ligne de code de cette refonte, conformément à la mission :
+
+```
+Frontend (Vitest)         : 85 tests, 17 fichiers — tous passants
+src-tauri (cargo test)    : 116 unitaires + 7 intégration = 123 — tous passants
+sync-server (cargo test)  : 8 unitaires + 24 intégration = 32 — tous passants
+Total                     : 240 tests passants
+```
+
+Toute régression sur ces 240 tests devra être explicitement justifiée dans le commit qui la cause — pas de dérive silencieuse.
+
+---
+
+## 1. Inventaire de l'existant (ce qui est réutilisé, pas réécrit)
+
+### 1.1 Frontend actuel (`src/App.tsx`, 6116 lignes, `src/styles.css`, 2722 lignes)
+
+- **Aucun routeur** (pas de react-router). Une seule page continue : `App()` → `.app-shell` → `.workspace` → `.dashboard-grid`, avec une nav latérale faite de liens d'ancrage CSS (`#dock`, `#participants`, `#draw`, `#matches`, `#chat`, `#automation`, `#leaderboard`, `#settings`) — pas de démontage, tout est toujours dans le DOM.
+- **20 panneaux** montés sans condition : `SetupAssistant` (qui imbrique lui-même `IntegrationCredentialsPanel`, `AssetLibraryPanel`, `SyncPanel`, `SyncConflictsPanel`, `SyncPresencePanel`, `PublicViewPanel`, `SeasonsPanel`, `TemplatesPanel`, `DiagnosticsPanel`), `DrawWorkbench` (+ `OfficialDrawReplayPanel`), `ParticipantPanel`, `MatchPanel`, `ChatCommandPanel`, `AutomationPanel`, `LeaderboardPanel`, `ActivityPanel`. Plus `HealthStrip` (bandeau d'état santé en tête).
+- **`SetupType`** (`leaderboard | bracket | matchmaking | advanced`, `App.tsx:219`) existe mais est **100 % cosmétique** : jamais envoyé à une commande Tauri, jamais persisté, ne change ni le rendu ni le moteur utilisé. C'est le symptôme exact du problème décrit dans la mission.
+- Aucune notion de Feature Manifest, de type de projet persisté, ou de gate conditionnel. Confirmé par recherche exhaustive.
+- Un design system CSS existe déjà, panneau par panneau (`.panel`, `.credential-field`, `.candidate-list`, `.match-list`, etc. — voir inventaire complet en annexe de session), mais aucune classe pour Dock/Control Room/Project Hub/vue publique dédiés.
+- Media queries existantes (`1180px`, `820px`, `prefers-reduced-motion`) : reflow visuel seulement, pas de logique de largeur en JS, pas de gating de fonctionnalité.
+
+**Décision : ce CSS et ces composants sont réutilisés, redécoupés et recomposés — pas réécrits.** Un panneau comme `MatchPanel` ou `ParticipantPanel` garde sa logique interne ; ce qui change est *où* et *quand* il est monté.
+
+### 1.2 Backend actuel (`src-tauri/src/storage.rs` 12044 lignes, `lib.rs` 959 lignes)
+
+- **61 commandes Tauri** enregistrées, couvrant projets, saisons, participants, liaison d'identité, chat, files, matchs, tirages officiels, réglages (classement/normalisation), automatisation, export/import/templates, assets, secrets, OBS (connectivité), OAuth (fondation), synchronisation (9 commandes).
+- **16 tables SQLite**, dont `domain_events` (event-sourcing), `platform_identities`/`identity_link_requests` (liaison multi-plateforme — state machine `pending → approved | rejected` déjà conforme au besoin du §10 de la mission), `automation_rules`, `asset_links`, `sync_conflicts`.
+- **`projects.configuration_json`** est un blob JSON libre, mais seuls deux scopes sont réellement branchés aujourd'hui : `"leaderboard"` et `"gameNameNormalization"`, chacun round-trippé via un événement `configuration.changed` à `scope` discriminant, avec projecteur de synchronisation dédié. **C'est le patron exact à réutiliser pour le Feature Manifest** (voir §3).
+- **Moteur de tirage : un seul système implémenté.** `poolaupot.weighted-without-replacement.v1` (tirage pondéré simple) et sa variante `structured` (mêmes poids, répartis en blocs nommés — ex. "Table principale" + "Remplaçant"). **Aucune trace de bracket, round-robin, suisse, élimination, poules, seeding, équipes, draft — ni dans `drawEngine.ts`, ni côté Rust.** `SetupType` liste `"bracket"`/`"matchmaking"` comme labels, sans logique derrière.
+- **Bannissement** : un simple champ `participants.status ∈ {active, deregistered, banned, archived}`, portée projet uniquement. Pas de table de modération dédiée, pas de portée session/saison configurable, pas de raison/modérateur/expiration.
+- **Aucune API HTTP locale** dans l'app Tauri elle-même (`axum` n'est qu'une dépendance de test pour `sync-server`, jamais montée dans l'app livrée).
+
+**Décision : réutiliser tel quel** le moteur de tirage pondéré, la state machine d'identité, le patron `configuration.changed`/scope, l'event-sourcing, la synchronisation. **Construire à neuf, en le documentant comme tel** : le Feature Manifest (persistance neuve mais patron réutilisé), l'API HTTP locale (n'existe pas), la portée de bannissement configurable (n'existe pas), tout système de tournoi autre que le tirage pondéré (n'existe pas).
+
+---
+
+## 2. Écart assumé avec la lettre de la mission — systèmes de tournoi
+
+Le §13 de la mission demande de pouvoir sélectionner, à la création du projet, parmi : tirage aléatoire, aléatoire pondéré, matchmaking, matchmaking pondéré, rotation équitable, FIFO, round-robin, double round-robin, système suisse, élimination directe, double élimination, poules, seeding, équipes, draft, systèmes personnalisés.
+
+**Réalité du moteur :** seul le tirage pondéré (simple ou en blocs) existe. Construire les 14 autres systèmes serait un *développement de moteurs entièrement nouveaux*, pas une refonte UX — cela contredirait directement la règle de conservation de la mission elle-même (§94 : *"ne pas remplacer une architecture stable... privilégier réutilisation... plutôt qu'une réécriture massive sans justification"*, et §90 : *"Réutiliser au maximum ce qui existe"*).
+
+**Décision retenue, appliquée dans tout ce document :**
+1. Le sélecteur de systèmes de l'assistant (§13, UX-R3) **n'offre comme choix immédiatement fonctionnels que ce qui existe réellement** : *Tirage pondéré* et *Tirage pondéré structuré (par blocs)*.
+2. Les autres systèmes nommés dans la mission apparaissent dans le sélecteur **comme des entrées visibles mais marquées « Bientôt disponible »**, sélectionnables pour intention (elles alimentent le Feature Manifest en vue d'un futur moteur) mais qui n'activent aucune UI opérationnelle tant que le moteur correspondant n'existe pas. Ceci évite deux écueils : mentir en prétendant qu'un système fonctionne, ou faire disparaître silencieusement une exigence explicite du cahier des charges.
+3. Chaque système "Bientôt disponible" est documenté dans `docs/roadmap.md` (nouvelle section, voir §9 de ce document) avec son propre item non coché, au même niveau d'honnêteté que les autres lacunes déjà documentées (adaptateurs chat réels, signature de release).
+4. Le projet de démonstration Yu-Gi-Oh! (§15 de la mission, UX-R3/R15) utilise exclusivement le tirage pondéré — c'est également le cas d'usage réel décrit, donc aucun écart n'affecte ce scénario précis.
+
+Cette décision est révisable : si le porteur du projet confirme vouloir un développement de moteurs de tournoi supplémentaires, cela devient un chantier séparé, dimensionné et planifié pour lui-même — pas absorbé silencieusement dans cette refonte UX.
+
+---
+
+## 3. Feature Manifest — conception
+
+### 3.1 Principe de persistance : réutiliser le patron `configuration.changed`
+
+Un nouveau scope `"featureManifest"` dans `projects.configuration_json`, exactement sur le modèle de `"leaderboard"`/`"gameNameNormalization"` :
+
+- `get_project_feature_manifest(projectId) -> ProjectFeatureManifest` (commande Tauri, lecture)
+- `update_project_feature_manifest(projectId, manifest) -> UpdateFeatureManifestSummary` (commande Tauri, écriture, valide, journalise un événement `configuration.changed` à `scope: "featureManifest"`, audité comme les deux scopes existants)
+- Projecteur `apply_feature_manifest_changed` dans `apply_configuration_changed` (storage.rs), pour que le manifeste se synchronise entre organisateurs comme tout autre réglage partagé — cohérent avec le §21 de la mission (« Projet partagé » inclut les règles/systèmes).
+
+Pas de nouvelle table : le manifeste est un réglage de projet comme un autre, pas une entité distincte. Ceci respecte directement la règle de réutilisation.
+
+### 3.2 Forme du type (TypeScript, miroir Rust en `serde` camelCase comme le reste du projet)
+
+```ts
+export interface ProjectFeatureManifest {
+  schemaVersion: 1;
+
+  // Utilisé pour distinguer "assistant jamais passé" (projets pré-refonte,
+  // voir UX-R15) de "assistant passé, tout désactivé volontairement".
+  configuredAt: string | null;
+
+  seasons: boolean;
+  publicLeaderboard: boolean;
+
+  registration: {
+    manual: boolean;
+    csv: boolean;
+    twitch: boolean;
+    youtube: boolean;
+  };
+
+  queue: boolean;
+
+  draw: {
+    weighted: boolean;            // réellement implémenté
+    weightedStructured: boolean;  // réellement implémenté (tirages secondaires/blocs)
+    // Le reste n'active aucune UI tant que non implémenté -- voir §2.
+    // "true" ici signifie seulement "intention déclarée à la création".
+    bracket: boolean;
+    swiss: boolean;
+    roundRobin: boolean;
+    doubleRoundRobin: boolean;
+    singleElimination: boolean;
+    doubleElimination: boolean;
+    pools: boolean;
+    seeding: boolean;
+    teams: boolean;
+    draft: boolean;
+  };
+  allowDrawSystemSwitch: boolean; // §14 -- change de système en cours de projet
+
+  secondaryDraws: boolean;   // §16 -- tirage de règle indépendant du pool joueurs
+  chainedDraws: boolean;     // §17 -- chaînage tirage → règle → dés → automation
+  dice: boolean;
+
+  obs: boolean;
+  chatAutomation: boolean;
+  externalAutomation: {
+    streamerBot: boolean;
+    mixItUp: boolean;
+  };
+
+  synchronization: boolean;
+}
+```
+
+Rust : `struct ProjectFeatureManifest` équivalente dans `storage.rs`, `#[serde(rename_all = "camelCase")]`, validée par une fonction `validate_feature_manifest` sur le même modèle que `validate_leaderboard_settings`/`validate_game_name_normalization_settings` déjà existantes (cohérence avec le style du fichier).
+
+### 3.3 Ce que le manifeste contrôle
+
+Concrètement, dans le frontend : un hook `useFeatureManifest(projectId)` (ou état déjà chargé au niveau `App`) exposé aux composants de navigation et de rendu conditionnel. Le manifeste ne contrôle jamais la présence des *données* (les tables SQLite existent toujours, les données ne sont jamais perdues quand une fonctionnalité est désactivée — §1 de la mission : « une fonctionnalité peut être... cachée... sans supprimer son moteur ») — il contrôle uniquement ce qui est monté dans l'arbre React et quelles entrées de navigation existent.
+
+---
+
+## 4. Architecture d'écrans cible
+
+Six espaces distincts (§19 de la mission), remplaçant la page unique actuelle :
+
+| Espace | Rôle | Composants existants réutilisés |
+|---|---|---|
+| **A. Project Hub** | Créer / rejoindre / importer / ouvrir un projet récent | `TemplatesPanel` (logique d'import/export réutilisée), `list_projects`/`seed_sample_project` (existants) |
+| **B. Administration** | Configuration complète, sections gatées par le Feature Manifest | Tous les panneaux `Setup*`/`*Panel` existants, redistribués en rubriques |
+| **C. Control Room** | Pilotage opérationnel d'une session, machine à états | `DrawWorkbench`, `MatchPanel`, `ChatCommandPanel` (parties opérationnelles), nouvelle enveloppe état |
+| **D. Stream/Dock** | Vue compacte dédiée OBS, responsive réel | Nouveau, réutilise les données déjà chargées par Control Room |
+| **E. Leaderboard/Consultation** | Lecture du classement (desktop/dock/public) | `LeaderboardPanel`, `PublicViewPanel` (logique de publication déjà existante) |
+| **F. Outils** | Simulation, diagnostics, mocks, audits techniques | `DiagnosticsPanel`, `ChatCommandPanel` (partie simulateur), seed, exports techniques |
+
+Navigation entre espaces : introduite en UX-R4 (voir §5), sans dépendance à un routeur externe si un simple état `currentView` suffit — décision technique prise au moment de l'implémentation, pas figée ici a priori (cohérent avec la règle « adapter si l'architecture impose un autre ordre, mais expliquer »).
+
+### 4.1 Machine à états du Control Room (§22-25 de la mission)
+
+États proposés, dérivés directement des données déjà modélisées (`participation_queues.state`, `matches.status`, `snapshots` de tirage) :
+
+```
+preparation
+  → participation_ouverte (queue.state = "open")
+  → participation_fermee (queue.state = "closed")
+  → tirage_pret (candidats suffisants, aucune contrainte bloquante)
+  → tirage_termine (snapshot de tirage existe, non encore acté en match)
+  → attente_joueurs (match créé, aucun résultat)
+  → partie_en_cours (statut interne, optionnel selon feature "dice"/"secondaryDraws")
+  → attente_resultat
+  → inter_partie (résultat saisi, retour à tirage_pret ou participation_ouverte)
+```
+
+Chaque état détermine une **action principale unique**, visuellement dominante (§72 de la mission), calculée côté frontend à partir de l'état des tables existantes — pas de nouvelle colonne "état de session" en base, l'état est dérivé, pas stocké (évite une source de vérité dupliquée).
+
+### 4.2 Modèle du Dock (§29-33, §7 de la mission)
+
+Nouvelle route/vue, pas une largeur réduite de l'administration. Breakpoints réels (pas seulement une réduction visuelle) :
+
+```
+< 340px  : identité + état + timer + action principale seulement
+340-419  : + un bloc secondaire (tirage OU activité, au choix contextuel)
+420-499  : + santé des intégrations compacte (symboles, pas juste couleur)
+≥ 500px  : + activité récente scrollable indépendamment
+```
+
+Zones fixes : identité projet, état courant, timer, action principale. Zones à défilement indépendant : activité, participants (si affichés), classement compact.
+
+---
+
+## 5. Phases UX-R1 → UX-R15
+
+Chaque phase suit le format déjà en usage dans `docs/roadmap.md` : problème → fichiers concernés → plan, avant implémentation ; puis vérification (typecheck/lint/tests/build) et documentation après. Ordre repris de la mission, avec une justification quand il diffère.
+
+### UX-R1 — Feature Manifest (fondation)
+**Fichiers :** `src-tauri/src/storage.rs` (type, validation, get/update, projecteur), `src-tauri/src/lib.rs` (2 commandes), `src/infrastructure/localPersistence.ts` (wrappers TS), tests Rust + Vitest.
+**Critère d'acceptation :** un manifeste par défaut est créé pour tout nouveau projet ; lecture/écriture round-trip ; synchronisé entre organisateurs (test d'intégration réel, comme les autres scopes) ; un projet existant sans manifeste ne casse rien (valeur par défaut permissive tant que UX-R15 n'a pas migré).
+**Ne dépend d'aucune autre phase.** Fondation de tout le reste.
+
+### UX-R2 — Project Hub
+**Fichiers :** `src/App.tsx` (nouveau composant `ProjectHub`, point d'entrée conditionnel), CSS nouveau.
+**Critère d'acceptation :** au lancement sans projet, le Project Hub s'affiche, pas l'écran opérationnel actuel. Aucune trace de SQLite/OBS/tokens/seed/mocks visible à cet écran (vérifié par un test de rendu qui échoue si ces textes apparaissent).
+
+### UX-R3 — Assistant de création
+**Fichiers :** nouveau composant wizard, écrit le Feature Manifest (UX-R1) à la fin.
+**Critère d'acceptation :** progressive disclosure vérifiable par test (sélectionner "aucune inscription chat" masque les questions OAuth/commandes) ; le préréglage "Championnat ouvert Yu-Gi-Oh!" produit un manifeste correspondant exactement au §15 de la mission ; les systèmes de tirage non implémentés sont visibles mais étiquetés, jamais présentés comme actifs (§2 de ce document).
+
+### UX-R4 — Navigation conditionnelle
+**Fichiers :** `src/App.tsx` (nouvelle nav pilotée par le manifeste), suppression du montage inconditionnel des panneaux.
+**Critère d'acceptation :** test direct — deux manifestes différents (dés actif/inactif, OBS actif/inactif) produisent deux arbres rendus mesurablement différents (assertions `queryByText`/`queryByRole` absentes, pas seulement `disabled`).
+
+### UX-R5 — Séparation Admin / Control Room
+**Fichiers :** éclatement de `SetupAssistant` en rubriques d'administration + nouvel espace Control Room.
+**Critère d'acceptation :** aucune configuration (identifiants, sync, assets) n'apparaît dans le Control Room ; la gestion normale d'une session ne nécessite pas d'ouvrir l'administration (scénario manuel documenté, §80 mission).
+
+### UX-R6 — Machine à états Control Room
+Voir §4.1. **Critère d'acceptation :** test par état — chaque état affiche l'action principale attendue et masque les actions non pertinentes.
+
+### UX-R7 — Dock responsive
+Voir §4.2. **Critère d'acceptation :** tests de rendu aux largeurs 320/360/420/500/768px (jsdom + resize simulé ou vérification CSS ciblée) ; aucune action essentielle inaccessible à aucune largeur testée.
+
+### UX-R8 — Leaderboard responsive
+**Fichiers :** `LeaderboardPanel` décliné en variantes admin/live/compact/publique, réutilisant `computeLeaderboard` (`src/domain/leaderboard.ts`, inchangé).
+**Critère d'acceptation :** la vue compacte réduit les colonnes avant la taille de police (test snapshot des colonnes affichées à largeur dock).
+
+### UX-R9 — Simulation/Diagnostics/Outils
+**Fichiers :** relocalisation de `DiagnosticsPanel`, du simulateur chat, du bouton seed, des exports techniques sous un espace "Outils" ; remplacement des messages techniques bruts par des messages humains + "Afficher le diagnostic".
+**Critère d'acceptation :** aucune donnée de simulation n'apparaît dans les données/tables du projet réel (test d'isolation) ; le message `not found: project ...` n'apparaît plus tel quel dans l'UI (recherche de chaîne technique interdite dans les composants opérationnels).
+
+### UX-R10 — Identité, bannissement, permissions
+**Fichiers :** UI de décision d'identité (réutilise `resolve_identity_link_request`, existant), nouvelle portée de bannissement (extension de schéma minimale, voir ci-dessous), modèle de permissions personnalisées (extension du modèle de rôle déjà construit côté `sync-server`, voir `docs/roadmap.md` Stage C), invitation par lien.
+**Écart assumé documenté :** la portée session/saison du bannissement n'existe pas aujourd'hui (seul `status` global au projet). Cette phase ajoute une portée configurable en étendant `participants.status` avec une table d'événements de bannissement scopée (`ban_scope`, `season_id` nullable), pas une réécriture du modèle de statut existant.
+**Critère d'acceptation :** décision d'identité en un clic depuis l'alerte ; bannissement projet fonctionne immédiatement (réutilise l'existant) ; bannissement session/saison fonctionne selon le nouveau scope ; lien d'invitation copiable sans exposer de token brut à l'utilisateur.
+
+### UX-R11 — Streamer.bot / Mix It Up + API locale
+**Fichiers :** nouveau mode d'acquisition par installation (direct/Streamer.bot/Mix It Up) dans "Mon installation" (jamais synchronisé, voir §21 mission), nouvelle API HTTP locale minimale dans `src-tauri` (n'existe pas aujourd'hui, voir §1.2).
+**Portée de l'API locale, volontairement minimale au premier passage :** `GET /api/status`, `GET /api/leaderboard`, `GET /api/current-match`, `POST /api/queue/open`, `POST /api/queue/close`, `POST /api/draw`, `POST /api/result` — liée à `127.0.0.1` uniquement, jamais exposée au réseau, documentée dans `docs/security.md`.
+**Critère d'acceptation :** conflit de commande détecté et proposé à l'utilisateur (§43 mission) ; adaptateurs testés indépendamment ; API locale testée par des tests d'intégration réels (même philosophie que `sync_integration.rs`).
+
+### UX-R12 — OBS catalogue réel
+**Fichiers :** branchement du client OBS réel (`src-tauri/src/obs.rs`, déjà fonctionnel pour la connexion/authentification) au listing scènes/sources, remplaçant le sélecteur manuel par un sélecteur alimenté.
+**Critère d'acceptation :** avec un vrai OBS accessible (test manuel documenté, pas automatisable sans instance OBS), le sélecteur liste les scènes réelles ; sans OBS actif dans le manifeste, aucun panneau OBS ne s'affiche.
+
+### UX-R13 — No-show, remplacement, PANIC
+**Fichiers :** nouveaux statuts de présence sur `matches`/participation, action "remplacer" ciblée (ne relance pas tout le tirage), bouton PANIC suspendant les automatisations externes de façon réversible.
+**Critère d'acceptation :** remplacer un joueur absent conserve l'autre joueur du match (test direct) ; PANIC suspend sans perte de données puis "Reprendre" restaure l'état (test round-trip).
+
+### UX-R14 — Tests E2E et scénarios réels
+Scénarios A-J de la mission (§80), automatisés autant que possible (Vitest + Testing Library pour les parcours UI, tests Rust pour la logique), plus vérification responsive aux largeurs listées au §79 de la mission. Un scénario nécessitant un vrai stream Twitch/YouTube reste manuel et documenté (pas automatisable sans les comptes bloquants déjà identifiés dans `docs/audit-2026-08-19.md`).
+
+### UX-R15 — Polish, migration, documentation
+Migration des projets existants sans Feature Manifest (déduction d'une configuration initiale + invite unique "Finaliser la configuration du projet", §84 mission) ; vérification finale contre la Definition of Done (§9 de ce document, reprenant le §89 de la mission) ; mise à jour finale de `docs/roadmap.md`.
+
+---
+
+## 6. Ce qui N'est PAS dans cette refonte (limites explicites)
+
+Cohérent avec la règle de conservation (§94 de la mission) et avec l'audit déjà produit (`docs/audit-2026-08-19.md`) :
+
+- Les 4 lacunes déjà documentées (adaptateurs chat réels, tests live, resserrement CSP, signature de release) restent bloquées sur les mêmes ressources externes — cette refonte ne les débloque pas, elle ne les aggrave pas non plus.
+- Les systèmes de tournoi non implémentés (§2 ci-dessus) restent non implémentés — catalogués honnêtement, pas construits dans cette refonte, sauf décision explicite contraire du porteur du projet.
+- Aucune donnée existante n'est supprimée ou rendue inaccessible par le Feature Manifest — désactiver une fonctionnalité cache l'UI, ne touche jamais aux tables SQLite sous-jacentes.
+
+---
+
+## 7. Confrontation avec `docs/roadmap.md`
+
+`docs/roadmap.md` déclare les Phases 0-9 et leurs Stages A-E « complet » sur la base de leurs propres critères d'acceptation d'origine — qui ne demandaient pas, littéralement, une expérience produit minimaliste par défaut. Ce n'est pas une inexactitude du document : chaque case cochée y est appuyée par du code et des tests réels (vérifié à nouveau dans `docs/audit-2026-08-19.md`). Ce que cette refonte corrige, c'est que **le critère d'acceptation lui-même était insuffisant pour le produit final visé**, pas que le travail déclaré n'a pas été fait.
+
+**Action :** ajout d'une nouvelle section « Conformité Produit / UI / UX » à `docs/roadmap.md`, listant des critères d'acceptation vérifiables et actuellement non satisfaits malgré des phases par ailleurs cochées `[x]` — voir section suivante pour le contenu exact ajouté.
+
+---
+
+## 8. Definition of Done de la refonte (reprise du §89 de la mission)
+
+- Un utilisateur sans projet arrive sur le Project Hub, crée un projet via l'assistant.
+- Deux projets aux manifestes différents produisent deux interfaces mesurablement différentes.
+- Le projet Yu-Gi-Oh! n'affiche que ce qui lui est nécessaire (aucune mention de "Bracket").
+- La gestion normale d'une session ne nécessite pas d'ouvrir l'administration.
+- La session est pilotable depuis une largeur de Dock réaliste (320-500px testé).
+- Le classement est utilisable en desktop, Dock et vue publique.
+- Mocks/seeds/SQLite/diagnostics ne polluent plus le mode standard.
+- Streamer.bot et Mix It Up existent comme options facultatives.
+- Le catalogue OBS réel est utilisable quand OBS est activé.
+- Aucun secret n'est synchronisé ou exporté (déjà vrai aujourd'hui, à préserver).
+- Les projets existants continuent de fonctionner après migration (UX-R15).
+- Les 240 tests de la baseline (§0) continuent de passer, plus les nouveaux tests de chaque phase.
