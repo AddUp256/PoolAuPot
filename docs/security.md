@@ -91,6 +91,18 @@ The UI may show non-sensitive chat integration state such as mock mode, disconne
 
 Diagnostic bundles should include version, platform, non-sensitive integration states and errors. They must redact tokens, OAuth refresh data, cookies, local account identifiers and private filesystem paths unless the user explicitly chooses otherwise.
 
+Implemented: `get_diagnostics_bundle` / `export_diagnostics_bundle_to_app_data`
+(`src-tauri/src/lib.rs`, UI: `DiagnosticsPanel` in `src/App.tsx`). Redaction
+here is structural rather than a scrub step — the `DiagnosticsBundle` struct
+is built only from a version string, platform/arch, non-sensitive database
+counters (explicitly excluding `DatabaseHealth.path`), and a
+configured/not-configured flag per integration namespace. No code path in
+its construction ever reads a secret value, token, or filesystem path, so
+there is nothing to redact after the fact and nothing to accidentally leave
+in. There is currently no "explicitly choose otherwise" opt-in to include
+more detail (e.g. the database path) — that would be a deliberate future
+addition, not an oversight.
+
 ## Imports
 
 CSV and project imports must validate:

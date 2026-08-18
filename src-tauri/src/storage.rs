@@ -997,6 +997,15 @@ pub fn database_health(path: &Path) -> StorageResult<DatabaseHealth> {
     collect_health(path, &connection)
 }
 
+/// Same clock as every other timestamp in this database (SQLite's
+/// `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`), exposed standalone for
+/// callers (like the diagnostics bundle) that need "now" but have no
+/// other reason to open a transaction.
+pub fn current_timestamp_utc(path: &Path) -> StorageResult<String> {
+    let connection = open_initialized_connection(path)?;
+    current_timestamp(&connection)
+}
+
 pub fn list_projects(path: &Path) -> StorageResult<Vec<ProjectSummary>> {
     let connection = open_initialized_connection(path)?;
     let mut statement = connection.prepare(
@@ -3370,6 +3379,34 @@ pub fn export_project_to_directory(
 
 pub fn list_project_exports(export_dir: &Path) -> StorageResult<Vec<LocalExportSummary>> {
     list_exports_with_suffix(export_dir, ".poolaupot.json")
+}
+
+/// Writes any `Serialize` value (in practice, a diagnostics bundle
+/// assembled in `lib.rs` from both this module and `secrets.rs`) to its
+/// own timestamped file in `export_dir`. Generic rather than tied to a
+/// concrete diagnostics type, since this module has no reason to depend
+/// on the secrets-namespace concept that shapes what a diagnostics
+/// bundle actually contains.
+pub fn write_diagnostics_bundle_to_directory<T: Serialize>(
+    export_dir: &Path,
+    generated_at: &str,
+    bundle: &T,
+) -> StorageResult<LocalExportSummary> {
+    fs::create_dir_all(export_dir)?;
+    let file_name = format!("diagnostics-{}.json", sanitize_file_name(generated_at));
+    let export_path = export_dir.join(&file_name);
+    let payload = serde_json::to_vec_pretty(bundle)?;
+    fs::write(&export_path, &payload)?;
+
+    Ok(LocalExportSummary {
+        file_name,
+        path: export_path.display().to_string(),
+        bytes: payload.len() as u64,
+    })
+}
+
+pub fn list_diagnostics_bundles(export_dir: &Path) -> StorageResult<Vec<LocalExportSummary>> {
+    list_exports_with_suffix(export_dir, ".json")
 }
 
 fn list_exports_with_suffix(
@@ -9440,6 +9477,42 @@ mod tests {
 
         cleanup_database_files(&source_path);
         cleanup_database_files(&restore_path);
+        let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FakeDiagnosticsBundle {
+        app_version: String,
+        participant_count: i64,
+    }
+
+    #[test]
+    fn diagnostics_bundle_can_be_written_and_listed() {
+        let export_dir =
+            std::env::temp_dir().join(format!("poolaupot_diagnostics_{}", uuid::Uuid::new_v4()));
+        let bundle = FakeDiagnosticsBundle {
+            app_version: "0.1.0".to_string(),
+            participant_count: 8,
+        };
+
+        let summary =
+            write_diagnostics_bundle_to_directory(&export_dir, "2026-08-18T10-00-00.000Z", &bundle)
+                .expect("writing a diagnostics bundle should pass");
+        assert!(summary.file_name.starts_with("diagnostics-"));
+        assert!(summary.file_name.ends_with(".json"));
+        assert!(summary.bytes > 0);
+
+        let listed = list_diagnostics_bundles(&export_dir).expect("bundles should list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].file_name, summary.file_name);
+
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary.path).expect("bundle should read"))
+                .expect("bundle should parse as json");
+        assert_eq!(written["appVersion"], "0.1.0");
+        assert_eq!(written["participantCount"], 8);
+
         let _ = fs::remove_dir_all(export_dir);
     }
 

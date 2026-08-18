@@ -449,6 +449,114 @@ fn allow_asset_folder(app: tauri::AppHandle, path: String) -> Result<(), String>
         .map_err(|error| error.to_string())
 }
 
+/// Which secret, per namespace, indicates that integration is configured
+/// at all — the same key each credentials panel already checks to show
+/// its own "Configuré" badge (see `IntegrationCredentialGroup` /
+/// `SYNC_PROJECT_ID` handling in `src/App.tsx`). `streamerbot` and
+/// `mixitup` are allowed secret namespaces (`secrets.rs`) but have no
+/// credentials UI yet, so there is no known key to check for them —
+/// they are deliberately left out of diagnostics rather than guessed at.
+const DIAGNOSTICS_INTEGRATION_PRESENCE_KEYS: &[(&str, &str)] = &[
+    ("twitch", "clientId"),
+    ("youtube", "clientId"),
+    ("obs", "host"),
+    ("sync", "baseUrl"),
+];
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticsIntegrationState {
+    namespace: String,
+    configured: bool,
+}
+
+/// A support-shareable snapshot of app/database state. Redacts exactly
+/// what `docs/security.md` → "Logs and Diagnostics" requires by
+/// construction, not by scrubbing afterward: it is built only from a
+/// version string, a platform/arch pair, non-sensitive database counts
+/// (deliberately excluding `DatabaseHealth.path`, a private filesystem
+/// path), and a configured/not-configured boolean per integration — no
+/// secret value, token, or path is ever read into this struct in the
+/// first place.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticsBundle {
+    generated_at: String,
+    app_version: &'static str,
+    platform: &'static str,
+    arch: &'static str,
+    schema_version: i64,
+    latest_schema_version: i64,
+    project_count: i64,
+    season_count: i64,
+    participant_count: i64,
+    event_count: i64,
+    integrations: Vec<DiagnosticsIntegrationState>,
+}
+
+fn build_diagnostics_bundle(app: &tauri::AppHandle) -> Result<DiagnosticsBundle, String> {
+    let path = storage::app_database_path(app).map_err(|error| error.to_string())?;
+    let health = storage::database_health(&path).map_err(|error| error.to_string())?;
+    let generated_at = storage::current_timestamp_utc(&path).map_err(|error| error.to_string())?;
+
+    let integrations = DIAGNOSTICS_INTEGRATION_PRESENCE_KEYS
+        .iter()
+        .map(|(namespace, presence_key)| {
+            Ok(DiagnosticsIntegrationState {
+                namespace: namespace.to_string(),
+                configured: secrets::read_secret(namespace, presence_key)?.is_some(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    Ok(DiagnosticsBundle {
+        generated_at,
+        app_version: env!("CARGO_PKG_VERSION"),
+        platform: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        schema_version: health.schema_version,
+        latest_schema_version: health.latest_schema_version,
+        project_count: health.project_count,
+        season_count: health.season_count,
+        participant_count: health.participant_count,
+        event_count: health.event_count,
+        integrations,
+    })
+}
+
+/// Returns the diagnostics bundle without writing it to disk, for showing
+/// it on screen before the organizer decides whether to export it.
+#[tauri::command]
+fn get_diagnostics_bundle(app: tauri::AppHandle) -> Result<DiagnosticsBundle, String> {
+    build_diagnostics_bundle(&app)
+}
+
+#[tauri::command]
+fn export_diagnostics_bundle_to_app_data(
+    app: tauri::AppHandle,
+) -> Result<storage::LocalExportSummary, String> {
+    let bundle = build_diagnostics_bundle(&app)?;
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("diagnostics");
+    storage::write_diagnostics_bundle_to_directory(&export_dir, &bundle.generated_at, &bundle)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_diagnostics_bundles(
+    app: tauri::AppHandle,
+) -> Result<Vec<storage::LocalExportSummary>, String> {
+    let export_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("diagnostics");
+    storage::list_diagnostics_bundles(&export_dir).map_err(|error| error.to_string())
+}
+
 /// Builds an OAuth 2.0 Authorization Code + PKCE authorization-request URL
 /// for an arbitrary provider. Provider-specific detail (which endpoint,
 /// which scopes, which redirect URI) is intentionally not hardcoded here —
@@ -627,6 +735,9 @@ pub fn run() {
             store_integration_secret,
             read_integration_secret,
             delete_integration_secret,
+            get_diagnostics_bundle,
+            export_diagnostics_bundle_to_app_data,
+            list_diagnostics_bundles,
             check_obs_connection,
             build_oauth_authorization_request,
             join_sync_server,

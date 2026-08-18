@@ -511,9 +511,29 @@ delete for it archives rather than removing the row).
       pattern (see `docs/security.md` → Sync). No other findings from
       this pass; the previous Stage A audit already covered the
       local-only Phase 0-4 surface.
-- [ ] Diagnostics bundle implementation matching the redaction rules already
-      specified in `docs/security.md` (version, platform, non-sensitive
-      integration state; tokens/paths redacted by default).
+- [x] Diagnostics bundle implementation matching the redaction rules already
+      specified in `docs/security.md`. `get_diagnostics_bundle` (view) and
+      `export_diagnostics_bundle_to_app_data` (write to
+      `<app_data>/diagnostics/diagnostics-<timestamp>.json`) build a
+      `DiagnosticsBundle` (`src-tauri/src/lib.rs`) from: app version
+      (`CARGO_PKG_VERSION`), platform/arch (`std::env::consts`), the
+      non-sensitive counters already in `DatabaseHealth` — deliberately
+      excluding its `path` field, a private filesystem path — and a
+      configured/not-configured boolean per integration (twitch, youtube,
+      obs, sync), checked via the same presence-key each credentials panel
+      already uses for its own "Configuré" badge. Redaction is structural,
+      not a scrub pass: no code path reads a secret value into the bundle
+      in the first place, so there is nothing to accidentally leave in.
+      `storage.rs` gained a small generic `write_diagnostics_bundle_to_directory<T:
+      Serialize>` (reused the existing `list_exports_with_suffix` pattern
+      for `list_diagnostics_bundles`) and `current_timestamp_utc`. New
+      `DiagnosticsPanel` in `src/App.tsx` (Setup Assistant, under
+      Settings): "Afficher" loads and displays the bundle inline,
+      "Exporter" writes it to disk and reports the file name/size. Verified
+      in a browser preview (view, export, and error-message paths) via
+      direct DOM/click testing rather than the accessibility-tree tool,
+      which truncated on this page's long interactive-element list; 1 new
+      `storage.rs` test for the write/list helper.
 - [x] Load tests for chat bursts and large leaderboards — done in Stage A
       (`src/domain/load.test.ts`); this line is a duplicate of that item.
 - [ ] Signed release pipeline: Windows Authenticode certificate, Apple

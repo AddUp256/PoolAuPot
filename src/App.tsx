@@ -120,8 +120,10 @@ import {
   createManualParticipant,
   deleteIntegrationSecret,
   deleteOrArchiveParticipant,
+  exportDiagnosticsBundle,
   exportLocalProject,
   exportOfficialDrawAudit,
+  getDiagnosticsBundle,
   getProjectAssetLinks,
   getProjectAutomationRules,
   getProjectLeaderboardSettings,
@@ -164,6 +166,7 @@ import {
   type ApplyChatCommandSummary,
   type CsvParticipantPreviewRow,
   type CsvParticipantPreviewSummary,
+  type DiagnosticsBundle,
   type ExportOfficialDrawAuditSummary,
   type ExportSummary,
   type GameNameNormalizationSettings,
@@ -2327,6 +2330,7 @@ function SetupAssistant({
       <IntegrationCredentialsPanel />
       <AssetLibraryPanel />
       <SyncPanel />
+      <DiagnosticsPanel />
     </article>
   );
 }
@@ -3059,6 +3063,147 @@ export function SyncPanel() {
             {joinError ? <small className="credential-test-error">{joinError}</small> : null}
           </>
         )
+      ) : null}
+    </div>
+  );
+}
+
+type DiagnosticsLoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded"; bundle: DiagnosticsBundle }
+  | { status: "error"; message: string };
+
+type DiagnosticsExportState =
+  | { status: "idle" }
+  | { status: "exporting" }
+  | { status: "done"; summary: LocalExportSummary }
+  | { status: "error"; message: string };
+
+const diagnosticsIntegrationLabels: Record<string, string> = {
+  twitch: "Twitch",
+  youtube: "YouTube",
+  obs: "OBS WebSocket",
+  sync: "Synchronisation"
+};
+
+export function DiagnosticsPanel() {
+  const [loadState, setLoadState] = useState<DiagnosticsLoadState>({ status: "idle" });
+  const [exportState, setExportState] = useState<DiagnosticsExportState>({ status: "idle" });
+
+  async function handleLoad() {
+    setLoadState({ status: "loading" });
+
+    try {
+      const bundle = await getDiagnosticsBundle();
+      if (bundle) {
+        setLoadState({ status: "loaded", bundle });
+      } else {
+        setLoadState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setLoadState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  async function handleExport() {
+    setExportState({ status: "exporting" });
+
+    try {
+      const summary = await exportDiagnosticsBundle();
+      if (summary) {
+        setExportState({ status: "done", summary });
+      } else {
+        setExportState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setExportState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Pack de diagnostics">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Support</p>
+          <h3>Pack de diagnostics</h3>
+        </div>
+        <Activity size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Génère un instantané non sensible de l&apos;état de l&apos;application (version,
+        plateforme, compteurs de base de données, intégrations configurées ou non) à partager
+        avec le support. Ne contient jamais de secret, de jeton ou de chemin de fichier local.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour générer
+          un pack de diagnostics.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() ? (
+        <div className="credential-test-row">
+          <button
+            type="button"
+            className="compact-command"
+            disabled={loadState.status === "loading"}
+            onClick={() => void handleLoad()}
+          >
+            Afficher
+          </button>
+          <button
+            type="button"
+            className="compact-command primary-soft"
+            disabled={exportState.status === "exporting"}
+            onClick={() => void handleExport()}
+          >
+            Exporter
+          </button>
+          {exportState.status === "exporting" ? <small>Export en cours…</small> : null}
+          {exportState.status === "done" ? (
+            <small className="credential-test-success">
+              {exportState.summary.fileName} ({Math.ceil(exportState.summary.bytes / 1024)} Ko)
+            </small>
+          ) : null}
+          {exportState.status === "error" ? (
+            <small className="credential-test-error">{exportState.message}</small>
+          ) : null}
+        </div>
+      ) : null}
+
+      {loadState.status === "loading" ? <p className="credentials-note">Chargement…</p> : null}
+      {loadState.status === "error" ? (
+        <small className="credential-test-error">{loadState.message}</small>
+      ) : null}
+      {loadState.status === "loaded" ? (
+        <div className="credential-test-row" aria-label="Résumé des diagnostics">
+          <span>
+            v{loadState.bundle.appVersion} · {loadState.bundle.platform}/{loadState.bundle.arch} ·
+            schéma {loadState.bundle.schemaVersion}/{loadState.bundle.latestSchemaVersion}
+          </span>
+          <span>
+            {loadState.bundle.projectCount} projet(s) · {loadState.bundle.participantCount}{" "}
+            participant(s) · {loadState.bundle.eventCount} événement(s)
+          </span>
+          <span>
+            {loadState.bundle.integrations
+              .map(
+                (integration) =>
+                  `${diagnosticsIntegrationLabels[integration.namespace] ?? integration.namespace}: ${
+                    integration.configured ? "configuré" : "non configuré"
+                  }`
+              )
+              .join(" · ")}
+          </span>
+        </div>
       ) : null}
     </div>
   );

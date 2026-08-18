@@ -1015,6 +1015,58 @@ export async function deleteIntegrationSecret(
   await invoke("delete_integration_secret", { namespace, key });
 }
 
+export interface DiagnosticsIntegrationState {
+  namespace: string;
+  configured: boolean;
+}
+
+export interface DiagnosticsBundle {
+  generatedAt: string;
+  appVersion: string;
+  platform: string;
+  arch: string;
+  schemaVersion: number;
+  latestSchemaVersion: number;
+  projectCount: number;
+  seasonCount: number;
+  participantCount: number;
+  eventCount: number;
+  integrations: DiagnosticsIntegrationState[];
+}
+
+/**
+ * A support-shareable snapshot of app/database state. Never includes a
+ * secret value, token, or local filesystem path by construction (see
+ * `docs/security.md` -> "Logs and Diagnostics") -- only version info,
+ * non-sensitive database counts and a configured/not-configured flag per
+ * integration. Does not write anything to disk; see
+ * `exportDiagnosticsBundle` for that.
+ */
+export async function getDiagnosticsBundle(): Promise<DiagnosticsBundle | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<DiagnosticsBundle>("get_diagnostics_bundle");
+}
+
+/** Writes the diagnostics bundle to a timestamped file under the app's local data directory, for sharing with support. */
+export async function exportDiagnosticsBundle(): Promise<LocalExportSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<LocalExportSummary>("export_diagnostics_bundle_to_app_data");
+}
+
+export async function listDiagnosticsBundles(): Promise<LocalExportSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<LocalExportSummary[]>("list_diagnostics_bundles");
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
