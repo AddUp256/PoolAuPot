@@ -540,6 +540,135 @@ async fn a_heartbeat_makes_an_installation_show_up_in_presence_ahead_of_one_that
 }
 
 #[tokio::test]
+async fn access_token_management_requires_the_admin_token() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+
+    let (status, _) = send(&app, "GET", "/admin/projects/p1/access-tokens", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/admin/projects/p1/access-tokens/some-id/revoke",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn revoking_an_unknown_access_token_id_is_reported_as_not_found() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/admin/projects/p1/access-tokens/not-a-real-id/revoke",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// End-to-end proof of the actual point of per-token revocation: an admin
+/// can cut off one compromised or departed organizer's access without
+/// rotating the other organizer's token, and the revoked token stops
+/// authenticating on every route that checks it -- not just the one this
+/// test happens to call.
+#[tokio::test]
+async fn revoking_one_organizers_token_does_not_require_rotating_another_organizers() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token_a = invite_and_join(&app, "p1").await;
+
+    // A second installation with its own invitation and its own token.
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/admin/projects/p1/invitations",
+        Some(ADMIN_TOKEN),
+        Some(json!({ "label": "Installation B" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let code_b = body["code"].as_str().unwrap().to_string();
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/projects/p1/join",
+        None,
+        Some(json!({ "inviteCode": code_b, "label": "Installation B" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token_b = body["accessToken"].as_str().unwrap().to_string();
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/admin/projects/p1/access-tokens",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tokens = body.as_array().unwrap();
+    assert_eq!(tokens.len(), 2);
+    assert!(tokens.iter().all(|token| token["revokedAt"].is_null()));
+    let id_a = tokens
+        .iter()
+        .find(|token| token["label"] == "Installation A")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _) = send(
+        &app,
+        "POST",
+        &format!("/admin/projects/p1/access-tokens/{id_a}/revoke"),
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Installation A can no longer push...
+    let (status, _) = send(&app, "GET", "/projects/p1/events", Some(&token_a), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // ...but Installation B's own token was never touched.
+    let (status, _) = send(&app, "GET", "/projects/p1/events", Some(&token_b), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The listing reflects the revocation, without the row disappearing.
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/admin/projects/p1/access-tokens",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tokens = body.as_array().unwrap();
+    let revoked = tokens
+        .iter()
+        .find(|token| token["label"] == "Installation A")
+        .unwrap();
+    assert!(revoked["revokedAt"].is_string());
+    let still_active = tokens
+        .iter()
+        .find(|token| token["label"] == "Installation B")
+        .unwrap();
+    assert!(still_active["revokedAt"].is_null());
+}
+
+#[tokio::test]
 async fn event_stream_requires_a_valid_project_access_token() {
     let app = test_app();
     create_project(&app, "p1").await;

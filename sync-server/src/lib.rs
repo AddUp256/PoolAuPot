@@ -108,6 +108,14 @@ pub fn build_router(state: AppState) -> Router {
             "/admin/projects/{project_id}/invitations",
             post(create_invitation),
         )
+        .route(
+            "/admin/projects/{project_id}/access-tokens",
+            get(list_access_tokens),
+        )
+        .route(
+            "/admin/projects/{project_id}/access-tokens/{token_id}/revoke",
+            post(revoke_access_token),
+        )
         .route("/projects/{project_id}/join", post(join_project))
         .route(
             "/projects/{project_id}/events",
@@ -206,6 +214,53 @@ async fn create_invitation(
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
 
     Ok(Json(CreateInvitationResponse { code }))
+}
+
+/// Lists every access token ever issued for a project, including
+/// already-revoked ones -- the admin-facing audit trail for "who currently
+/// has access," not just the active set.
+async fn list_access_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<Vec<db::AccessTokenSummary>>, (StatusCode, String)> {
+    require_admin(&headers, &state)?;
+
+    let connection = state.db.lock().await;
+    let tokens = db::list_access_tokens(&connection, &project_id)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+
+    Ok(Json(tokens))
+}
+
+/// Revokes one organizer's access token by its `id` (from
+/// `list_access_tokens`, not the token itself, which this server never
+/// exposes once issued) -- the point of this endpoint is that a departed
+/// or compromised organizer's access can be cut off without rotating
+/// every other installation's token, unlike the single admin token. Takes
+/// effect immediately: `db::project_for_access_token`, the one check
+/// every authenticated route goes through, excludes revoked tokens.
+async fn revoke_access_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, token_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_admin(&headers, &state)?;
+
+    let connection = state.db.lock().await;
+    let timestamp = db::current_timestamp(&connection)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let found = db::revoke_access_token(&connection, &project_id, &token_id, &timestamp)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+
+    if !found {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "access token not found for this project".to_string(),
+        ));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

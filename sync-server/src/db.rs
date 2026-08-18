@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use uuid::Uuid;
 
 pub type DbResult<T> = Result<T, rusqlite::Error>;
 
@@ -86,6 +87,7 @@ pub fn open(path: &Path) -> DbResult<Connection> {
     )?;
 
     add_access_tokens_last_seen_column(&connection)?;
+    add_access_tokens_id_and_revoked_at_columns(&connection)?;
 
     Ok(connection)
 }
@@ -108,6 +110,41 @@ fn add_access_tokens_last_seen_column(connection: &Connection) -> DbResult<()> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// Adds `id` (a stable, non-secret handle an admin can use to list/revoke
+/// one specific access token, distinct from `token_hash` -- the internal
+/// column stays free of anything ever exposed over the admin API) and
+/// `revoked_at` (NULL means active; set once, never cleared -- there is
+/// no "un-revoke", matching every other soft-delete-by-timestamp column
+/// in this schema). Same idempotent-ALTER-TABLE pattern as
+/// `add_access_tokens_last_seen_column`, for the same reason (the bundled
+/// SQLite version has no `ADD COLUMN IF NOT EXISTS`).
+///
+/// Rows that existed before this migration ran have no `id` yet after the
+/// `ALTER TABLE` alone (it can only add a column, not populate it) --
+/// backfilled with a random 128-bit hex string generated in SQL so a
+/// server upgraded in place doesn't end up with un-revokable
+/// already-joined installations.
+fn add_access_tokens_id_and_revoked_at_columns(connection: &Connection) -> DbResult<()> {
+    for statement in [
+        "ALTER TABLE access_tokens ADD COLUMN id TEXT",
+        "ALTER TABLE access_tokens ADD COLUMN revoked_at TEXT",
+    ] {
+        match connection.execute(statement, []) {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+                if message.contains("duplicate column name") => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    connection.execute(
+        "UPDATE access_tokens SET id = lower(hex(randomblob(16))) WHERE id IS NULL",
+        [],
+    )?;
+
+    Ok(())
 }
 
 pub fn create_project(connection: &Connection, id: &str, name: &str, now: &str) -> DbResult<()> {
@@ -186,22 +223,28 @@ pub fn create_access_token(
     label: &str,
     now: &str,
 ) -> DbResult<()> {
+    let id = Uuid::new_v4().to_string();
     connection.execute(
-        "INSERT INTO access_tokens (token_hash, project_id, label, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![token_hash, project_id, label, now],
+        "INSERT INTO access_tokens (token_hash, project_id, label, created_at, id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![token_hash, project_id, label, now, id],
     )?;
     Ok(())
 }
 
-/// Returns the project id an access token is scoped to, if the token is valid.
+/// Returns the project id an access token is scoped to, if the token is
+/// valid *and not revoked* -- this is the one place that decision is
+/// made, so `revoke_access_token` takes effect on every authenticated
+/// route (push, pull, presence, the SSE stream, publishing a public
+/// snapshot) through this single check, not a list that has to be kept
+/// in sync by hand.
 pub fn project_for_access_token(
     connection: &Connection,
     token_hash: &str,
 ) -> DbResult<Option<String>> {
     connection
         .query_row(
-            "SELECT project_id FROM access_tokens WHERE token_hash = ?1",
+            "SELECT project_id FROM access_tokens WHERE token_hash = ?1 AND revoked_at IS NULL",
             params![token_hash],
             |row| row.get(0),
         )
@@ -218,6 +261,69 @@ pub fn touch_access_token_last_seen(
         params![now, token_hash],
     )?;
     Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessTokenSummary {
+    pub id: String,
+    pub label: String,
+    pub created_at: String,
+    pub last_seen_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+/// Every access token ever issued for a project, including already-revoked
+/// ones (with `revoked_at` populated) -- an admin auditing "who has access"
+/// should see the full history, not just the currently-active set, the
+/// same never-hard-delete philosophy as every audit event in the desktop
+/// app's own schema.
+pub fn list_access_tokens(
+    connection: &Connection,
+    project_id: &str,
+) -> DbResult<Vec<AccessTokenSummary>> {
+    let mut statement = connection.prepare(
+        "SELECT id, label, created_at, last_seen_at, revoked_at FROM access_tokens
+         WHERE project_id = ?1
+         ORDER BY created_at ASC",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(AccessTokenSummary {
+            id: row.get(0)?,
+            label: row.get(1)?,
+            created_at: row.get(2)?,
+            last_seen_at: row.get(3)?,
+            revoked_at: row.get(4)?,
+        })
+    })?;
+
+    let mut tokens = Vec::new();
+    for row in rows {
+        tokens.push(row?);
+    }
+    Ok(tokens)
+}
+
+/// Revokes one access token by its (non-secret) `id`, scoped to a project
+/// so an admin can't accidentally revoke a token belonging to a different
+/// project by guessing/reusing an id. Returns `true` if a matching row was
+/// found (whether or not it was already revoked), `false` if no token
+/// with that id exists for this project -- callers use that to decide
+/// between `204` and `404`. Idempotent: revoking an already-revoked token
+/// again keeps its original `revoked_at` (via `COALESCE`) rather than
+/// overwriting it with a newer timestamp.
+pub fn revoke_access_token(
+    connection: &Connection,
+    project_id: &str,
+    id: &str,
+    now: &str,
+) -> DbResult<bool> {
+    let changed = connection.execute(
+        "UPDATE access_tokens SET revoked_at = COALESCE(revoked_at, ?1)
+         WHERE id = ?2 AND project_id = ?3",
+        params![now, id, project_id],
+    )?;
+    Ok(changed > 0)
 }
 
 #[derive(Debug, Serialize)]
@@ -451,6 +557,154 @@ mod tests {
         );
         assert_eq!(after[1].label, "Installation A");
         assert!(after[1].last_seen_at.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn revoking_one_access_token_does_not_affect_another_or_require_rotating_it() {
+        let path = temp_db_path();
+        let connection = open(&path).expect("database should open");
+
+        create_project(
+            &connection,
+            "p1",
+            "Test project",
+            "2026-08-19T10:00:00.000Z",
+        )
+        .expect("project should create");
+        create_access_token(
+            &connection,
+            "hash_a",
+            "p1",
+            "Installation A",
+            "2026-08-19T10:00:00.000Z",
+        )
+        .expect("token A should create");
+        create_access_token(
+            &connection,
+            "hash_b",
+            "p1",
+            "Installation B",
+            "2026-08-19T10:00:01.000Z",
+        )
+        .expect("token B should create");
+
+        // Both tokens are valid before either is revoked.
+        assert_eq!(
+            project_for_access_token(&connection, "hash_a").unwrap(),
+            Some("p1".to_string())
+        );
+        assert_eq!(
+            project_for_access_token(&connection, "hash_b").unwrap(),
+            Some("p1".to_string())
+        );
+
+        let tokens = list_access_tokens(&connection, "p1").expect("tokens should list");
+        assert_eq!(tokens.len(), 2);
+        let id_a = tokens
+            .iter()
+            .find(|token| token.label == "Installation A")
+            .expect("token A should be listed")
+            .id
+            .clone();
+
+        let found = revoke_access_token(&connection, "p1", &id_a, "2026-08-19T11:00:00.000Z")
+            .expect("revoke should succeed");
+        assert!(found);
+
+        // Installation A's token no longer authenticates; Installation
+        // B's is completely untouched -- the whole point of revoking by
+        // id instead of rotating the project's one shared secret.
+        assert_eq!(
+            project_for_access_token(&connection, "hash_a").unwrap(),
+            None
+        );
+        assert_eq!(
+            project_for_access_token(&connection, "hash_b").unwrap(),
+            Some("p1".to_string())
+        );
+
+        let tokens = list_access_tokens(&connection, "p1").expect("tokens should list");
+        let revoked = tokens
+            .iter()
+            .find(|token| token.label == "Installation A")
+            .expect("revoked token should still be listed");
+        assert_eq!(
+            revoked.revoked_at,
+            Some("2026-08-19T11:00:00.000Z".to_string())
+        );
+        let still_active = tokens
+            .iter()
+            .find(|token| token.label == "Installation B")
+            .expect("installation B should still be listed");
+        assert!(still_active.revoked_at.is_none());
+
+        // Revoking again is a no-op that keeps the original timestamp,
+        // not an error and not a timestamp bump.
+        let found_again = revoke_access_token(&connection, "p1", &id_a, "2026-08-19T12:00:00.000Z")
+            .expect("re-revoking should not error");
+        assert!(found_again);
+        let tokens = list_access_tokens(&connection, "p1").expect("tokens should list");
+        let revoked_again = tokens
+            .iter()
+            .find(|token| token.label == "Installation A")
+            .unwrap();
+        assert_eq!(
+            revoked_again.revoked_at,
+            Some("2026-08-19T11:00:00.000Z".to_string())
+        );
+
+        // An unknown id (or one scoped to a different project) is
+        // reported as not found rather than silently succeeding.
+        let found_unknown = revoke_access_token(
+            &connection,
+            "p1",
+            "not-a-real-id",
+            "2026-08-19T13:00:00.000Z",
+        )
+        .expect("revoking an unknown id should not error");
+        assert!(!found_unknown);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn access_token_ids_are_backfilled_for_rows_that_predate_the_id_column() {
+        let path = temp_db_path();
+        let connection = open(&path).expect("database should open");
+
+        create_project(
+            &connection,
+            "p1",
+            "Test project",
+            "2026-08-19T10:00:00.000Z",
+        )
+        .expect("project should create");
+        connection
+            .execute(
+                "INSERT INTO access_tokens (token_hash, project_id, label, created_at)
+                 VALUES ('legacy_hash', 'p1', 'Legacy installation', '2026-08-19T09:00:00.000Z')",
+                [],
+            )
+            .expect("simulating a pre-migration row should succeed");
+
+        // Re-running the id/revoked_at migration (as happens on every
+        // server restart) must backfill the legacy row rather than
+        // leaving it permanently un-revokable.
+        add_access_tokens_id_and_revoked_at_columns(&connection)
+            .expect("re-running the migration should not fail");
+
+        let tokens = list_access_tokens(&connection, "p1").expect("tokens should list");
+        let legacy = tokens
+            .iter()
+            .find(|token| token.label == "Legacy installation")
+            .expect("legacy token should be listed");
+        assert!(!legacy.id.is_empty());
+
+        let found = revoke_access_token(&connection, "p1", &legacy.id, "2026-08-19T14:00:00.000Z")
+            .expect("revoking the backfilled id should succeed");
+        assert!(found);
 
         let _ = std::fs::remove_file(&path);
     }

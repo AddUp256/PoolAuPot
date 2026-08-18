@@ -882,6 +882,81 @@ ever revisited.
       interval" — the realtime mode's label and behavior are the same
       whether the SSE listener is currently connected or mid-reconnect.
 
+- [x] Per-organizer access-token revocation (2026-08-19) — the
+      "revoking one organizer's access without rotating everyone's" half
+      of the accounts/rights gap this section used to list as entirely
+      unbuilt.
+
+      **Scope decision:** admin-only, HTTP-endpoint-only, no desktop UI
+      — the same shape as the existing `create_project` /
+      `create_invitation` admin endpoints, which the Tauri app has never
+      called either. The admin token is a server-operator secret,
+      deliberately never held by any organizer's desktop installation
+      (see Stage C's original design), so a revoke action gated by that
+      same token has no natural home in `SyncPanel` — it's an operator
+      action, exercised the same way minting an invitation already is
+      (`curl`, or whatever tooling the operator wraps around this API).
+
+      **New columns, not a new table:** `access_tokens` gained `id` (a
+      stable, non-secret handle for listing/revoking one specific token)
+      and `revoked_at` (`NULL` = active, set once and never cleared, the
+      same soft-delete-by-timestamp convention as every other
+      irreversible action in this schema). Deliberately a separate
+      column from `token_hash`: an admin listing/revoke API keyed on the
+      hash itself would work today (a hash can't be reversed to the
+      bearer secret, so exposing it can't enable impersonation), but
+      would read as "returning a secret over an API" to anyone auditing
+      the code later, and would tie the admin API's shape to whatever
+      hashing scheme is used internally. `id` decouples the two.
+
+      **The one enforcement point:** `db::project_for_access_token` —
+      already the single function every authenticated route
+      (push/pull, presence, the SSE stream, publishing a public
+      snapshot) calls through `authorized_access_token_hash` — now
+      filters `WHERE revoked_at IS NULL`. Revocation takes effect on
+      every route through this one change, not a per-route check that
+      could be missed on the next new endpoint.
+
+      **Pre-existing installations aren't left un-revokable:** rows
+      created before this migration have no `id` right after the
+      `ALTER TABLE` (it can only add the column, not populate it), so
+      the migration also runs `UPDATE access_tokens SET id =
+      lower(hex(randomblob(16))) WHERE id IS NULL` — a SQL-side backfill
+      that runs on every server start, covering both a fresh install and
+      an in-place upgrade of an already-running server with already-
+      joined installations.
+
+      Built: `list_access_tokens`/`revoke_access_token` in `db.rs`;
+      `GET /admin/projects/:id/access-tokens` and
+      `POST /admin/projects/:id/access-tokens/:token_id/revoke` in
+      `lib.rs` (both admin-token-gated). 2 new `db.rs` unit tests
+      (revoking one token doesn't touch another's validity or require
+      rotating it; ids backfill correctly for a simulated
+      pre-migration row) and 3 new `tests/api.rs` integration tests
+      (401 without the admin token; revoking an unknown id is a 404, not
+      a silent success; the full end-to-end proof — two installations
+      join, one's token is revoked, it immediately loses access to
+      `/events` while the other's is completely unaffected, and the
+      listing still shows the revoked row with its timestamp rather
+      than deleting it).
+
+      **Not built yet:** still no per-organizer *identity* stronger than
+      a self-chosen `label` — revocation targets a token, not an
+      account, so there's no login, no re-issuing a fresh invitation
+      automatically after revoking, and no admin-side notion of "this
+      token and that token belong to the same person." A revoked
+      installation's already-open long-lived connections (an in-flight
+      SSE stream in particular) aren't proactively severed — only the
+      *next* request using that token is rejected, so a revoked
+      installation could still receive one more push notification (with
+      no payload, and no ability to act on it — the reconnect to pull
+      would fail) before its connection naturally drops. Full
+      accounts/rights (real per-organizer login, roles beyond "has
+      access" vs. "doesn't") remains unbuilt.
+- TLS/reverse-proxy guidance is mentioned in `sync-server/README.md` but
+  not automated — the organizer is expected to put a reverse proxy in
+  front of it themselves if it's reachable beyond their own LAN.
+
 **Not built yet — this is still a large remaining item:**
 - Projectors for the remaining event types (automation rules,
   game-name normalization settings, asset links) — the dispatch point
@@ -895,12 +970,9 @@ ever revisited.
   Asset links in particular should probably never be projected at all:
   their payload is a local absolute filesystem path, meaningful only on
   the installation that set it.
-- Accounts/rights beyond the current single-admin-token-per-server,
-  single-role-per-invitation model (e.g. per-organizer identity, revoking
-  one organizer's access without rotating everyone's).
-- TLS/reverse-proxy guidance is mentioned in `sync-server/README.md` but
-  not automated — the organizer is expected to put a reverse proxy in
-  front of it themselves if it's reachable beyond their own LAN.
+- Full accounts/rights beyond per-token revocation (see above): real
+  per-organizer identity/login, and roles more granular than "has a
+  valid access token for this project" vs. not.
 
 ### Stage D — Phase 8: public views and templates
 

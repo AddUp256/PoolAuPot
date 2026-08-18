@@ -140,6 +140,19 @@ originally compared the raw admin token directly rather than its hash;
 fixed during a 2026-08-18 security pass over the Stage B/C network and
 auth surfaces.)
 
+An admin can revoke a single organizer's access token
+(`GET /admin/projects/:id/access-tokens`,
+`POST /admin/projects/:id/access-tokens/:token_id/revoke` — see
+`docs/roadmap.md` Stage C) without rotating anyone else's. Revocation
+is enforced in exactly one place, `db::project_for_access_token`, which
+every authenticated route already calls through
+`authorized_access_token_hash` — so it's not possible for a future
+route to forget the check the way a per-handler revocation list could
+be. The token id these endpoints operate on is a separate, non-secret
+column from `token_hash`; the raw bearer token itself is never stored
+anywhere, only its hash, and is never returned again after the initial
+join response.
+
 `/projects/:id/presence` (heartbeat + list, see `docs/roadmap.md` Stage
 C) is authenticated like push/pull, not public like the snapshot
 endpoints below — it reveals which installations are currently active
