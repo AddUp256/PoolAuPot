@@ -556,14 +556,47 @@ type — caught immediately by the test suite, switched to
 `automation.rules.changed` instead. 1 new test covers the projection,
 including idempotent re-apply.
 
+**Read-model coverage extended to CSV import rollback**
+(`participant.csv_import.rolled_back`, twelve projected event types total
+now). `apply_csv_import_rolled_back` deletes each participant id in the
+event's `participantIds` array — reusing `apply_participant_deleted`'s
+archive-vs-delete safety check per participant (extracted into a shared
+`delete_or_archive_remote_participant` helper) rather than treating the
+whole batch as one unconditional delete, so a participant with local
+activity the origin never knew about still gets archived instead of
+deleted, exactly like the single-participant case.
+
+**A property worth knowing about, surfaced while testing this:**
+`participant_related_activity_count` (used by both
+`delete_or_archive_remote_participant` and the pre-existing local
+`delete_or_archive_participant` command) counts a participant's *own*
+`participant.registered` event as "related activity," since that event's
+payload also carries `participantId`. In practice this means the
+hard-delete branch is nearly unreachable through any normal creation
+flow — a participant only has zero related activity if its row was
+inserted directly, bypassing the audit trail (which is exactly how
+`participant_delete_removes_rows_without_related_activity`, an existing
+Stage A test, constructs its fixture, and how the new
+`apply_remote_events_projects_a_csv_import_rollback_deleting_and_archiving_as_appropriate`
+test does too, discovered when a `create_manual_participant`-created
+fixture unexpectedly failed to hard-delete). Not a bug introduced here —
+it's pre-existing behavior in the local command this projector mirrors —
+just a sharp edge worth remembering if the archive-vs-delete split is
+ever revisited.
+
 **Not built yet — this is still a large remaining item:**
-- Projectors for the remaining event types (automation rules, CSV
-  import, asset links, ...) — the dispatch point
-  (`apply_event_projection` in `storage.rs`) is ready, but each needs
-  its own projector written and tested the same way. Asset links in
-  particular should probably never be projected at all: their payload
-  is a local absolute filesystem path, meaningful only on the
-  installation that set it.
+- Projectors for the remaining event types (automation rules,
+  game-name normalization settings, asset links) — the dispatch point
+  (`apply_event_projection` in `storage.rs`) is ready. `automation.rules.changed`
+  specifically can't be projected with its *current* payload shape: it
+  only carries counts and rule ids (`previousRuleCount`, `nextRuleCount`,
+  `ruleIds`), not the actual rule content (`label`/`trigger`/`actions`),
+  so there's nothing to reconstruct an `AutomationRuleConfig` from —
+  projecting it would mean widening the event payload first, a schema
+  change to an already-emitted event type, not just adding a projector.
+  Asset links in particular should probably never be projected at all:
+  their payload is a local absolute filesystem path, meaningful only on
+  the installation that set it.
 - Manual/automatic/real-time sync *modes* as distinct client behaviors
   (the server itself is mode-agnostic — it just relays a push or answers a
   pull whenever asked). Only a manual "push now" button exists.

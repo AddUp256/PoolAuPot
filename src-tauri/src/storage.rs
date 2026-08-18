@@ -6148,13 +6148,13 @@ fn ensure_installation_exists(
 /// error, it just has no read-model effect yet.
 ///
 /// Covers the participant lifecycle (registered/renamed/status changed/
-/// archived/deleted), match results, platform identity linking,
-/// leaderboard settings, chat-queue joins/leaves, and official draw
-/// completion. Every other event type this app emits (automation rules,
-/// CSV import, game-name normalization settings, asset links, ...) still
-/// gets recorded faithfully in `domain_events` by the caller above, but
-/// does not yet update a read-model table when it arrives from a remote
-/// installation.
+/// archived/deleted/CSV-import-rolled-back), match results, platform
+/// identity linking, leaderboard settings, chat-queue joins/leaves, and
+/// official draw completion. Every other event type this app emits
+/// (automation rules, game-name normalization settings, asset links,
+/// ...) still gets recorded faithfully in `domain_events` by the caller
+/// above, but does not yet update a read-model table when it arrives
+/// from a remote installation.
 /// Extending coverage means adding one arm here per event type plus its
 /// own projector function, following the same pattern as
 /// `apply_participant_registered` below. None of these projectors detect
@@ -6191,6 +6191,10 @@ fn apply_event_projection(
         "participation.left" => apply_participation_left(transaction, event),
         "draw.completed" => {
             apply_draw_completed(transaction, event)?;
+            Ok(true)
+        }
+        "participant.csv_import.rolled_back" => {
+            apply_csv_import_rolled_back(transaction, event)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -6558,16 +6562,65 @@ fn apply_participant_deleted(
             )
         })?;
 
-    let related_activity_count = participant_related_activity_count(transaction, &participant_id)?;
+    delete_or_archive_remote_participant(
+        transaction,
+        &participant_id,
+        &event.project_id,
+        &event.occurred_at,
+    )
+}
+
+/// Shared by `apply_participant_deleted` and
+/// `apply_csv_import_rolled_back`: archives instead of hard-deleting
+/// whenever this installation's own local data (matches, queue entries,
+/// audit trail, ...) has activity for the participant the origin
+/// installation never knew about — see `apply_participant_deleted`'s
+/// original doc comment for why a literal delete would be unsafe.
+fn delete_or_archive_remote_participant(
+    transaction: &rusqlite::Transaction<'_>,
+    participant_id: &str,
+    project_id: &str,
+    occurred_at: &str,
+) -> StorageResult<()> {
+    let related_activity_count = participant_related_activity_count(transaction, participant_id)?;
     if related_activity_count > 0 {
         transaction.execute(
             "UPDATE participants SET status = 'archived', updated_at = ?1 WHERE id = ?2 AND project_id = ?3",
-            params![event.occurred_at, participant_id, event.project_id],
+            params![occurred_at, participant_id, project_id],
         )?;
     } else {
         transaction.execute(
             "DELETE FROM participants WHERE id = ?1 AND project_id = ?2",
-            params![participant_id, event.project_id],
+            params![participant_id, project_id],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn apply_csv_import_rolled_back(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let participant_ids = event
+        .payload_json
+        .get("participantIds")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participant.csv_import.rolled_back event is missing participantIds".to_string(),
+            )
+        })?;
+
+    for participant_id in participant_ids {
+        let Some(participant_id) = participant_id.as_str() else {
+            continue;
+        };
+        delete_or_archive_remote_participant(
+            transaction,
+            participant_id,
+            &event.project_id,
+            &event.occurred_at,
         )?;
     }
 
@@ -8850,6 +8903,76 @@ mod tests {
             .expect("applying a left event with no active entry should not error");
         assert_eq!(summary.applied_count, 0);
         assert_eq!(summary.recorded_count, 1);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_csv_import_rollback_deleting_and_archiving_as_appropriate() {
+        let path = test_database_path("apply_remote_events_csv_rollback");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        // participant_related_activity_count counts a participant's own
+        // domain_events row (created via any normal command, including
+        // create_manual_participant), so a participant that went through
+        // a real creation flow always has related_activity_count >= 1 --
+        // the same property participant_delete_removes_rows_without_related_activity
+        // works around by inserting the fixture directly, bypassing the
+        // audit trail entirely. Mirrored here for the same reason: this
+        // is the only way to construct a participant with truly zero
+        // related activity, which is what a remote rollback's
+        // hard-delete branch needs to actually exercise.
+        let fresh_participant_id = "participant_no_history".to_string();
+        {
+            let connection = database_connection(&path);
+            connection
+                .execute(
+                    "INSERT INTO participants
+                      (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+                    params![
+                        fresh_participant_id,
+                        "project_poolaupot",
+                        "No History",
+                        "no history",
+                        "2026-08-15T02:00:00.000Z"
+                    ],
+                )
+                .expect("participant fixture should insert");
+        }
+
+        let event = RemoteEvent {
+            id: "event_remote_csv_rollback".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "participant.csv_import.rolled_back".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-18T19:00:00.000Z".to_string(),
+            payload_json: json!({
+                "importBatchId": "batch_remote_1",
+                "participantIds": [fresh_participant_id.clone(), "participant_dragonygo"],
+                "removedCount": 2
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a csv import rollback should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let fresh_participant =
+            find_participant_by_id(&database_connection(&path), &fresh_participant_id)
+                .expect("participant lookup should pass");
+        assert!(
+            fresh_participant.is_none(),
+            "the participant with no related activity should be hard-deleted"
+        );
+
+        let dragonygo =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant with local activity should be archived, not deleted");
+        assert_eq!(dragonygo.status, "archived");
 
         cleanup_database_files(&path);
     }
