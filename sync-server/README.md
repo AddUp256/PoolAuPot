@@ -18,10 +18,14 @@ SQLite journal already does.
 
 The Tauri app now has a real client (`../src-tauri/src/sync.rs`) that can
 join a server via invitation code, push local events, and pull events back
-down. Applying pulled events locally only has a read-model projector for
-`participant.registered` today — other event types are recorded for audit
-completeness but not yet reflected elsewhere in the app. See
-`../docs/roadmap.md` Stage C for what's next.
+down. Applying pulled events locally has a read-model projector for
+most event types (participants, matches, leaderboard/normalization
+settings, queues, draws, CSV-import rollback). Two are deliberately
+recorded-only rather than reflected: `automation.rules.changed` (its
+current payload doesn't carry enough to reconstruct a rule) and
+asset-link changes (a local absolute filesystem path, meaningful only
+on the installation that set it). See `../docs/roadmap.md` Stage C for
+the full list and why.
 
 ## Running it
 

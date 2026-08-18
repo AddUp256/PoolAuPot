@@ -1044,19 +1044,64 @@ ever revisited.
   not automated — the organizer is expected to put a reverse proxy in
   front of it themselves if it's reachable beyond their own LAN.
 
+- [x] Game-name normalization settings projector (2026-08-19) — the last
+      of the projectable remaining event types (automation rules and
+      asset links stay unprojected, see below).
+
+      **Why this one was riskier than the other projectors:** every
+      other `configuration.changed` scope (`leaderboard`) is a pure
+      config-blob write. `gameNameNormalization` also reindexes
+      `normalized_game_name` on *every* local participant
+      (`update_project_normalization_settings`'s existing two-pass
+      reindex), and the event's `renormalizedParticipantCount` reflects
+      what the *sender's* participant set looked like — which can
+      differ from this installation's own (participants registered or
+      renamed locally between the sender's change and this installation
+      pulling it). Writing just the settings half without reindexing
+      existing participants to match would desync new registrations
+      (indexed under the new rules) from every existing one (still
+      indexed under the old rules) — silently, since nothing would
+      error.
+
+      **The fix:** `apply_normalization_settings_changed`
+      (`storage.rs`) recomputes normalization against *this
+      installation's own current* participant set — reusing
+      `participant_normalized_names_for_settings`/
+      `normalization_conflicts`, the exact same functions the local
+      command already uses — rather than trusting the sender's count.
+      If the new rules would collide two of this installation's own
+      participants (something the sender had no way to know), the whole
+      event is left recorded-only, exactly like before this projector
+      existed, rather than applying half of an inconsistent pair. A
+      *concurrent local* change to the same scope is a different,
+      already-handled case: `conflict_entity_key` already keyed
+      `configuration.changed` by `scope` before this change, so it was
+      already queuing that as a sync conflict rather than reaching this
+      projector at all.
+
+      2 new tests: a successful projection (settings change plus
+      existing participants reindexed under the new rules) and the
+      collision-skip path (mirrors
+      `project_normalization_settings_report_conflicts_without_reindexing`'s
+      local-command test almost exactly, just via `apply_remote_events`
+      instead of `update_project_normalization_settings`) — asserting
+      neither the settings nor any participant's normalized name changed,
+      proving the skip is all-or-nothing, not a partial write.
+
 **Not built yet — this is still a large remaining item:**
-- Projectors for the remaining event types (automation rules,
-  game-name normalization settings, asset links) — the dispatch point
-  (`apply_event_projection` in `storage.rs`) is ready. `automation.rules.changed`
-  specifically can't be projected with its *current* payload shape: it
-  only carries counts and rule ids (`previousRuleCount`, `nextRuleCount`,
-  `ruleIds`), not the actual rule content (`label`/`trigger`/`actions`),
-  so there's nothing to reconstruct an `AutomationRuleConfig` from —
-  projecting it would mean widening the event payload first, a schema
-  change to an already-emitted event type, not just adding a projector.
-  Asset links in particular should probably never be projected at all:
-  their payload is a local absolute filesystem path, meaningful only on
-  the installation that set it.
+- Projectors for `automation.rules.changed` and asset-link changes —
+  the dispatch point (`apply_event_projection` in `storage.rs`) is
+  ready for both, but neither is a reasonable "just add a projector"
+  increment. `automation.rules.changed` can't be projected with its
+  *current* payload shape: it only carries counts and rule ids
+  (`previousRuleCount`, `nextRuleCount`, `ruleIds`), not the actual rule
+  content (`label`/`trigger`/`actions`), so there's nothing to
+  reconstruct an `AutomationRuleConfig` from — projecting it would mean
+  widening the event payload first, a schema change to an
+  already-emitted event type, not just adding a projector. Asset links
+  in particular should probably never be projected at all: their
+  payload is a local absolute filesystem path, meaningful only on the
+  installation that set it.
 - Real per-organizer identity/login (a role is a property of a token,
   not a person) — deliberately out of scope; see the entry above.
 

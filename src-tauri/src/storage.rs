@@ -7298,15 +7298,13 @@ fn apply_participation_left(
 }
 
 /// `configuration.changed` covers more than one setting, disambiguated by
-/// its `scope` field. Only `leaderboard` is projected today — replacing
-/// the tie-breaker list is a pure config write, no other table depends on
-/// it. `gameNameNormalization` is deliberately NOT projected: applying it
-/// correctly means recomputing `normalized_game_name` for every local
-/// participant with the new rules (see `update_project_normalization_settings`'s
-/// two-pass reindex), not just writing the settings — a renormalization
-/// pass over remote participants isn't built yet. Any other scope value
-/// (present or future) is likewise left recorded-only rather than guessed
-/// at.
+/// its `scope` field. `leaderboard` is a pure config write, no other
+/// table depends on it. `gameNameNormalization` also reindexes every
+/// local participant's `normalized_game_name` (see
+/// `apply_normalization_settings_changed`) -- the settings write alone
+/// would leave existing participants matched under the old rules while
+/// new registrations used the new ones. Any other scope value (present
+/// or future) is left recorded-only rather than guessed at.
 fn apply_configuration_changed(
     transaction: &rusqlite::Transaction<'_>,
     event: &RemoteEvent,
@@ -7316,6 +7314,7 @@ fn apply_configuration_changed(
             apply_leaderboard_settings_changed(transaction, event)?;
             Ok(true)
         }
+        Some("gameNameNormalization") => apply_normalization_settings_changed(transaction, event),
         _ => Ok(false),
     }
 }
@@ -7356,6 +7355,98 @@ fn apply_leaderboard_settings_changed(
     )?;
 
     Ok(())
+}
+
+/// Mirrors `update_project_normalization_settings`'s own two-pass reindex
+/// (placeholder pass first so the second pass's `UPDATE`s can't collide on
+/// `normalized_game_name`'s unique constraint mid-transaction), but
+/// recomputed against *this installation's own* current participant set --
+/// the event's `renormalizedParticipantCount` reflects what the sender saw,
+/// which can differ from what's here (participants registered or renamed
+/// locally after the sender made this change, before it was pulled).
+///
+/// If the new rules would collide two of this installation's own
+/// participants (something the sender had no way to know, since it never
+/// saw this participant set), the whole event is left recorded-only
+/// (`Ok(false)`) rather than applying just the settings half: writing the
+/// new rules without reindexing existing participants to match would
+/// immediately desync new registrations (indexed under the new rules)
+/// from every existing one (still indexed under the old rules). A
+/// concurrent *local* change to the same scope is a separate, already-
+/// handled case -- `conflict_entity_key` queues it as a sync conflict
+/// before this function ever runs.
+fn apply_normalization_settings_changed(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<bool> {
+    let next = event.payload_json.get("next").cloned().ok_or_else(|| {
+        StorageError::InvalidExport(
+            "configuration.changed(gameNameNormalization) event is missing next".to_string(),
+        )
+    })?;
+    let settings: GameNameNormalizationSettings = serde_json::from_value(next)?;
+    let settings = validate_game_name_normalization_settings(settings)?;
+
+    let participants = query_participant_summaries(transaction, &event.project_id)?;
+    let normalized_names = participant_normalized_names_for_settings(&participants, &settings)?;
+    let conflicts = normalization_conflicts(&participants, &normalized_names);
+
+    if !conflicts.is_empty() {
+        return Ok(false);
+    }
+
+    for participant in &participants {
+        transaction.execute(
+            "UPDATE participants SET normalized_game_name = ?1 WHERE id = ?2 AND project_id = ?3",
+            params![
+                format!("__poolaupot_reindex_{}", participant.id),
+                participant.id,
+                event.project_id
+            ],
+        )?;
+    }
+    for participant in &participants {
+        let next_normalized_name = normalized_names.get(&participant.id).ok_or_else(|| {
+            StorageError::NotFound(format!("normalized name for {}", participant.id))
+        })?;
+        transaction.execute(
+            "UPDATE participants SET normalized_game_name = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
+            params![
+                next_normalized_name,
+                event.occurred_at,
+                participant.id,
+                event.project_id
+            ],
+        )?;
+    }
+
+    let configuration_json: String = transaction.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![event.project_id],
+        |row| row.get(0),
+    )?;
+    let mut configuration = json_value(&configuration_json)?;
+    if !configuration.is_object() {
+        configuration = json!({});
+    }
+    let configuration_object = configuration.as_object_mut().ok_or_else(|| {
+        StorageError::InvalidInput("project configuration must be an object".to_string())
+    })?;
+    configuration_object.insert(
+        "gameNameNormalization".to_string(),
+        serde_json::to_value(&settings)?,
+    );
+
+    transaction.execute(
+        "UPDATE projects SET configuration_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            json_string(configuration)?,
+            event.occurred_at,
+            event.project_id
+        ],
+    )?;
+
+    Ok(true)
 }
 
 fn apply_participant_registered(
@@ -10073,14 +10164,10 @@ mod tests {
     }
 
     #[test]
-    fn apply_remote_events_does_not_project_a_normalization_settings_change() {
-        let path = test_database_path("apply_remote_events_normalization_not_projected");
+    fn apply_remote_events_projects_a_normalization_settings_change() {
+        let path = test_database_path("apply_remote_events_normalization_projected");
 
-        // gameNameNormalization changes are deliberately recorded-only:
-        // applying them correctly requires renormalizing every local
-        // participant, which isn't built yet.
         seed_sample_project(&path).expect("sample seed should pass");
-        let health_before = database_health(&path).expect("health should pass");
         let event = RemoteEvent {
             id: "event_remote_normalization".to_string(),
             project_id: "project_poolaupot".to_string(),
@@ -10098,13 +10185,81 @@ mod tests {
         };
 
         let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
-            .expect("applying an unrecognized-scope configuration change should not error");
-        assert_eq!(summary.applied_count, 0);
+            .expect("applying the normalization change should not error");
+        assert_eq!(summary.applied_count, 1);
         assert_eq!(summary.recorded_count, 1);
 
         let normalization = get_project_normalization_settings(&path, "project_poolaupot")
             .expect("normalization settings should read");
-        assert_eq!(normalization.unicode, "NFKC");
+        assert_eq!(normalization.unicode, "NFC");
+        assert!(normalization.case_sensitive);
+
+        // Existing participants were reindexed under the new rules, not
+        // left matched under the old ones.
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.normalized_game_name, "DragonYGO");
+
+        cleanup_database_files(&path);
+    }
+
+    /// The remote sender's `renormalizedParticipantCount` reflects *its*
+    /// participant set at the time it made this change -- if this
+    /// installation's own, independently-created participants would
+    /// collide under the new rules (something the sender couldn't have
+    /// known), the event must be left recorded-only rather than applying
+    /// just the settings half, which would desync new registrations
+    /// (indexed under the new rules) from every existing participant
+    /// (still indexed under the old ones). Mirrors
+    /// `project_normalization_settings_report_conflicts_without_reindexing`'s
+    /// local-command counterpart.
+    #[test]
+    fn apply_remote_events_skips_a_normalization_settings_change_that_would_collide_locally() {
+        let path = test_database_path("apply_remote_events_normalization_collision");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        create_manual_participant(&path, "project_poolaupot", "Dragon-YGO")
+            .expect("hyphenated participant should be created");
+        let health_before = database_health(&path).expect("health should pass");
+        let normalization_before = get_project_normalization_settings(&path, "project_poolaupot")
+            .expect("normalization settings should read");
+
+        let event = RemoteEvent {
+            id: "event_remote_normalization_collision".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "configuration.changed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-18T16:01:00.000Z".to_string(),
+            payload_json: json!({
+                "scope": "gameNameNormalization",
+                "previous": { "caseSensitive": false, "trimWhitespace": true, "unicode": "NFKC", "ignoredSeparators": [] },
+                "next": { "caseSensitive": false, "trimWhitespace": true, "unicode": "NFKC", "ignoredSeparators": ["-"] },
+                "renormalizedParticipantCount": 1
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a locally-colliding normalization change should not error");
+        assert_eq!(summary.applied_count, 0);
+        assert_eq!(summary.recorded_count, 1);
+
+        // Neither half of the change took effect -- settings and every
+        // participant's normalized name are exactly as they were.
+        let normalization_after = get_project_normalization_settings(&path, "project_poolaupot")
+            .expect("normalization settings should read");
+        assert_eq!(normalization_after, normalization_before);
+        let hyphenated = find_participant_by_normalized_name(
+            &database_connection(&path),
+            "project_poolaupot",
+            "dragon-ygo",
+        )
+        .expect("participant lookup should pass")
+        .expect("hyphenated participant should keep its old normalized name");
+        assert_eq!(hyphenated.display_name, "Dragon-YGO");
         let health_after = database_health(&path).expect("health should pass");
         assert_eq!(
             health_after.participant_count,

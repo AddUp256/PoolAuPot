@@ -3090,10 +3090,12 @@ export function SyncPanel() {
         Optionnel. Connectez ce projet à votre propre serveur de synchronisation auto-hébergé
         (voir <code>sync-server/</code>) pour partager le journal d&apos;événements avec
         d&apos;autres organisateurs. Rien n&apos;est envoyé sans un serveur que vous avez
-        configuré vous-même — aucun service tiers n&apos;est impliqué. Seul l&apos;événement
-        « participant enregistré » est répercuté dans l&apos;affichage après récupération pour
-        l&apos;instant ; les autres types d&apos;événements sont bien enregistrés mais pas
-        encore reflétés ailleurs dans l&apos;interface.
+        configuré vous-même — aucun service tiers n&apos;est impliqué. La plupart des types
+        d&apos;événements sont répercutés dans l&apos;affichage après récupération (participants,
+        matchs, réglages du classement et de normalisation, files, tirages) ; les règles
+        d&apos;automatisation et les liens d&apos;assets restent enregistrés pour l&apos;audit
+        sans être reflétés ailleurs, car un chemin de fichier local n&apos;a de sens que sur
+        l&apos;installation qui l&apos;a défini.
       </p>
 
       {!isTauriRuntime() ? (
