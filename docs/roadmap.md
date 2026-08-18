@@ -1515,7 +1515,19 @@ built):**
       tests passing across 23 files (107 + 8 new), verified in a real
       browser transition-by-transition (participation open → closed →
       draw-ready → drawn), zero console errors.
-- [ ] UX-R7 — Stream Dock, dedicated responsive view.
+- [x] UX-R7 — Stream Dock, dedicated responsive view — 2026-08-19, see
+      `docs/ux-corrective-roadmap.md`. A real standalone Tauri window
+      (`"dock"` in `tauri.conf.json`, hidden/always-on-top, hash-routed
+      via `src/main.tsx`), not a squeezed copy of the Control Room.
+      Scoped honestly as a read-only monitoring companion rather than a
+      live control mirror: participation open/closed and the draw
+      preview are main-window-only ephemeral React state with no
+      persistence or cross-window sync today, so wiring live control
+      into a second window is out of scope for this phase. Four real
+      breakpoints (`src/domain/dockLayout.ts`, pure function) verified
+      in a real browser at 320/380/450/600px. 128 frontend tests
+      passing across 25 files (115 + 13 new), Rust config validated via
+      `cargo build`/`clippy`/`fmt` (130 tests unaffected).
 - [ ] UX-R8 — Leaderboard admin/live/compact/public views.
 - [ ] UX-R9 — Simulation/Diagnostics/Tools relocation.
 - [ ] UX-R10 — Identity decisions, configurable ban scope, granular

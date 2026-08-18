@@ -26,6 +26,8 @@ describe("Control Room / Administration separation (UX-R5)", () => {
     // Operational content is present.
     expect(screen.getByText("Moteur pondéré")).toBeInTheDocument();
     expect(screen.getByLabelText("Dock stream")).toBeInTheDocument();
+    // UX-R7: the Stream Dock window trigger is a Control Room concept.
+    expect(screen.getByLabelText("Ouvrir le Dock")).toBeInTheDocument();
 
     // Configuration content -- explicitly called out by the mission
     // (identifiants, sync, assets) -- must not exist in this DOM at all.
@@ -51,6 +53,7 @@ describe("Control Room / Administration separation (UX-R5)", () => {
 
     expect(screen.queryByText("Moteur pondéré")).toBeNull();
     expect(screen.queryByLabelText("Dock stream")).toBeNull();
+    expect(screen.queryByLabelText("Ouvrir le Dock")).toBeNull();
   });
 
   it("switching back to Control Room restores the operational panels", async () => {

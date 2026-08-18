@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -1715,6 +1716,23 @@ export function App() {
     void runDraw("official");
   }
 
+  async function handleOpenDockWindow() {
+    if (isTauriRuntime()) {
+      const dockWindow = await WebviewWindow.getByLabel("dock");
+      if (dockWindow) {
+        await dockWindow.show();
+        await dockWindow.setFocus();
+      }
+      return;
+    }
+
+    // Web-preview fallback -- opens a real second tab at the same hash
+    // route so the Dock is actually reachable and testable without a
+    // Tauri runtime, instead of silently no-op'ing like other
+    // Tauri-only actions in this app.
+    window.open(`${window.location.origin}${window.location.pathname}#/dock`, "_blank");
+  }
+
   function handleControlRoomPrimaryAction(action: ControlRoomPrimaryAction) {
     switch (action) {
       case "open_participation":
@@ -1986,6 +2004,18 @@ export function App() {
             <span className="sr-only">Administration</span>
           </button>
         </div>
+        {workspaceView === "control" ? (
+          <button
+            type="button"
+            className="workspace-switch-secondary"
+            title="Ouvrir le Dock (fenêtre séparée pour OBS)"
+            aria-label="Ouvrir le Dock"
+            onClick={() => void handleOpenDockWindow()}
+          >
+            <Eye size={18} />
+            <span className="sr-only">Ouvrir le Dock</span>
+          </button>
+        ) : null}
         {workspaceView === "control" ? (
           <nav className="sidebar-nav">
             <a href="#dock" aria-label="Dock">

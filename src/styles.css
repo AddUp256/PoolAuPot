@@ -123,6 +123,23 @@ textarea:focus-visible {
   color: #ffffff;
 }
 
+.workspace-switch-secondary {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  margin-bottom: 4px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #dbe7f2;
+  cursor: pointer;
+}
+
+.workspace-switch-secondary:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
 .sidebar-nav {
   display: grid;
   gap: 12px;
@@ -3021,6 +3038,75 @@ th {
   .replay-candidate-score {
     justify-items: start;
   }
+}
+
+/* UX-R7: Stream Dock -- standalone window, real breakpoints (not a
+   shrunk copy of the Control Room). See src/domain/dockLayout.ts for
+   the four layout tiers this maps to. */
+.dock-view {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100vh;
+  padding: 10px;
+  overflow: hidden;
+  background: #17202e;
+  color: #ffffff;
+  font-family: inherit;
+}
+
+.dock-view-identity {
+  display: grid;
+  gap: 2px;
+}
+
+.dock-view-identity strong {
+  font-size: 1rem;
+  line-height: 1.2;
+}
+
+.dock-view-identity span {
+  color: #b9c4d2;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.dock-view-secondary {
+  display: flex;
+  gap: 10px;
+}
+
+.dock-view-secondary > div {
+  display: grid;
+  min-width: 72px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.dock-view-health {
+  font-size: 0.78rem;
+  color: #b9c4d2;
+}
+
+.dock-view-leaderboard {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.dock-view-leaderboard li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 0.82rem;
 }
 
 @media (prefers-reduced-motion: reduce) {

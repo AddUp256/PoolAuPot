@@ -553,8 +553,79 @@ tout moment comme contrôles avancés/de secours -- ils ne sont pas
 masqués selon l'état. Revisiter si l'usage réel montre que ça prête à
 confusion.
 
-### UX-R7 — Dock responsive
+### UX-R7 — Dock responsive — ✅ livré (2026-08-19)
 Voir §4.2. **Critère d'acceptation :** tests de rendu aux largeurs 320/360/420/500/768px (jsdom + resize simulé ou vérification CSS ciblée) ; aucune action essentielle inaccessible à aucune largeur testée.
+
+**Écart honnête assumé, décidé avant d'écrire le code :** le Dock cible
+"identité, état courant, timer, action principale" comme zones fixes.
+Or `isParticipationOpen` et l'aperçu de tirage (`preview.eligibleCount`
+etc.) sont aujourd'hui de l'état React purement local à la fenêtre
+principale, jamais persisté ni synchronisé -- confirmé par inspection
+du code, pas supposé. Répliquer un contrôle live dans une seconde
+fenêtre exigerait une vraie couche de synchronisation inter-fenêtres
+(événements IPC Tauri ou persistance de la participation), un chantier
+distinct et plus large que cette phase. **Décision retenue :** livrer
+le Dock comme **fenêtre de consultation** (identité, file/participants,
+santé, classement compact) plutôt que fabriquer des actions qui
+n'auraient aucun effet réel -- honnête, testé, réellement utile pour
+un organisateur qui veut un second écran de suivi, sans prétendre à
+plus.
+
+**Livré :** vraie fenêtre Tauri autonome, pas une route interne de plus
+dans `App()`. `tauri.conf.json` déclare une seconde fenêtre `"dock"`
+(masquée par défaut, `alwaysOnTop`, `skipTaskbar`, pointée sur
+`index.html#/dock`) ; `capabilities/default.json` étendu pour la
+couvrir. `src/main.tsx` route sur `window.location.hash` (aucune
+librairie de routeur ajoutée -- deux points d'entrée suffisent à un
+simple test de préfixe). Nouveau `src/DockView.tsx`, autosuffisant :
+charge ses propres données via les wrappers `localPersistence.ts`
+existants (`listLocalProjects`, `listProjectParticipants`,
+`listProjectQueueEntries`, `listProjectMatches`,
+`readDatabaseHealth`), recalcule un classement compact via
+`computeLeaderboard` déjà utilisé côté Control Room, rafraîchit toutes
+les 5s (pas de flux temps réel entre fenêtres). Bouton "Ouvrir le Dock"
+dans la barre latérale du Control Room (`WebviewWindow.getByLabel("dock").show()/.setFocus()`
+en runtime Tauri ; ouvre un onglet réel sur la même route en
+prévisualisation web plutôt que de ne rien faire silencieusement).
+
+Quatre paliers réels (`src/domain/dockLayout.ts`, fonction pure,
+testée séparément du DOM) :
+```
+< 340px  : identité seule
+340-419  : + file/participants
+420-499  : + santé compacte
+≥ 500px  : + classement compact défilant
+```
+
+**Vérifié en navigateur réel, aux quatre paliers exacts :** 320px →
+`micro` (identité seule) ; 380px → `compact` (+ compteurs) ; 450px →
+`standard` (+ santé) ; 600px → `full` (+ classement). Piège d'outillage
+identifié et contourné en cours de route : la navigation hash-only de
+l'outil de prévisualisation ne force pas un vrai rechargement de
+document (`main.tsx` ne se ré-exécute pas), donc `resize_window` seul
+ne suffisait pas à observer le changement -- confirmé en forçant un
+rechargement réel (URL avec requête distincte) avant chaque mesure ;
+comportement non lié à un bug de l'app, confirmé par les tests jsdom
+qui, eux, déclenchent et gèrent correctement un vrai événement
+`resize`. Zéro erreur console à chaque palier.
+
+**Tests :** `src/domain/dockLayout.test.ts` (8 tests directs sur la
+fonction pure de paliers) et `src/DockView.test.tsx` (5 tests montés
+sur le vrai composant, dont un qui redimensionne et vérifie le
+re-rendu). `App.workspaceSeparation.test.tsx` étendu de 2 assertions
+(bouton "Ouvrir le Dock" présent en Control Room, absent en
+Administration). 128 tests frontend au total sur 25 fichiers (115 +
+13 nouveaux). `cargo build`/`cargo test`/`cargo clippy`/`cargo fmt
+--check` valident la configuration de fenêtre et de capacité côté Rust
+(130 tests inchangés). `tsc --noEmit` et `eslint` propres, `npm run
+build` réussi.
+
+**Pas encore fait (limite honnête, réaffirmée) :** le Dock ne reflète
+pas l'état de la machine à états du Control Room (UX-R6) ni les
+actions Ouvrir/Fermer/Officiel -- nécessite une synchronisation
+inter-fenêtres qui n'existe pas encore. Le "timer" listé dans la
+mission n'est pas livré, faute d'un événement fiable à chronométrer
+sans cette même synchronisation.
 
 ### UX-R8 — Leaderboard responsive
 **Fichiers :** `LeaderboardPanel` décliné en variantes admin/live/compact/publique, réutilisant `computeLeaderboard` (`src/domain/leaderboard.ts`, inchangé).

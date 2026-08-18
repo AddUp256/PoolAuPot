@@ -12,12 +12,26 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "PoolAuPot",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
         "minHeight": 640,
         "resizable": true
+      },
+      {
+        "label": "dock",
+        "title": "PoolAuPot — Dock",
+        "url": "index.html#/dock",
+        "width": 420,
+        "height": 300,
+        "minWidth": 260,
+        "minHeight": 160,
+        "resizable": true,
+        "visible": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true
       }
     ],
     "security": {
