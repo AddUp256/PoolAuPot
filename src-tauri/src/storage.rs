@@ -6098,15 +6098,17 @@ fn ensure_installation_exists(
 /// `ApplyRemoteEventsSummary`) — an unrecognized event type is not an
 /// error, it just has no read-model effect yet.
 ///
-/// **Only `participant.registered` is projected today.** Every other event
-/// type this app emits (draw completion, match results, identity linking,
-/// queue joins/leaves, participant status/rename/delete, automation and
-/// leaderboard settings changes, ...) still gets recorded faithfully in
-/// `domain_events` by the caller above, but does not yet update the
-/// corresponding read-model table when it arrives from a remote installation.
-/// Extending coverage means adding one arm here per event type plus its own
-/// projector function, following the same pattern as
-/// `apply_participant_registered` below.
+/// Covers the participant lifecycle (registered/renamed/status changed/
+/// archived/deleted) and match results. Every other event type this app
+/// emits (draw completion, identity linking, queue joins/leaves,
+/// automation and leaderboard settings changes, ...) still gets recorded
+/// faithfully in `domain_events` by the caller above, but does not yet
+/// update a read-model table when it arrives from a remote installation.
+/// Extending coverage means adding one arm here per event type plus its
+/// own projector function, following the same pattern as
+/// `apply_participant_registered` below. None of these projectors detect
+/// conflicts with concurrent local edits (see `docs/roadmap.md` Stage C) —
+/// a remote event always wins over whatever is locally present.
 fn apply_event_projection(
     transaction: &rusqlite::Transaction<'_>,
     event: &RemoteEvent,
@@ -6114,6 +6116,22 @@ fn apply_event_projection(
     match event.event_type.as_str() {
         "participant.registered" => {
             apply_participant_registered(transaction, event)?;
+            Ok(true)
+        }
+        "participant.status.changed" | "participant.archived_for_deletion" => {
+            apply_participant_status_changed(transaction, event)?;
+            Ok(true)
+        }
+        "participant.display_name.changed" => {
+            apply_participant_display_name_changed(transaction, event)?;
+            Ok(true)
+        }
+        "participant.deleted" => {
+            apply_participant_deleted(transaction, event)?;
+            Ok(true)
+        }
+        "match.result.recorded" => {
+            apply_match_result_recorded(transaction, event)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -6152,6 +6170,145 @@ fn apply_participant_registered(
             display_name,
             normalized_game_name,
             event.occurred_at
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// Shared by `participant.status.changed` and `participant.archived_for_deletion`
+/// — both carry a `nextStatus` field and mean the same thing to the read
+/// model. A no-op if the participant does not exist locally yet (e.g. its
+/// `participant.registered` event has not been pulled/applied yet).
+fn apply_participant_status_changed(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let participant_id =
+        json_string_field(&event.payload_json, "participantId").ok_or_else(|| {
+            StorageError::InvalidExport(format!(
+                "{} event is missing participantId",
+                event.event_type
+            ))
+        })?;
+    let next_status = json_string_field(&event.payload_json, "nextStatus").ok_or_else(|| {
+        StorageError::InvalidExport(format!("{} event is missing nextStatus", event.event_type))
+    })?;
+
+    transaction.execute(
+        "UPDATE participants SET status = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
+        params![
+            next_status,
+            event.occurred_at,
+            participant_id,
+            event.project_id
+        ],
+    )?;
+
+    Ok(())
+}
+
+fn apply_participant_display_name_changed(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let participant_id =
+        json_string_field(&event.payload_json, "participantId").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participant.display_name.changed event is missing participantId".to_string(),
+            )
+        })?;
+    let next_display_name =
+        json_string_field(&event.payload_json, "nextDisplayName").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participant.display_name.changed event is missing nextDisplayName".to_string(),
+            )
+        })?;
+    let next_normalized_game_name =
+        json_string_field(&event.payload_json, "nextNormalizedGameName").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participant.display_name.changed event is missing nextNormalizedGameName"
+                    .to_string(),
+            )
+        })?;
+
+    transaction.execute(
+        "UPDATE participants
+         SET display_name = ?1, normalized_game_name = ?2, updated_at = ?3
+         WHERE id = ?4 AND project_id = ?5",
+        params![
+            next_display_name,
+            next_normalized_game_name,
+            event.occurred_at,
+            participant_id,
+            event.project_id
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// Mirrors `delete_or_archive_participant`'s local behavior: a participant
+/// with related local activity (matches, queue entries, audit trail, ...)
+/// is archived instead of hard-deleted, so a remote deletion can never
+/// orphan rows this installation already has and the origin installation
+/// didn't know about.
+fn apply_participant_deleted(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let participant_id =
+        json_string_field(&event.payload_json, "participantId").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participant.deleted event is missing participantId".to_string(),
+            )
+        })?;
+
+    let related_activity_count = participant_related_activity_count(transaction, &participant_id)?;
+    if related_activity_count > 0 {
+        transaction.execute(
+            "UPDATE participants SET status = 'archived', updated_at = ?1 WHERE id = ?2 AND project_id = ?3",
+            params![event.occurred_at, participant_id, event.project_id],
+        )?;
+    } else {
+        transaction.execute(
+            "DELETE FROM participants WHERE id = ?1 AND project_id = ?2",
+            params![participant_id, event.project_id],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn apply_match_result_recorded(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let match_id = json_string_field(&event.payload_json, "matchId").ok_or_else(|| {
+        StorageError::InvalidExport("match.result.recorded event is missing matchId".to_string())
+    })?;
+    let status = json_string_field(&event.payload_json, "status").ok_or_else(|| {
+        StorageError::InvalidExport("match.result.recorded event is missing status".to_string())
+    })?;
+    let result_type = json_string_field(&event.payload_json, "resultType").ok_or_else(|| {
+        StorageError::InvalidExport("match.result.recorded event is missing resultType".to_string())
+    })?;
+    let winner_id = optional_json_string_field(&event.payload_json, "winnerId");
+    let forfeit_participant_id =
+        optional_json_string_field(&event.payload_json, "forfeitParticipantId");
+
+    transaction.execute(
+        "UPDATE matches
+         SET winner_id = ?1, status = ?2, result_type = ?3, forfeit_participant_id = ?4, updated_at = ?5
+         WHERE id = ?6 AND project_id = ?7",
+        params![
+            winner_id,
+            status,
+            result_type,
+            forfeit_participant_id,
+            event.occurred_at,
+            match_id,
+            event.project_id
         ],
     )?;
 
@@ -7908,6 +8065,161 @@ mod tests {
         assert_eq!(
             health_after.participant_count,
             health_before.participant_count
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_participant_status_change() {
+        let path = test_database_path("apply_remote_events_status_changed");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_status".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "participant.status.changed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-17T09:00:00.000Z".to_string(),
+            payload_json: json!({
+                "participantId": "participant_dragonygo",
+                "displayName": "DragonYGO",
+                "previousStatus": "active",
+                "nextStatus": "deregistered"
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a status change should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.status, "deregistered");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_participant_rename() {
+        let path = test_database_path("apply_remote_events_renamed");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_rename".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "participant.display_name.changed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-17T09:05:00.000Z".to_string(),
+            payload_json: json!({
+                "participantId": "participant_dragonygo",
+                "previousDisplayName": "DragonYGO",
+                "nextDisplayName": "DragonYGO2",
+                "previousNormalizedGameName": "dragonygo",
+                "nextNormalizedGameName": "dragonygo2"
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a rename should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.display_name, "DragonYGO2");
+        assert_eq!(participant.normalized_game_name, "dragonygo2");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_archives_a_deleted_participant_with_local_activity_instead_of_hard_deleting(
+    ) {
+        let path = test_database_path("apply_remote_events_deleted_archives");
+
+        // participant_dragonygo has local matches and platform identities
+        // from the sample seed, so a remote deletion must archive it rather
+        // than hard-delete — deleting the row out from under match_001's
+        // foreign key would break the local database.
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_delete".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "participant.deleted".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-17T09:10:00.000Z".to_string(),
+            payload_json: json!({
+                "participantId": "participant_dragonygo",
+                "displayName": "DragonYGO",
+                "relatedActivityCountBeforeDelete": 0
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a deletion should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant with local activity should be archived, not deleted");
+        assert_eq!(participant.status, "archived");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_match_result() {
+        let path = test_database_path("apply_remote_events_match_result");
+
+        // match_002 (Mistral vs. Iris) is seeded as pending with no winner.
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_match".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "match.result.recorded".to_string(),
+            season_id: Some("season_ygo_2026".to_string()),
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-17T09:15:00.000Z".to_string(),
+            payload_json: json!({
+                "matchId": "match_002",
+                "participantAId": "participant_mistral",
+                "participantBId": "participant_iris",
+                "previousWinnerId": null,
+                "winnerId": "participant_mistral",
+                "previousStatus": "pending",
+                "status": "completed",
+                "previousResultType": "pending",
+                "resultType": "win",
+                "previousForfeitParticipantId": null,
+                "forfeitParticipantId": null,
+                "undoOfEventId": null
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a match result should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let match_summary = find_match_summary_by_id(&database_connection(&path), "match_002")
+            .expect("match lookup should pass")
+            .expect("match should exist");
+        assert_eq!(match_summary.status, "completed");
+        assert_eq!(match_summary.result_type, "win");
+        assert_eq!(
+            match_summary.winner_id,
+            Some("participant_mistral".to_string())
         );
 
         cleanup_database_files(&path);

@@ -435,11 +435,34 @@ join/push/pull/disconnect UI flow through a stubbed
 `window.__TAURI_INTERNALS__` in a browser preview, including the error
 path for a rejected invite code.
 
+**Read-model coverage extended to the participant lifecycle and match
+results:** `apply_event_projection` now also projects
+`participant.status.changed`, `participant.display_name.changed`,
+`participant.archived_for_deletion`, `participant.deleted`, and
+`match.result.recorded` — six event types total, all sharing the same
+"remote wins" rule (no conflict detection yet, see below). One
+deliberate divergence from a literal replay: `apply_participant_deleted`
+does **not** blindly mirror a remote hard delete. It re-checks
+`participant_related_activity_count` against *this* installation's own
+data and archives instead of deleting whenever local activity exists
+(matches, queue entries, audit trail, ...) — mirroring
+`delete_or_archive_participant`'s local guard — because a foreign key
+this installation created (e.g. a match neither installation's remote
+peer knew about) could otherwise get orphaned by a delete that was safe
+only from the origin installation's point of view. Every other event
+type this app emits (draw completion, identity linking, queue
+joins/leaves, automation and leaderboard settings changes, ...) is still
+only recorded for audit completeness, not projected. 4 new `storage.rs`
+tests cover each new projector, including the archive-not-delete case
+above (seeded `participant_dragonygo` has local matches, so a remote
+delete for it archives rather than removing the row).
+
 **Not built yet — this is still a large remaining item:**
-- Projectors for event types beyond `participant.registered` (match
-  results, participant renames/deletes, etc.) — the dispatch point
-  (`apply_event_projection` in `storage.rs`) is ready, but each event type
-  needs its own projector written and tested the same way.
+- Projectors for the remaining event types (draw completion, identity
+  linking, queue joins/leaves, automation/leaderboard settings, CSV
+  import, asset links, ...) — the dispatch point
+  (`apply_event_projection` in `storage.rs`) is ready, but each needs its
+  own projector written and tested the same way.
 - Manual/automatic/real-time sync *modes* as distinct client behaviors
   (the server itself is mode-agnostic — it just relays a push or answers a
   pull whenever asked). Only a manual "push now" button exists.
