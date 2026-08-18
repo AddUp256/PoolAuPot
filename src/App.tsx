@@ -151,6 +151,7 @@ import {
   listProjectSeasons,
   listLocalProjects,
   duplicateSeason,
+  getProjectFeatureManifest,
   previewParticipantCsv,
   readIntegrationSecret,
   readOfficialDrawAuditExport,
@@ -366,6 +367,42 @@ const defaultLeaderboardSettings: LeaderboardSettings = {
   tieBreakers: defaultLeaderboardRules.tieBreakers
 };
 
+// Mirrors src-tauri/src/storage.rs default_feature_manifest(): everything
+// on. Used before the real manifest has loaded (or outside a Tauri
+// runtime), so nothing is hidden until we actually know what a project
+// wants hidden -- an unconfigured/legacy project should keep behaving
+// exactly like the app did before the Feature Manifest existed.
+const defaultFeatureManifest: ProjectFeatureManifest = {
+  schemaVersion: 1,
+  configuredAt: null,
+  seasons: true,
+  publicLeaderboard: true,
+  registration: { manual: true, csv: true, twitch: true, youtube: true },
+  queue: true,
+  draw: {
+    weighted: true,
+    weightedStructured: true,
+    bracket: true,
+    swiss: true,
+    roundRobin: true,
+    doubleRoundRobin: true,
+    singleElimination: true,
+    doubleElimination: true,
+    pools: true,
+    seeding: true,
+    teams: true,
+    draft: true
+  },
+  allowDrawSystemSwitch: true,
+  secondaryDraws: true,
+  chainedDraws: true,
+  dice: true,
+  obs: true,
+  chatAutomation: true,
+  externalAutomation: { streamerBot: true, mixItUp: true },
+  synchronization: true
+};
+
 const chatPlatformLabels: Record<ChatPlatform, string> = {
   twitch: "Twitch",
   youtube: "YouTube"
@@ -575,6 +612,21 @@ export function App() {
   // back through activeProjectId) -- matches this app's pre-Hub behavior
   // of always operating on whichever project came back first.
   const activeProject = localProjects.find((project) => project.id === activeProjectId) ?? localProjects[0];
+  // Drives UX-R4's conditional navigation -- null until the manifest for
+  // the active project has actually loaded, in which case every
+  // derived flag below falls back to defaultFeatureManifest (everything
+  // on, matching pre-manifest behavior).
+  const [featureManifest, setFeatureManifest] = useState<ProjectFeatureManifest | null>(null);
+  // UX-R4: what's mounted below is driven by the active project's Feature
+  // Manifest, not by a static hardcoded shell -- these flags are read by
+  // the sidebar nav, the panels themselves, and the automation readiness
+  // report, so a disabled capability disappears everywhere at once, not
+  // just in one spot.
+  const activeFeatureManifest = featureManifest ?? defaultFeatureManifest;
+  const diceEnabled = activeFeatureManifest.dice;
+  const obsEnabled = activeFeatureManifest.obs;
+  const chatEnabled =
+    activeFeatureManifest.registration.twitch || activeFeatureManifest.registration.youtube;
   const [localExports, setLocalExports] = useState<LocalExportSummary[]>([]);
   const [localAuditExports, setLocalAuditExports] = useState<LocalExportSummary[]>([]);
   const [localParticipants, setLocalParticipants] = useState<LocalParticipantSummary[]>([]);
@@ -835,7 +887,8 @@ export function App() {
         run: automationRun,
         effectCount: automationRunEffects.length,
         dispatchPlan: automationDispatchPlan,
-        dispatchBatch: automationDispatchBatch
+        dispatchBatch: automationDispatchBatch,
+        obsEnabled
       }),
     [
       automationDispatchBatch,
@@ -844,7 +897,8 @@ export function App() {
       automationRun,
       automationRunEffects.length,
       automationValidation,
-      obsCatalogHealth
+      obsCatalogHealth,
+      obsEnabled
     ]
   );
   const projectReadinessReport = useMemo(
@@ -921,6 +975,7 @@ export function App() {
     let projectNormalizationSettings: GameNameNormalizationSettings | null = defaultNormalizationSettings;
     let projectLeaderboardSettings: LeaderboardSettings | null = defaultLeaderboardSettings;
     let projectAutomationRulesSummary: ProjectAutomationRulesSummary | null = null;
+    let projectFeatureManifest: ProjectFeatureManifest | null = null;
 
     if (targetProject) {
       [
@@ -931,7 +986,8 @@ export function App() {
         projectNormalizationSettings,
         projectLeaderboardSettings,
         projectOfficialDrawAudits,
-        projectAutomationRulesSummary
+        projectAutomationRulesSummary,
+        projectFeatureManifest
       ] = await Promise.all([
         listProjectParticipants(targetProject.id),
         listProjectQueueEntries(targetProject.id),
@@ -940,10 +996,12 @@ export function App() {
         getProjectNormalizationSettings(targetProject.id),
         getProjectLeaderboardSettings(targetProject.id),
         listOfficialDrawAudits(targetProject.id, 8),
-        getProjectAutomationRules(targetProject.id)
+        getProjectAutomationRules(targetProject.id),
+        getProjectFeatureManifest(targetProject.id)
       ]);
       setActiveProjectId(targetProject.id);
     }
+    setFeatureManifest(projectFeatureManifest);
 
     setPersistenceHealth(health);
     setLocalProjects(projects);
@@ -1841,9 +1899,11 @@ export function App() {
           <a href="#matches" aria-label="Matchs">
             <ClipboardList size={20} />
           </a>
-          <a href="#chat" aria-label="Chat">
-            <MessageSquare size={20} />
-          </a>
+          {chatEnabled ? (
+            <a href="#chat" aria-label="Chat">
+              <MessageSquare size={20} />
+            </a>
+          ) : null}
           <a href="#automation" aria-label="Automation">
             <Settings size={20} />
           </a>
@@ -1915,16 +1975,18 @@ export function App() {
               <Save size={18} />
               <span>Officiel</span>
             </button>
-            <button
-              className="icon-command"
-              type="button"
-              title="Lancer les dés"
-              aria-label="Lancer les dés"
-              onClick={handleDiceRoll}
-            >
-              <Dice5 size={18} />
-              <span>Dés</span>
-            </button>
+            {diceEnabled ? (
+              <button
+                className="icon-command"
+                type="button"
+                title="Lancer les dés"
+                aria-label="Lancer les dés"
+                onClick={handleDiceRoll}
+              >
+                <Dice5 size={18} />
+                <span>Dés</span>
+              </button>
+            ) : null}
           </div>
           <div className={`dock-state ${isParticipationOpen ? "open" : "closed"}`}>
             {isParticipationOpen ? <Wifi size={18} /> : <WifiOff size={18} />}
@@ -1984,6 +2046,7 @@ export function App() {
             }}
             onSelectOfficialDraw={handleSelectOfficialDraw}
             canRecordOfficialDraw={Boolean(activeProject)}
+            diceEnabled={diceEnabled}
           />
           <ParticipantPanel
             participants={participants}
@@ -2033,23 +2096,25 @@ export function App() {
             onRecordMatchResult={handleRecordMatchResult}
             onUndoMatchResult={handleUndoMatchResult}
           />
-          <ChatCommandPanel
-            platform={chatPlatform}
-            authorDisplayName={chatAuthorDisplayName}
-            stablePlatformId={chatStablePlatformId}
-            text={chatText}
-            commandLog={chatCommandLog}
-            queueEntries={localQueueEntries}
-            chatIntegrations={chatIntegrations}
-            mutation={chatMutation}
-            scenarios={mockChatScenarios}
-            onPlatformChange={setChatPlatform}
-            onAuthorDisplayNameChange={setChatAuthorDisplayName}
-            onStablePlatformIdChange={setChatStablePlatformId}
-            onTextChange={setChatText}
-            onUseScenario={handleUseMockChatScenario}
-            onParseMessage={handleParseChatMessage}
-          />
+          {chatEnabled ? (
+            <ChatCommandPanel
+              platform={chatPlatform}
+              authorDisplayName={chatAuthorDisplayName}
+              stablePlatformId={chatStablePlatformId}
+              text={chatText}
+              commandLog={chatCommandLog}
+              queueEntries={localQueueEntries}
+              chatIntegrations={chatIntegrations}
+              mutation={chatMutation}
+              scenarios={mockChatScenarios}
+              onPlatformChange={setChatPlatform}
+              onAuthorDisplayNameChange={setChatAuthorDisplayName}
+              onStablePlatformIdChange={setChatStablePlatformId}
+              onTextChange={setChatText}
+              onUseScenario={handleUseMockChatScenario}
+              onParseMessage={handleParseChatMessage}
+            />
+          ) : null}
           <AutomationPanel
             rules={automationRules}
             rulesSummary={automationRulesSummary}
@@ -2080,6 +2145,7 @@ export function App() {
             onArmExecutionPlan={handleArmAutomationExecutionPlan}
             onCreateDispatchBatch={handleCreateAutomationDispatchBatch}
             onStepDecision={handleAutomationRunStepDecision}
+            obsEnabled={obsEnabled}
           />
           <LeaderboardPanel
             rows={leaderboard}
@@ -5081,6 +5147,7 @@ interface DrawWorkbenchProps {
   onOpenOfficialDrawAuditExport(fileName: string): void;
   onSelectOfficialDraw(snapshotId: string): void;
   canRecordOfficialDraw: boolean;
+  diceEnabled: boolean;
 }
 
 function DrawWorkbench({
@@ -5111,7 +5178,8 @@ function DrawWorkbench({
   onExportOfficialDrawAudit,
   onOpenOfficialDrawAuditExport,
   onSelectOfficialDraw,
-  canRecordOfficialDraw
+  canRecordOfficialDraw,
+  diceEnabled
 }: DrawWorkbenchProps) {
   const topCandidates = preview.candidates
     .filter((candidate) => candidate.eligible)
@@ -5248,10 +5316,12 @@ function DrawWorkbench({
             <AssetSlotImage slotId="draw.result" alt="" className="feedback-asset" />
           ) : null}
         </div>
-        <div>
-          <span className="metric-label">Dés</span>
-          <strong>{diceAudit ? `${diceAudit.expression} = ${diceAudit.total}` : "Non lancé"}</strong>
-        </div>
+        {diceEnabled ? (
+          <div>
+            <span className="metric-label">Dés</span>
+            <strong>{diceAudit ? `${diceAudit.expression} = ${diceAudit.total}` : "Non lancé"}</strong>
+          </div>
+        ) : null}
         <div>
           <span className="metric-label">Mode</span>
           <strong>{drawAuditMode ? drawModeLabels[drawAuditMode] : "En attente"}</strong>
@@ -5262,50 +5332,52 @@ function DrawWorkbench({
         </div>
       </div>
 
-      <div className="dice-workbench" aria-label="Lancer de dés">
-        <div className="dice-expression-row">
-          <label>
-            Dés
-            <input
-              type="text"
-              value={diceExpression}
-              onChange={(event) => onDiceExpressionChange(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="compact-command"
-            onClick={onRollDice}
-            title="Lancer l'expression de dés"
-            aria-label="Lancer l'expression de dés"
-          >
-            <Dice5 size={16} />
-            <span>Lancer</span>
-          </button>
-        </div>
-        <div className="dice-preset-row" aria-label="Presets de dés">
-          {diceExpressionPresets.map((preset) => (
+      {diceEnabled ? (
+        <div className="dice-workbench" aria-label="Lancer de dés">
+          <div className="dice-expression-row">
+            <label>
+              Dés
+              <input
+                type="text"
+                value={diceExpression}
+                onChange={(event) => onDiceExpressionChange(event.target.value)}
+              />
+            </label>
             <button
               type="button"
-              className={`dice-preset ${diceExpression === preset ? "selected" : ""}`}
-              key={preset}
-              onClick={() => onDiceExpressionChange(preset)}
+              className="compact-command"
+              onClick={onRollDice}
+              title="Lancer l'expression de dés"
+              aria-label="Lancer l'expression de dés"
             >
-              {preset}
+              <Dice5 size={16} />
+              <span>Lancer</span>
             </button>
-          ))}
-        </div>
-        {diceAudit ? (
-          <div className="dice-audit-list">
-            {diceAudit.terms.slice(0, 4).map((term, index) => (
-              <div className="dice-audit-row" key={`${term.kind}-${index}`}>
-                <strong>{formatDiceTermLabel(term)}</strong>
-                <small>{formatDiceTermDetail(term)}</small>
-              </div>
+          </div>
+          <div className="dice-preset-row" aria-label="Presets de dés">
+            {diceExpressionPresets.map((preset) => (
+              <button
+                type="button"
+                className={`dice-preset ${diceExpression === preset ? "selected" : ""}`}
+                key={preset}
+                onClick={() => onDiceExpressionChange(preset)}
+              >
+                {preset}
+              </button>
             ))}
           </div>
-        ) : null}
-      </div>
+          {diceAudit ? (
+            <div className="dice-audit-list">
+              {diceAudit.terms.slice(0, 4).map((term, index) => (
+                <div className="dice-audit-row" key={`${term.kind}-${index}`}>
+                  <strong>{formatDiceTermLabel(term)}</strong>
+                  <small>{formatDiceTermDetail(term)}</small>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {drawPersistenceNote ? (
         <div className={`draw-note ${drawPersistenceNote.tone}`}>{drawPersistenceNote.message}</div>
@@ -6538,6 +6610,7 @@ interface AutomationPanelProps {
   onArmExecutionPlan(): void;
   onCreateDispatchBatch(): void;
   onStepDecision(stepId: string, decision: AutomationRunDecision): void;
+  obsEnabled: boolean;
 }
 
 function AutomationPanel({
@@ -6569,7 +6642,8 @@ function AutomationPanel({
   onSyncObsCatalog,
   onArmExecutionPlan,
   onCreateDispatchBatch,
-  onStepDecision
+  onStepDecision,
+  obsEnabled
 }: AutomationPanelProps) {
   const issuesByRule = new Map<string, AutomationValidationIssue[]>();
 
@@ -6592,7 +6666,7 @@ function AutomationPanel({
       <div className="panel-heading">
         <div>
           <p className="eyebrow">Automation</p>
-          <h2>OBS & médias</h2>
+          <h2>{obsEnabled ? "OBS & médias" : "Médias"}</h2>
         </div>
         <Settings size={22} aria-hidden="true" />
       </div>
@@ -6679,26 +6753,28 @@ function AutomationPanel({
         </label>
       </div>
 
-      <div className={`automation-obs-catalog ${obsCatalogHealth.state}`}>
-        <div>
-          <span className="metric-label">Catalogue OBS</span>
-          <strong>{obsCatalogSourceLabel}</strong>
-          <small>
-            {obsCatalogHealth.sceneCount} scène(s) · {obsCatalogHealth.sourceCount} source(s) ·{" "}
-            {formatObsCatalogSyncTime(obsCatalogHealth.lastSyncedAt)}
-          </small>
+      {obsEnabled ? (
+        <div className={`automation-obs-catalog ${obsCatalogHealth.state}`}>
+          <div>
+            <span className="metric-label">Catalogue OBS</span>
+            <strong>{obsCatalogSourceLabel}</strong>
+            <small>
+              {obsCatalogHealth.sceneCount} scène(s) · {obsCatalogHealth.sourceCount} source(s) ·{" "}
+              {formatObsCatalogSyncTime(obsCatalogHealth.lastSyncedAt)}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="compact-command"
+            onClick={onSyncObsCatalog}
+            title="Synchroniser le catalogue OBS mock"
+            aria-label="Synchroniser le catalogue OBS mock"
+          >
+            <RefreshCw size={16} />
+            Sync
+          </button>
         </div>
-        <button
-          type="button"
-          className="compact-command"
-          onClick={onSyncObsCatalog}
-          title="Synchroniser le catalogue OBS mock"
-          aria-label="Synchroniser le catalogue OBS mock"
-        >
-          <RefreshCw size={16} />
-          Sync
-        </button>
-      </div>
+      ) : null}
 
       {obsCatalogNote ? <div className="automation-note">{obsCatalogNote}</div> : null}
 

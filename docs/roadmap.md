@@ -1474,7 +1474,22 @@ built):**
       progressive-disclosure paths (chat step hidden/shown) and the
       honest "Bientôt disponible" labeling of the 10 unimplemented draw
       systems.
-- [ ] UX-R4 — Feature-Manifest-driven conditional navigation.
+- [x] UX-R4 — Feature-Manifest-driven conditional navigation — 2026-08-19,
+      see `docs/ux-corrective-roadmap.md`. Wired `getProjectFeatureManifest`
+      into `App()`'s existing mount-load `Promise.all`, deriving
+      `diceEnabled`/`obsEnabled`/`chatEnabled` flags that structurally
+      remove (not `disabled`) the dice controls, the OBS catalog block,
+      and the entire chat nav+panel when a project's manifest turns them
+      off. Also fixed a real gap found while writing the test: the
+      automation readiness checklist kept showing a "Catalogue OBS"
+      check even when OBS was disabled for the project (misleading
+      readiness surface for a capability that doesn't exist there) --
+      added an optional, default-true `obsEnabled` field to
+      `buildAutomationReadinessReport` in
+      `src/domain/automationReadiness.ts`. 103 frontend tests passing
+      across 21 files (101 + 2 new), verified in a real browser that the
+      unconfigured/legacy default (everything on) still renders exactly
+      as before, zero console errors.
 - [ ] UX-R5 — Administration / Control Room separation.
 - [ ] UX-R6 — Control Room state machine.
 - [ ] UX-R7 — Stream Dock, dedicated responsive view.

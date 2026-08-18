@@ -356,9 +356,70 @@ réussi.
 Feature Manifest écrit par le wizard pour piloter la navigation — c'est
 l'objet de UX-R4. Pas d'édition du manifeste après création — UX-R5.
 
-### UX-R4 — Navigation conditionnelle
+### UX-R4 — Navigation conditionnelle — ✅ livré (2026-08-19)
 **Fichiers :** `src/App.tsx` (nouvelle nav pilotée par le manifeste), suppression du montage inconditionnel des panneaux.
 **Critère d'acceptation :** test direct — deux manifestes différents (dés actif/inactif, OBS actif/inactif) produisent deux arbres rendus mesurablement différents (assertions `queryByText`/`queryByRole` absentes, pas seulement `disabled`).
+
+**Livré :** le Feature Manifest écrit par le wizard (UX-R1/R3) est
+maintenant réellement lu. `App()` récupère `getProjectFeatureManifest`
+dans `refreshPersistenceHealth` (même style `Promise.all` que le reste
+de la fonction) et en dérive trois indicateurs (`diceEnabled`,
+`obsEnabled`, `chatEnabled`) utilisés à la fois par la barre latérale
+et par les panneaux eux-mêmes, pour qu'une capacité désactivée
+disparaisse partout à la fois plutôt qu'à un seul endroit :
+- **Dés** (`manifest.dice`) : bouton "Dés" du Dock, métrique "Dés" et
+  bloc `dice-workbench` du panneau Tirage — tous absents du DOM
+  (pas `disabled`) quand désactivé.
+- **OBS** (`manifest.obs`) : bloc "Catalogue OBS" du panneau
+  Automation, titre du panneau qui redevient "Médias" au lieu de
+  "OBS & médias".
+- **Chat** (`registration.twitch || registration.youtube`) : lien de
+  navigation "Chat" et panneau `ChatCommandPanel` entiers, absents
+  quand aucune inscription par chat n'est activée.
+
+**Écart réel trouvé en écrivant le test, corrigé au niveau du domaine
+(pas contourné dans le test) :** la checklist de préparation
+automation (`src/domain/automationReadiness.ts`,
+`buildAutomationReadinessReport`) incluait toujours un contrôle
+"Catalogue OBS" même quand `obs` est désactivé — un vestige de
+readiness pour une capacité qui n'existe plus dans ce projet est
+exactement le genre de surface trompeuse que la mission vise à
+éliminer. Ajout d'un champ optionnel `obsEnabled` (par défaut `true`,
+donc rétrocompatible avec les appels existants) qui retire ce contrôle
+de la liste ; le rapport agrégé (`ProjectReadinessReport`, qui
+consomme `AutomationReadinessReport`) se corrige automatiquement
+puisqu'il ne fait que compter les contrôles reçus.
+
+Un projet sans manifeste persisté (créé avant UX-R1, ou hors runtime
+Tauri en prévisualisation web) retombe sur `defaultFeatureManifest`
+(tout activé, miroir exact de `default_feature_manifest()` côté Rust)
+-- comportement inchangé, rien ne se cache tant que le manifeste réel
+n'a pas été chargé.
+
+**Vérifié en navigateur réel :** en prévisualisation web (sans runtime
+Tauri, donc manifeste par défaut tout activé), l'écran opérationnel
+affiche toujours les dés, "OBS & médias", le panneau Chat et les deux
+occurrences légitimes de "Catalogue OBS" (carte + checklist) -- aucune
+régression du comportement par défaut, zéro erreur console.
+
+**Tests :** nouveau fichier `App.featureManifestNavigation.test.tsx`
+(2 tests directs sur l'App complète : manifeste dés/OBS/chat
+désactivés → tous absents du DOM ; manifeste dés/OBS/chat activés →
+tous présents), 103 tests frontend au total sur 21 fichiers, `tsc
+--noEmit` et `eslint` propres, `npm run build` réussi. Aucun changement
+Rust ce tour-ci -- 130 tests `src-tauri` inchangés.
+
+**Pas encore fait (limites honnêtes, pas dissimulées) :** `seasons`,
+`queue`, `publicLeaderboard`, `synchronization`,
+`allowDrawSystemSwitch`, `secondaryDraws`/`chainedDraws` et
+`externalAutomation` ne pilotent encore rien -- `seasons`/`synchronization`
+recoupent le futur découpage Admin/Control Room (UX-R5) et seront
+traités à ce moment-là plutôt que gérés à moitié ici. La checklist de
+préparation *projet* (`buildProjectReadinessReport`, contrôle
+"Sources chat") et le `HealthStrip` du bandeau supérieur ne lisent pas
+encore ces indicateurs -- prévu avec UX-R9 (relocalisation
+Simulation/Diagnostics/Tools), qui est le chantier dédié à ces
+surfaces de diagnostic.
 
 ### UX-R5 — Séparation Admin / Control Room
 **Fichiers :** éclatement de `SetupAssistant` en rubriques d'administration + nouvel espace Control Room.

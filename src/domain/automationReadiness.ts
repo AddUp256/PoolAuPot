@@ -44,6 +44,10 @@ export interface AutomationReadinessInput {
   effectCount: number;
   dispatchPlan: AutomationDispatchPlan;
   dispatchBatch: AutomationDispatchBatch | null;
+  /** Feature-Manifest gate (see docs/ux-corrective-roadmap.md UX-R4) -- a
+   * project that doesn't use OBS shouldn't see a readiness check for it.
+   * Defaults to true so every pre-UX-R4 caller keeps its current behavior. */
+  obsEnabled?: boolean;
 }
 
 export function buildAutomationReadinessReport(
@@ -51,7 +55,7 @@ export function buildAutomationReadinessReport(
 ): AutomationReadinessReport {
   const checks: AutomationReadinessCheck[] = [
     validationReadinessCheck(input.validation),
-    obsCatalogReadinessCheck(input.obsCatalogHealth),
+    ...(input.obsEnabled === false ? [] : [obsCatalogReadinessCheck(input.obsCatalogHealth)]),
     executionPlanReadinessCheck(input.executionPlan),
     runReadinessCheck(input.run),
     effectsReadinessCheck(input.effectCount),
