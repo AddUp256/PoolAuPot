@@ -599,6 +599,12 @@ export function App() {
   // UX-R2: "au lancement, afficher un Project Hub").
   const [hubVisible, setHubVisible] = useState(true);
   const [wizardOpen, setWizardOpen] = useState(false);
+  // UX-R5: the operational Control Room and the configuration
+  // Administration space are now two distinct workspaces instead of one
+  // long scrolling page -- see docs/ux-corrective-roadmap.md UX-R5.
+  // Defaults to "control" so opening a project always lands on the space
+  // needed for day-to-day running, never on configuration.
+  const [workspaceView, setWorkspaceView] = useState<"control" | "admin">("control");
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   // Set by ProjectHub's "Rejoindre un projet" action -- there's no
   // routing, so dismissing the Hub and scrolling to the existing Sync
@@ -1842,6 +1848,7 @@ export function App() {
         onProjectCreated={(projectId) => {
           setWizardOpen(false);
           setHubVisible(false);
+          setWorkspaceView("control");
           void refreshPersistenceHealth(projectId);
         }}
       />
@@ -1855,19 +1862,25 @@ export function App() {
         localExports={localExports}
         onOpenProject={(projectId) => {
           void refreshPersistenceHealth(projectId);
+          setWorkspaceView("control");
           setHubVisible(false);
         }}
         onExploreDemo={async () => {
           await handleSeedLocalProject();
+          setWorkspaceView("control");
           setHubVisible(false);
         }}
         onImportExport={async (fileName) => {
           await handleImportLocalExport(fileName);
+          setWorkspaceView("control");
           setHubVisible(false);
         }}
         onCreateProject={() => setWizardOpen(true)}
         onJoinProject={() => {
           setHubVisible(false);
+          // "Rejoindre un projet" reuses SyncPanel, which now lives in the
+          // Administration space (UX-R5) instead of the Control Room.
+          setWorkspaceView("admin");
           setPendingScrollTarget("settings");
         }}
       />
@@ -1882,38 +1895,66 @@ export function App() {
           className="brand-mark"
           aria-label="Retour au Project Hub"
           title="Retour au Project Hub"
-          onClick={() => setHubVisible(true)}
+          onClick={() => {
+            setHubVisible(true);
+            setWorkspaceView("control");
+          }}
         >
           PP
         </button>
-        <nav className="sidebar-nav">
-          <a href="#dock" aria-label="Dock">
-            <Activity size={20} />
-          </a>
-          <a href="#participants" aria-label="Participants">
-            <Users size={20} />
-          </a>
-          <a href="#draw" aria-label="Tirages">
-            <Shuffle size={20} />
-          </a>
-          <a href="#matches" aria-label="Matchs">
-            <ClipboardList size={20} />
-          </a>
-          {chatEnabled ? (
-            <a href="#chat" aria-label="Chat">
-              <MessageSquare size={20} />
+        <div className="workspace-switch" aria-label="Espace de travail" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceView === "control"}
+            className={workspaceView === "control" ? "selected" : ""}
+            title="Control Room"
+            aria-label="Control Room"
+            onClick={() => setWorkspaceView("control")}
+          >
+            <Activity size={18} />
+            <span className="sr-only">Control Room</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceView === "admin"}
+            className={workspaceView === "admin" ? "selected" : ""}
+            title="Administration"
+            aria-label="Administration"
+            onClick={() => setWorkspaceView("admin")}
+          >
+            <Settings size={18} />
+            <span className="sr-only">Administration</span>
+          </button>
+        </div>
+        {workspaceView === "control" ? (
+          <nav className="sidebar-nav">
+            <a href="#dock" aria-label="Dock">
+              <Activity size={20} />
             </a>
-          ) : null}
-          <a href="#automation" aria-label="Automation">
-            <Settings size={20} />
-          </a>
-          <a href="#leaderboard" aria-label="Classement">
-            <Trophy size={20} />
-          </a>
-          <a href="#settings" aria-label="Paramètres">
-            <Settings size={20} />
-          </a>
-        </nav>
+            <a href="#participants" aria-label="Participants">
+              <Users size={20} />
+            </a>
+            <a href="#draw" aria-label="Tirages">
+              <Shuffle size={20} />
+            </a>
+            <a href="#matches" aria-label="Matchs">
+              <ClipboardList size={20} />
+            </a>
+            {chatEnabled ? (
+              <a href="#chat" aria-label="Chat">
+                <MessageSquare size={20} />
+              </a>
+            ) : null}
+            <a href="#automation" aria-label="Automation">
+              <Settings size={20} />
+            </a>
+            <a href="#leaderboard" aria-label="Classement">
+              <Trophy size={20} />
+            </a>
+          </nav>
+        ) : null}
       </aside>
 
       <section className="workspace">
@@ -1930,6 +1971,7 @@ export function App() {
           />
         </header>
 
+        {workspaceView === "control" ? (
         <section className="dock" id="dock" aria-label="Dock stream">
           <div className="dock-metric">
             <span className="metric-value">{drawConfig.queueParticipantIds.length}</span>
@@ -1993,8 +2035,10 @@ export function App() {
             <span>{isParticipationOpen ? "Participation ouverte" : "Participation fermée"}</span>
           </div>
         </section>
+        ) : null}
 
-        <section className="dashboard-grid">
+        {workspaceView === "admin" ? (
+        <section className="dashboard-grid admin-grid">
           <SetupAssistant
             setupType={setupType}
             sources={sources}
@@ -2013,6 +2057,11 @@ export function App() {
             onImportLocalExport={handleImportLocalExport}
             onProjectCreatedFromTemplate={(projectId) => void refreshPersistenceHealth(projectId)}
           />
+        </section>
+        ) : null}
+
+        {workspaceView === "control" ? (
+        <section className="dashboard-grid">
           <DrawWorkbench
             preview={preview}
             drawConfig={drawConfig}
@@ -2156,6 +2205,7 @@ export function App() {
           />
           <ActivityPanel events={events} />
         </section>
+        ) : null}
       </section>
     </main>
   );

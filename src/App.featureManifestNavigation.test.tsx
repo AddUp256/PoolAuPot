@@ -69,7 +69,11 @@ async function openOperationalScreen() {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
-  fireEvent.click(screen.getByText("Rejoindre un projet"));
+  // "Ouvrir" lands on the Control Room (the default workspace, see
+  // docs/ux-corrective-roadmap.md UX-R5) -- unlike "Rejoindre un projet",
+  // which now deliberately opens the Administration space instead, since
+  // that's where the reused SyncPanel lives.
+  fireEvent.click(screen.getByText("Ouvrir"));
 
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));

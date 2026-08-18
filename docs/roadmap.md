@@ -1490,7 +1490,18 @@ built):**
       across 21 files (101 + 2 new), verified in a real browser that the
       unconfigured/legacy default (everything on) still renders exactly
       as before, zero console errors.
-- [ ] UX-R5 — Administration / Control Room separation.
+- [x] UX-R5 — Administration / Control Room separation — 2026-08-19,
+      see `docs/ux-corrective-roadmap.md`. `SetupAssistant` itself
+      wasn't rewritten -- it already was the entire Administration
+      surface as one component, so only its mount point changed. A new
+      `workspaceView` state ("control"/"admin", default "control")
+      plus a sidebar tab switcher decide which one renders; the Hub's
+      "Rejoindre un projet" action (which reuses `SyncPanel`) now opens
+      directly into Administration instead of scrolling to a section
+      that no longer exists in the Control Room. 107 frontend tests
+      passing across 22 files (103 + 4 new), verified in a real
+      browser that neither space leaks the other's content and that
+      switching between them works cleanly, zero console errors.
 - [ ] UX-R6 — Control Room state machine.
 - [ ] UX-R7 — Stream Dock, dedicated responsive view.
 - [ ] UX-R8 — Leaderboard admin/live/compact/public views.

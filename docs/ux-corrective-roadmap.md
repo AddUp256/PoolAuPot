@@ -421,9 +421,70 @@ encore ces indicateurs -- prévu avec UX-R9 (relocalisation
 Simulation/Diagnostics/Tools), qui est le chantier dédié à ces
 surfaces de diagnostic.
 
-### UX-R5 — Séparation Admin / Control Room
+### UX-R5 — Séparation Admin / Control Room — ✅ livré (2026-08-19)
 **Fichiers :** éclatement de `SetupAssistant` en rubriques d'administration + nouvel espace Control Room.
 **Critère d'acceptation :** aucune configuration (identifiants, sync, assets) n'apparaît dans le Control Room ; la gestion normale d'une session ne nécessite pas d'ouvrir l'administration (scénario manuel documenté, §80 mission).
+
+**Livré :** un nouvel état `workspaceView` (`"control" | "admin"`,
+défaut `"control"`) dans `App()` pilote maintenant deux espaces
+distincts au lieu d'une seule page qui empilait tout. Choix
+d'implémentation délibérément conservateur (règle §94, réutiliser plutôt
+que réécrire) : `SetupAssistant` lui-même n'a pas été touché — c'était
+déjà, de fait, tout le contenu d'Administration en un seul composant
+(la carte "Configuration active" + `IntegrationCredentialsPanel`,
+`AssetLibraryPanel`, `SyncPanel`, `SyncConflictsPanel`,
+`SyncPresencePanel`, `PublicViewPanel`, `SeasonsPanel`,
+`TemplatesPanel`, `DiagnosticsPanel` imbriqués dedans). Seul son point
+de montage a changé :
+- `workspaceView === "control"` : Dock + `DrawWorkbench` +
+  `ParticipantPanel` + `MatchPanel` + `ChatCommandPanel` (si activé) +
+  `AutomationPanel` + `LeaderboardPanel` + `ActivityPanel` -- rien de
+  `SetupAssistant`.
+- `workspaceView === "admin"` : uniquement `SetupAssistant`, dans une
+  nouvelle mise en page à colonne unique (`.admin-grid`, 640px centré)
+  plutôt que la grille à 3 colonnes du Control Room, pour éviter deux
+  colonnes vides autour d'un seul gros panneau.
+
+La barre latérale gagne un sélecteur d'espace (`role="tablist"`, deux
+onglets icône+`aria-label` "Control Room"/"Administration") au-dessus
+des liens de section, qui eux-mêmes ne s'affichent qu'en Control Room
+(les ancres `#dock`/`#participants`/etc. n'ont plus de sens en Admin).
+Le lien "Paramètres" historique vers `#settings` a été retiré au profit
+de cet onglet.
+
+**Scénario "Rejoindre un projet" mis à jour, pas cassé :** cette action
+du Hub réutilisait `SyncPanel` en faisant défiler jusqu'à `#settings` ;
+comme ce panneau vit maintenant dans l'espace Admin, l'action bascule
+explicitement `workspaceView` sur `"admin"` avant de programmer le
+défilement -- vérifié par test que la section attendue existe bien à ce
+moment-là plutôt que de défiler vers du vide.
+
+**Vérifié en navigateur réel :** Control Room affiché (démo) sans
+aucune trace de "Configuration active" / "Identifiants locaux" /
+"Bibliothèque d'assets locaux" / "Synchronisation multi-organisateurs" ;
+bascule vers Administration -- tout ce contenu apparaît, aucun panneau
+opérationnel (Dock, Tirage, Participants, Chat, Leaderboard) ne reste
+monté ; retour vers Control Room restaure l'état opérationnel. Mise en
+page à colonne unique de `.admin-grid` confirmée via
+`getComputedStyle`. Zéro erreur console dans les deux espaces.
+
+**Tests :** deux nouveaux fichiers, 107 tests frontend au total sur 22
+fichiers (103 + 4 nouveaux dans `App.workspaceSeparation.test.tsx` :
+absence de toute configuration en Control Room, présence exclusive de
+la configuration en Administration, retour en Control Room restaure
+l'opérationnel, "Rejoindre un projet" ouvre directement sur
+Administration) ; `App.featureManifestNavigation.test.tsx` corrigé pour
+utiliser "Ouvrir" au lieu de "Rejoindre un projet" comme chemin vers le
+Control Room, puisque ce dernier ouvre désormais délibérément
+l'Administration. `tsc --noEmit` et `eslint` propres, `npm run build`
+réussi. Aucun changement Rust ce tour-ci.
+
+**Pas encore fait (limites honnêtes) :** pas de machine à états à
+proprement parler pour le Control Room (c'est l'objet de UX-R6) --
+`workspaceView` est un simple bouton à deux positions, pas encore un
+état dérivé du cycle de vie de la session (avant-live/live/pause/etc.).
+Le Dock reste une section du Control Room plutôt qu'une route dédiée
+responsive -- prévu par UX-R7.
 
 ### UX-R6 — Machine à états Control Room
 Voir §4.1. **Critère d'acceptation :** test par état — chaque état affiche l'action principale attendue et masque les actions non pertinentes.

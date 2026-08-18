@@ -83,6 +83,46 @@ textarea:focus-visible {
   cursor: pointer;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.workspace-switch {
+  display: grid;
+  gap: 8px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.workspace-switch button {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #dbe7f2;
+  cursor: pointer;
+}
+
+.workspace-switch button:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.workspace-switch button.selected {
+  background: #0f766e;
+  color: #ffffff;
+}
+
 .sidebar-nav {
   display: grid;
   gap: 12px;
@@ -272,6 +312,15 @@ h2 {
   display: grid;
   grid-template-columns: minmax(280px, 0.9fr) minmax(360px, 1.25fr) minmax(300px, 1fr);
   gap: 16px;
+}
+
+/* UX-R5: the Administration space holds a single wide panel (SetupAssistant
+   and everything nested in it) rather than several panels flowing across
+   the Control Room's three columns, so it gets its own single-column,
+   readable-width layout instead of leaving two columns empty. */
+.admin-grid {
+  grid-template-columns: minmax(0, 640px);
+  justify-content: center;
 }
 
 .panel {
