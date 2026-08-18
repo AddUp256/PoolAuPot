@@ -491,6 +491,28 @@ pub struct DeleteParticipantSummary {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SeasonSummary {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub status: String,
+    pub starts_at: Option<String>,
+    pub ends_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateSeasonSummary {
+    pub status: String,
+    pub season_id: String,
+    pub season_name: String,
+    pub event_id: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MatchSummary {
     pub id: String,
     pub project_id: String,
@@ -1074,6 +1096,117 @@ pub fn list_project_matches(path: &Path, project_id: &str) -> StorageResult<Vec<
     }
 
     query_match_summaries(&connection, project_id)
+}
+
+pub fn list_project_seasons(path: &Path, project_id: &str) -> StorageResult<Vec<SeasonSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    Ok(query_seasons(&connection, project_id)?
+        .into_iter()
+        .map(|season| SeasonSummary {
+            id: season.id,
+            project_id: season.project_id,
+            name: season.name,
+            status: season.status,
+            starts_at: season.starts_at,
+            ends_at: season.ends_at,
+            created_at: season.created_at,
+            updated_at: season.updated_at,
+        })
+        .collect())
+}
+
+/// The template mechanism Stage D's season duplication is built on: a new
+/// season copies only the source season's own reusable configuration
+/// (registration rules, chat join/leave commands, ...) — never its
+/// matches, queue entries, or draw history, which is exactly what makes a
+/// season distinct from the one it's duplicated from. Project-level
+/// settings (leaderboard tie-breakers, game-name normalization,
+/// automation rules) already live in `projects.configuration_json` and
+/// `automation_rules`, shared across every season of a project, so there
+/// is nothing season-specific to copy there.
+pub fn duplicate_season(
+    path: &Path,
+    project_id: &str,
+    source_season_id: &str,
+    new_season_name: &str,
+) -> StorageResult<DuplicateSeasonSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let source = query_seasons(&connection, project_id)?
+        .into_iter()
+        .find(|season| season.id == source_season_id)
+        .ok_or_else(|| StorageError::NotFound(format!("season {source_season_id}")))?;
+
+    let trimmed_name = new_season_name.trim();
+    if trimmed_name.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "season name cannot be empty".to_string(),
+        ));
+    }
+
+    let new_season_id = format!("season_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+
+    transaction.execute(
+        "INSERT INTO seasons
+          (id, project_id, name, status, starts_at, ends_at, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', NULL, NULL, ?4, ?5, ?5)",
+        params![
+            new_season_id,
+            project_id,
+            trimmed_name,
+            json_string(source.configuration)?,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'season.duplicated', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            project_id,
+            new_season_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "sourceSeasonId": source_season_id,
+                "sourceSeasonName": source.name,
+                "newSeasonId": new_season_id,
+                "newSeasonName": trimmed_name
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    Ok(DuplicateSeasonSummary {
+        status: "duplicated".to_string(),
+        season_id: new_season_id,
+        season_name: trimmed_name.to_string(),
+        event_id,
+    })
 }
 
 pub fn record_match_result(
@@ -7831,6 +7964,113 @@ mod tests {
         assert_eq!(projects[0].season_count, 1);
         assert_eq!(projects[0].participant_count, 8);
         assert_eq!(projects[0].event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_seasons_can_be_listed() {
+        let path = test_database_path("project_seasons_can_be_listed");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let seasons =
+            list_project_seasons(&path, "project_poolaupot").expect("seasons should list");
+
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(seasons[0].id, "season_ygo_2026");
+        assert_eq!(seasons[0].name, "Championnat ouvert Yu-Gi-Oh! 2026");
+        assert_eq!(seasons[0].status, "active");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn duplicate_season_copies_configuration_but_not_matches_or_participants() {
+        let path = test_database_path("duplicate_season_copies_configuration");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let health_before = database_health(&path).expect("health should pass");
+
+        let duplicated = duplicate_season(
+            &path,
+            "project_poolaupot",
+            "season_ygo_2026",
+            "  Championnat ouvert Yu-Gi-Oh! 2027  ",
+        )
+        .expect("season duplication should pass");
+
+        assert_eq!(duplicated.status, "duplicated");
+        // The name is trimmed, same as every other command's input handling.
+        assert_eq!(duplicated.season_name, "Championnat ouvert Yu-Gi-Oh! 2027");
+        assert_ne!(duplicated.season_id, "season_ygo_2026");
+
+        let seasons =
+            list_project_seasons(&path, "project_poolaupot").expect("seasons should list");
+        assert_eq!(seasons.len(), 2);
+        let new_season = seasons
+            .iter()
+            .find(|season| season.id == duplicated.season_id)
+            .expect("the new season should be in the list");
+        assert_eq!(new_season.status, "active");
+        assert!(new_season.starts_at.is_none());
+        assert!(new_season.ends_at.is_none());
+
+        // The reusable season-level configuration (registration rules,
+        // chat commands) is copied verbatim...
+        let connection = database_connection(&path);
+        let configuration_json: String = connection
+            .query_row(
+                "SELECT configuration_json FROM seasons WHERE id = ?1",
+                params![duplicated.season_id],
+                |row| row.get(0),
+            )
+            .expect("new season configuration should read");
+        let configuration: serde_json::Value =
+            serde_json::from_str(&configuration_json).expect("configuration should parse");
+        assert_eq!(configuration["joinCommand"], "!join");
+        assert_eq!(configuration["leaveCommand"], "!leave");
+
+        // ...but matches and participants -- what makes a season's
+        // history distinct -- are not.
+        let health_after = database_health(&path).expect("health should pass");
+        assert_eq!(
+            health_after.participant_count,
+            health_before.participant_count
+        );
+        let new_season_matches: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM matches WHERE season_id = ?1",
+                params![duplicated.season_id],
+                |row| row.get(0),
+            )
+            .expect("match count should read");
+        assert_eq!(new_season_matches, 0);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn duplicate_season_rejects_an_unknown_source_season() {
+        let path = test_database_path("duplicate_season_rejects_unknown_source");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = duplicate_season(&path, "project_poolaupot", "season_does_not_exist", "Copy")
+            .expect_err("duplicating an unknown season should fail");
+
+        assert!(matches!(error, StorageError::NotFound(_)));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn duplicate_season_rejects_an_empty_name() {
+        let path = test_database_path("duplicate_season_rejects_empty_name");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = duplicate_season(&path, "project_poolaupot", "season_ygo_2026", "   ")
+            .expect_err("an empty season name should be rejected");
+
+        assert!(matches!(error, StorageError::InvalidInput(_)));
 
         cleanup_database_files(&path);
     }

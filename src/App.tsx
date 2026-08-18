@@ -140,7 +140,9 @@ import {
   listProjectMatches,
   listProjectQueueEntries,
   listProjectParticipants,
+  listProjectSeasons,
   listLocalProjects,
+  duplicateSeason,
   previewParticipantCsv,
   readIntegrationSecret,
   readOfficialDrawAuditExport,
@@ -194,6 +196,8 @@ import {
   type ReadOfficialDrawAuditExportSummary,
   type SecretNamespace,
   type SeedSummary,
+  type SeasonSummary,
+  type DuplicateSeasonSummary,
   type UpdateAutomationRulesSummary
 } from "./infrastructure/localPersistence";
 
@@ -2337,6 +2341,7 @@ function SetupAssistant({
       <AssetLibraryPanel />
       <SyncPanel />
       <PublicViewPanel leaderboard={leaderboard} projectName={localProjects[0]?.name ?? "PoolAuPot"} />
+      <SeasonsPanel projectId={localProjects[0]?.id ?? null} />
       <DiagnosticsPanel />
     </article>
   );
@@ -3303,6 +3308,165 @@ function PublicViewPanel({ leaderboard, projectName }: PublicViewPanelProps) {
             <small className="credential-test-error">{publishState.message}</small>
           ) : null}
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+type SeasonsLoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded"; seasons: SeasonSummary[] }
+  | { status: "error"; message: string };
+
+type SeasonsDuplicateState =
+  | { status: "idle" }
+  | { status: "duplicating"; sourceSeasonId: string }
+  | { status: "done"; summary: DuplicateSeasonSummary }
+  | { status: "error"; message: string };
+
+interface SeasonsPanelProps {
+  projectId: string | null;
+}
+
+export function SeasonsPanel({ projectId }: SeasonsPanelProps) {
+  const [loadState, setLoadState] = useState<SeasonsLoadState>({ status: "idle" });
+  const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
+  const [duplicateState, setDuplicateState] = useState<SeasonsDuplicateState>({ status: "idle" });
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !projectId) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadSeasons() {
+      setLoadState({ status: "loading" });
+
+      try {
+        const seasons = await listProjectSeasons(projectId as string);
+        if (!cancelled) {
+          setLoadState({ status: "loaded", seasons });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setLoadState({
+            status: "error",
+            message: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+    }
+
+    void loadSeasons();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
+  async function handleDuplicate(season: SeasonSummary) {
+    if (!projectId) {
+      return;
+    }
+
+    const draftName = nameDrafts[season.id]?.trim() || `${season.name} (copie)`;
+    setDuplicateState({ status: "duplicating", sourceSeasonId: season.id });
+
+    try {
+      const summary = await duplicateSeason(projectId, season.id, draftName);
+      if (summary) {
+        setDuplicateState({ status: "done", summary });
+        const seasons = await listProjectSeasons(projectId);
+        setLoadState({ status: "loaded", seasons });
+      } else {
+        setDuplicateState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setDuplicateState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Saisons">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Saisons</p>
+          <h3>Saisons du projet</h3>
+        </div>
+        <GitBranch size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Duplique les règles d&apos;inscription et les commandes de chat d&apos;une saison
+        existante vers une nouvelle saison, sans copier ses matchs ni son historique.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour gérer
+          les saisons.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() && !projectId ? (
+        <p className="credentials-note">Créez d&apos;abord un projet local.</p>
+      ) : null}
+
+      {loadState.status === "loading" ? <p className="credentials-note">Chargement…</p> : null}
+      {loadState.status === "error" ? (
+        <small className="credential-test-error">{loadState.message}</small>
+      ) : null}
+
+      {loadState.status === "loaded" ? (
+        <div className="local-export-list" aria-label="Liste des saisons">
+          {loadState.seasons.length === 0 ? (
+            <div className="empty-local-project">
+              <span>Aucune saison</span>
+            </div>
+          ) : (
+            loadState.seasons.map((season) => (
+              <div className="local-project-row" key={season.id}>
+                <div>
+                  <strong>{season.name}</strong>
+                  <small>{season.status}</small>
+                </div>
+                <input
+                  type="text"
+                  aria-label={`Nom de la copie de ${season.name}`}
+                  placeholder={`${season.name} (copie)`}
+                  value={nameDrafts[season.id] ?? ""}
+                  onChange={(event) =>
+                    setNameDrafts((current) => ({ ...current, [season.id]: event.target.value }))
+                  }
+                />
+                <button
+                  type="button"
+                  className="compact-command"
+                  disabled={
+                    duplicateState.status === "duplicating" &&
+                    duplicateState.sourceSeasonId === season.id
+                  }
+                  onClick={() => void handleDuplicate(season)}
+                >
+                  Dupliquer
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      ) : null}
+
+      {duplicateState.status === "done" ? (
+        <small className="credential-test-success">
+          Saison « {duplicateState.summary.seasonName} » créée.
+        </small>
+      ) : null}
+      {duplicateState.status === "error" ? (
+        <small className="credential-test-error">{duplicateState.message}</small>
       ) : null}
     </div>
   );

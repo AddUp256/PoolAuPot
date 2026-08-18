@@ -69,6 +69,33 @@ fn list_project_matches(
 }
 
 #[tauri::command]
+fn list_project_seasons(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::SeasonSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_project_seasons(&path, &project_id).map_err(|error| error.to_string())
+}
+
+/// Creates a new season carrying over only the source season's own
+/// reusable configuration (registration rules, chat commands) — never its
+/// matches or queue history. See `storage::duplicate_season` for why that
+/// split is safe: everything else reusable across seasons (leaderboard
+/// settings, normalization rules, automation rules) already lives at the
+/// project level, shared by every season already.
+#[tauri::command]
+fn duplicate_season(
+    app: tauri::AppHandle,
+    project_id: String,
+    source_season_id: String,
+    new_season_name: String,
+) -> Result<storage::DuplicateSeasonSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::duplicate_season(&path, &project_id, &source_season_id, &new_season_name)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn record_match_result(
     app: tauri::AppHandle,
     project_id: String,
@@ -728,6 +755,8 @@ pub fn run() {
             list_project_participants,
             list_project_queue_entries,
             list_project_matches,
+            list_project_seasons,
+            duplicate_season,
             record_match_result,
             undo_match_result,
             record_official_draw,

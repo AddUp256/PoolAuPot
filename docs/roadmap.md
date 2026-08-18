@@ -675,9 +675,50 @@ ever revisited.
       overwrite). No rate limiting on the public read endpoints (same
       accepted gap as the rest of `sync-server` — see the Stage C
       "TLS/reverse-proxy... not automated" note, which applies here too).
-- [ ] Project templates: define what is copied (structure/config) vs. excluded
-      by default (historical results, per Phase 8 acceptance).
-- [ ] Season duplication flow reusing the template mechanism.
+- [x] Season duplication flow, establishing the template mechanism at the
+      season level (2026-08-19).
+
+      **Scope decision:** built season-level duplication first rather
+      than full cross-project/cross-installation project templates,
+      since the two turned out to need different amounts of new
+      machinery. Project-level settings that would make up a
+      "structure/config" template — leaderboard tie-breakers, game-name
+      normalization, automation rules — already live in
+      `projects.configuration_json` and `automation_rules`, **shared by
+      every season of a project already**. The only thing actually
+      season-specific is a season's own `configuration_json`
+      (registration state, chat join/leave commands) — so "duplicate a
+      season" reduces to copying exactly that, verbatim, into a fresh
+      `seasons` row, while deliberately never touching matches, queue
+      entries, or draw history (what makes a season's *history* distinct
+      from its predecessor, and exactly what "do not copy historical
+      results" in the Phase 8 acceptance criteria is about).
+
+      Built: `storage::list_project_seasons` (new — there was no season
+      listing at all before this, only the private `query_seasons` used
+      internally for exports) and `storage::duplicate_season` (validates
+      the source season exists and the new name isn't empty, copies
+      `configuration_json`, records a `season.duplicated` audit event).
+      Tauri commands `list_project_seasons` / `duplicate_season`. New
+      `SeasonsPanel` in the Setup Assistant: lists seasons with an inline
+      name field (defaulting to "‹name› (copie)") and a Dupliquer button
+      per season, refreshing the list on success. 4 new `storage.rs`
+      tests (list, duplicate copies config but not matches/participants,
+      rejects an unknown source season, rejects an empty name) plus a
+      Vitest mount-load test (`SeasonsPanel` fetches on mount — the
+      known browser-stub-race path, so verified the same way
+      `IntegrationCredentialsPanel`/`AssetLibraryPanel`/`SyncPanel`
+      already are, not via the browser).
+
+      **Not built yet:** full project templates (bootstrapping a *new*
+      project, potentially on a different installation, from a
+      structure/config-only export) — this needs its own design pass on
+      what's portable across installations (asset link file paths, for
+      one, are local absolute paths and wouldn't be, the same concern
+      already documented for why they're excluded from Stage C sync).
+      No UI yet for creating a season from scratch (only duplicating an
+      existing one) — there was no season-creation flow before this at
+      all, seasons were only ever seeded.
 
 ### Stage E — Phase 9: hardening and beta
 

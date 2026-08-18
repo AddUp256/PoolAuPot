@@ -493,6 +493,55 @@ export async function listProjectMatches(projectId: string): Promise<MatchSummar
   return invoke<MatchSummary[]>("list_project_matches", { projectId });
 }
 
+export interface SeasonSummary {
+  id: string;
+  projectId: string;
+  name: string;
+  status: string;
+  startsAt: string | null;
+  endsAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function listProjectSeasons(projectId: string): Promise<SeasonSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<SeasonSummary[]>("list_project_seasons", { projectId });
+}
+
+export interface DuplicateSeasonSummary {
+  status: "duplicated";
+  seasonId: string;
+  seasonName: string;
+  eventId: string;
+}
+
+/**
+ * Creates a new season carrying over only the source season's own
+ * reusable configuration (registration rules, chat commands) — never its
+ * matches or queue history. Leaderboard/normalization/automation settings
+ * are already project-level and shared by every season, so there's
+ * nothing else to copy.
+ */
+export async function duplicateSeason(
+  projectId: string,
+  sourceSeasonId: string,
+  newSeasonName: string
+): Promise<DuplicateSeasonSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<DuplicateSeasonSummary>("duplicate_season", {
+    projectId,
+    sourceSeasonId,
+    newSeasonName
+  });
+}
+
 export async function recordMatchResult(
   projectId: string,
   matchId: string,

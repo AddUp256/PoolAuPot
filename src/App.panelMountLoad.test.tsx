@@ -1,6 +1,6 @@
 import { render, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { AssetLibraryPanel, IntegrationCredentialsPanel, SyncPanel } from "./App";
+import { AssetLibraryPanel, IntegrationCredentialsPanel, SeasonsPanel, SyncPanel } from "./App";
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
@@ -31,7 +31,19 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
           updatedAt: "2026-01-01T00:00:00.000Z"
         }
       ]
-    })
+    }),
+    listProjectSeasons: vi.fn().mockResolvedValue([
+      {
+        id: "season_ygo_2026",
+        projectId: "project_poolaupot",
+        name: "Championnat ouvert Yu-Gi-Oh! 2026",
+        status: "active",
+        startsAt: null,
+        endsAt: null,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z"
+      }
+    ])
   };
 });
 
@@ -72,5 +84,15 @@ describe("SyncPanel mount load", () => {
     });
 
     expect(queryByLabelText("URL du serveur")).toBeNull();
+  });
+});
+
+describe("SeasonsPanel mount load", () => {
+  it("lists the project's seasons fetched on mount", async () => {
+    const { getByText } = render(<SeasonsPanel projectId="project_poolaupot" />);
+
+    await waitFor(() => {
+      expect(getByText("Championnat ouvert Yu-Gi-Oh! 2026")).toBeInTheDocument();
+    });
   });
 });
