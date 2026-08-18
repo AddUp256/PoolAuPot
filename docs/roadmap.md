@@ -538,9 +538,27 @@ detection exists yet — not something new introduced by queue projection.
 joined-then-left, and both skip cases (unknown participant, no matching
 active entry).
 
+**Read-model coverage extended to official draw completion**
+(`draw.completed`, eleven projected event types total now). The simplest
+of the projectors added so far: the event's payload already carries
+everything `record_official_draw` itself writes to `snapshots`
+(`snapshotId`, `audit`), so `apply_draw_completed` just replays the same
+`INSERT`, wrapping `audit` in the identical `{"eventId", "audit"}` shape
+`official_draw_audit_summary_from_parts` expects — a remote official draw
+shows up in `list_official_draw_audits` the same way a local one does.
+No participant-ordering dependency like `identity.linked`/
+`participation.joined` have: `snapshots` only foreign-keys to
+`projects`/`seasons`/`installations`, all already handled. Adding this
+projector broke an *existing* test
+(`apply_remote_events_records_but_does_not_project_an_unrecognized_event_type`),
+which had used `draw.completed` as its example of a still-unprojected
+type — caught immediately by the test suite, switched to
+`automation.rules.changed` instead. 1 new test covers the projection,
+including idempotent re-apply.
+
 **Not built yet — this is still a large remaining item:**
-- Projectors for the remaining event types (draw completion,
-  automation rules, CSV import, asset links, ...) — the dispatch point
+- Projectors for the remaining event types (automation rules, CSV
+  import, asset links, ...) — the dispatch point
   (`apply_event_projection` in `storage.rs`) is ready, but each needs
   its own projector written and tested the same way. Asset links in
   particular should probably never be projected at all: their payload

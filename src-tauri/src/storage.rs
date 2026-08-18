@@ -6148,11 +6148,13 @@ fn ensure_installation_exists(
 /// error, it just has no read-model effect yet.
 ///
 /// Covers the participant lifecycle (registered/renamed/status changed/
-/// archived/deleted), match results, and platform identity linking. Every
-/// other event type this app emits (draw completion, queue joins/leaves,
-/// automation and leaderboard settings changes, ...) still gets recorded
-/// faithfully in `domain_events` by the caller above, but does not yet
-/// update a read-model table when it arrives from a remote installation.
+/// archived/deleted), match results, platform identity linking,
+/// leaderboard settings, chat-queue joins/leaves, and official draw
+/// completion. Every other event type this app emits (automation rules,
+/// CSV import, game-name normalization settings, asset links, ...) still
+/// gets recorded faithfully in `domain_events` by the caller above, but
+/// does not yet update a read-model table when it arrives from a remote
+/// installation.
 /// Extending coverage means adding one arm here per event type plus its
 /// own projector function, following the same pattern as
 /// `apply_participant_registered` below. None of these projectors detect
@@ -6187,8 +6189,52 @@ fn apply_event_projection(
         "configuration.changed" => apply_configuration_changed(transaction, event),
         "participation.joined" => apply_participation_joined(transaction, event),
         "participation.left" => apply_participation_left(transaction, event),
+        "draw.completed" => {
+            apply_draw_completed(transaction, event)?;
+            Ok(true)
+        }
         _ => Ok(false),
     }
+}
+
+/// `draw.completed`'s payload already carries everything
+/// `record_official_draw` itself writes to `snapshots` — this just
+/// replays the same `INSERT`, wrapping `audit` in the identical
+/// `{"eventId", "audit"}` shape `official_draw_audit_summary_from_parts`
+/// expects, so a remote official draw shows up in `list_official_draw_audits`
+/// the same way a local one does. No participant-ordering dependency like
+/// `identity.linked`/`participation.joined` have: `snapshots` only
+/// foreign-keys to `projects`/`seasons`/`installations`, all of which
+/// either already exist (project) or are handled the same way every other
+/// projector already relies on (`installations`, via
+/// `ensure_installation_exists` in the caller).
+fn apply_draw_completed(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let snapshot_id = json_string_field(&event.payload_json, "snapshotId").ok_or_else(|| {
+        StorageError::InvalidExport("draw.completed event is missing snapshotId".to_string())
+    })?;
+    let audit = event.payload_json.get("audit").cloned().ok_or_else(|| {
+        StorageError::InvalidExport("draw.completed event is missing audit".to_string())
+    })?;
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO snapshots
+          (id, project_id, season_id, reason, payload_json, created_at, actor_id, installation_id)
+         VALUES (?1, ?2, ?3, 'draw.official', ?4, ?5, ?6, ?7)",
+        params![
+            snapshot_id,
+            event.project_id,
+            event.season_id,
+            json_string(json!({ "eventId": event.id, "audit": audit }))?,
+            event.occurred_at,
+            event.actor_id,
+            event.installation_id
+        ],
+    )?;
+
+    Ok(())
 }
 
 /// Neither `participation.joined` nor `participation.left`'s payload
@@ -8361,12 +8407,12 @@ mod tests {
         let event = RemoteEvent {
             id: "event_remote_unknown".to_string(),
             project_id: "project_poolaupot".to_string(),
-            event_type: "draw.completed".to_string(),
+            event_type: "automation.rules.changed".to_string(),
             season_id: None,
             actor_id: "user_creator".to_string(),
             installation_id: "install_remote".to_string(),
             occurred_at: "2026-08-16T22:00:00.000Z".to_string(),
-            payload_json: json!({ "seed": "poolaupot-remote-seed" }),
+            payload_json: json!({ "ruleCount": 5, "enabledCount": 3 }),
         };
 
         let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
@@ -8376,8 +8422,8 @@ mod tests {
         // Recorded for audit completeness...
         assert_eq!(summary.recorded_count, 1);
         assert_eq!(health_after.event_count, health_before.event_count + 1);
-        // ...but not projected: no participant/match table has a projector
-        // for draw.completed yet, so nothing else should change.
+        // ...but not projected: no table has a projector for
+        // automation.rules.changed yet, so nothing else should change.
         assert_eq!(summary.applied_count, 0);
         assert_eq!(
             health_after.participant_count,
@@ -8804,6 +8850,61 @@ mod tests {
             .expect("applying a left event with no active entry should not error");
         assert_eq!(summary.applied_count, 0);
         assert_eq!(summary.recorded_count, 1);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_draw_completed_snapshot() {
+        let path = test_database_path("apply_remote_events_draw_completed");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_draw".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "draw.completed".to_string(),
+            season_id: Some("season_ygo_2026".to_string()),
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-18T18:00:00.000Z".to_string(),
+            payload_json: json!({
+                "snapshotId": "snapshot_remote_1",
+                "audit": {
+                    "seed": "poolaupot-remote-seed",
+                    "selectedParticipantIds": ["participant_dragonygo", "participant_nova"]
+                }
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a draw.completed event should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let audits = list_official_draw_audits(&path, "project_poolaupot", 8)
+            .expect("official draw audits should list");
+        let audit = audits
+            .iter()
+            .find(|audit| audit.snapshot_id == "snapshot_remote_1")
+            .expect("the remote draw snapshot should exist");
+        assert_eq!(audit.event_id, Some("event_remote_draw".to_string()));
+        assert_eq!(audit.seed, Some("poolaupot-remote-seed".to_string()));
+        assert_eq!(audit.selected_count, 2);
+        assert!(audit
+            .selected_participant_ids
+            .contains(&"participant_dragonygo".to_string()));
+
+        // Idempotent: reapplying does not create a second snapshot.
+        apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("reapplying should pass");
+        let audits_again = list_official_draw_audits(&path, "project_poolaupot", 8)
+            .expect("official draw audits should list");
+        assert_eq!(
+            audits_again
+                .iter()
+                .filter(|audit| audit.snapshot_id == "snapshot_remote_1")
+                .count(),
+            1
+        );
 
         cleanup_database_files(&path);
     }
