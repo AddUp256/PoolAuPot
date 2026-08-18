@@ -3,6 +3,8 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use poolaupot_sync_server::{build_router, db, AppState};
 use serde_json::{json, Value};
+use std::time::Duration;
+use tokio_stream::StreamExt as _;
 use tower::ServiceExt;
 
 const ADMIN_TOKEN: &str = "test-admin-token";
@@ -535,4 +537,105 @@ async fn a_heartbeat_makes_an_installation_show_up_in_presence_ahead_of_one_that
     assert!(entries[0]["lastSeenAt"].is_string());
     assert_eq!(entries[1]["label"], "Installation B");
     assert!(entries[1]["lastSeenAt"].is_null());
+}
+
+#[tokio::test]
+async fn event_stream_requires_a_valid_project_access_token() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    create_project(&app, "p2").await;
+    let token_for_p1 = invite_and_join(&app, "p1").await;
+
+    let unauthenticated = Request::builder()
+        .method("GET")
+        .uri("/projects/p1/events/stream")
+        .body(Body::empty())
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(unauthenticated)
+        .await
+        .expect("request should complete");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // A token valid for a different project is rejected, not just a
+    // missing one.
+    let wrong_project = Request::builder()
+        .method("GET")
+        .uri("/projects/p2/events/stream")
+        .header("authorization", format!("Bearer {token_for_p1}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(wrong_project)
+        .await
+        .expect("request should complete");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// End-to-end proof of genuine push-based real-time sync: a client
+/// connected to the SSE stream receives an `events` notification the
+/// moment another request pushes a new event for that project -- not on
+/// some polling delay.
+///
+/// This is deterministic, not sleep-based: `oneshot()` only resolves once
+/// the handler function has returned its `Sse` response, and
+/// `stream_events` subscribes to the project's broadcast channel
+/// synchronously before building that response. So by the time this test
+/// has the response in hand, the subscription is already registered, and
+/// it is safe to push immediately afterward.
+#[tokio::test]
+async fn a_push_notifies_a_connected_stream_subscriber() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token = invite_and_join(&app, "p1").await;
+
+    let stream_request = Request::builder()
+        .method("GET")
+        .uri("/projects/p1/events/stream")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let stream_response = app
+        .clone()
+        .oneshot(stream_request)
+        .await
+        .expect("stream request should complete");
+    assert_eq!(stream_response.status(), StatusCode::OK);
+
+    let mut data_stream = stream_response.into_body().into_data_stream();
+
+    send(
+        &app,
+        "POST",
+        "/projects/p1/events",
+        Some(&token),
+        Some(json!({
+            "events": [{
+                "id": "event_1",
+                "projectId": "p1",
+                "eventType": "participant.registered",
+                "seasonId": null,
+                "actorId": "user_creator",
+                "installationId": "install_a",
+                "occurredAt": "2026-08-19T10:00:00.000Z",
+                "payloadJson": { "displayName": "Nova" }
+            }]
+        })),
+    )
+    .await;
+
+    let mut received = String::new();
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), data_stream.next())
+            .await
+            .expect("an SSE chunk should arrive before the test timeout")
+            .expect("the stream should not end")
+            .expect("the chunk should read");
+        received.push_str(&String::from_utf8_lossy(&chunk));
+        if received.contains("event: events") {
+            break;
+        }
+    }
 }

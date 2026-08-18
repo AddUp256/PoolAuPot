@@ -813,6 +813,22 @@ async fn list_sync_presence(project_id: String) -> Result<Vec<sync::PresenceEntr
     sync::list_presence(&base_url, &project_id, &access_token).await
 }
 
+/// Waits for a single push-notification from the sync server's SSE
+/// stream (see `sync::wait_for_next_event_notification`), then returns.
+/// The frontend calls this in a loop while in "realtime" sync mode, so
+/// that a remote change from another installation is reflected as soon
+/// as the server sees it, instead of waiting for the next tick of the
+/// existing polling-interval fallback (see `SyncPanel` in `src/App.tsx`).
+#[tauri::command]
+async fn wait_for_sync_notification(project_id: String) -> Result<(), String> {
+    let base_url = secrets::read_secret("sync", "baseUrl")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+    let access_token = secrets::read_secret("sync", "accessToken")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+
+    sync::wait_for_next_event_notification(&base_url, &project_id, &access_token).await
+}
+
 /// Publishes a project's public view snapshot (Stage D — see
 /// `docs/roadmap.md`) to the configured sync server, overwriting whatever
 /// was published before. `snapshot` is passed through as opaque JSON —
@@ -935,6 +951,7 @@ pub fn run() {
             resolve_sync_conflict,
             send_sync_presence_heartbeat,
             list_sync_presence,
+            wait_for_sync_notification,
             publish_public_snapshot
         ])
         .run(tauri::generate_context!())

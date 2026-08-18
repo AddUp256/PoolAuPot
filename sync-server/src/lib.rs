@@ -4,19 +4,35 @@ pub mod db;
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::Html,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html,
+    },
     routing::{get, post, put},
     Json, Router,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex},
+};
+use tokio::sync::{broadcast, Mutex};
+use tokio_stream::{wrappers::BroadcastStream, Stream, StreamExt};
 
 #[derive(Clone)]
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
     admin_token: Arc<str>,
+    // One broadcast channel per project, created lazily on first push or
+    // first stream subscriber. A plain std Mutex is enough here (never
+    // held across an .await) -- this only guards map lookups/inserts, not
+    // the database.
+    event_channels: Arc<StdMutex<HashMap<String, broadcast::Sender<()>>>>,
 }
 
 impl AppState {
@@ -24,8 +40,26 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(connection)),
             admin_token: Arc::from(admin_token),
+            event_channels: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
+}
+
+/// Returns the broadcast sender for a project's event-stream notifications,
+/// creating its channel on first use. Senders are cheap and kept for the
+/// lifetime of the server process rather than cleaned up when subscriber
+/// count drops to zero -- projects are created by an admin through a
+/// controlled endpoint, not attacker-suppliable, so this can't be used to
+/// grow the map unboundedly.
+fn project_event_sender(state: &AppState, project_id: &str) -> broadcast::Sender<()> {
+    let mut channels = state
+        .event_channels
+        .lock()
+        .expect("event channel map lock should not be poisoned");
+    channels
+        .entry(project_id.to_string())
+        .or_insert_with(|| broadcast::channel(16).0)
+        .clone()
 }
 
 pub async fn run() {
@@ -79,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
             "/projects/{project_id}/events",
             post(push_events).get(pull_events),
         )
+        .route("/projects/{project_id}/events/stream", get(stream_events))
         .route(
             "/projects/{project_id}/presence",
             post(send_presence_heartbeat).get(get_presence),
@@ -269,7 +304,44 @@ async fn push_events(
         }
     }
 
+    if accepted_count > 0 {
+        // A send error just means no one is currently subscribed to this
+        // project's stream -- not a failure of the push itself.
+        let _ = project_event_sender(&state, &project_id).send(());
+    }
+
     Ok(Json(PushEventsResponse { accepted_count }))
+}
+
+/// Server-sent-events endpoint for genuine push-based real-time sync (as
+/// opposed to `SyncPanel`'s polling-interval modes on the client). Emits an
+/// `events` message the moment `push_events` accepts at least one new
+/// event for this project; carries no payload -- the client is expected to
+/// react by calling `pull_events`, reusing the existing pull/apply path
+/// rather than duplicating event data over a second channel. Each
+/// connection is torn down and reopened by the client after it reacts to a
+/// single notification (see `sync::wait_for_next_event_notification` in
+/// `src-tauri`), so this does not need to track "already notified"
+/// state per subscriber.
+async fn stream_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
+    require_project_access(&headers, &state, &project_id).await?;
+
+    let receiver = project_event_sender(&state, &project_id).subscribe();
+    let stream = BroadcastStream::new(receiver).filter_map(|notification| {
+        // A lagged receiver (too many notifications while disconnected)
+        // just means it missed one -- the client's periodic fallback
+        // interval covers that case, so we simply skip it here rather
+        // than erroring the whole connection.
+        notification
+            .ok()
+            .map(|()| Ok(Event::default().event("events").data("changed")))
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Deserialize)]

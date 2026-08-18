@@ -148,6 +148,14 @@ audience-facing content. Both the `POST` (heartbeat) and `GET` (list)
 handlers go through the same project-scoped access-token check as
 `/events`.
 
+`GET /projects/:id/events/stream` (Stage C, SSE-based real-time sync)
+is likewise authenticated with the same project-scoped access token,
+not public — it doesn't leak event contents (each notification is a
+bare `events` message, carrying no payload), but connecting to it does
+confirm to a caller that they hold a valid token for that project, so
+it stays behind the same check as everything else on `/projects/:id/*`
+other than the deliberately public snapshot endpoints below.
+
 ## Public Views (Stage D)
 
 `sync-server`'s `GET /public/projects/:id` and `GET /public/projects/:id/view`

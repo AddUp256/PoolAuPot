@@ -9,6 +9,7 @@ import {
   SyncPresencePanel,
   TemplatesPanel
 } from "./App";
+import { getProjectSyncMode, waitForSyncNotification } from "./infrastructure/localPersistence";
 
 vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
@@ -80,7 +81,17 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
     listSyncPresence: vi.fn().mockResolvedValue([
       { label: "Installation A", lastSeenAt: "2026-01-01T00:00:00.000Z" },
       { label: "Installation B", lastSeenAt: null }
-    ])
+    ]),
+    // Never resolves by default -- most tests mount in "automatic" mode,
+    // where the realtime-only listener effect never calls this at all.
+    // Tests that specifically exercise "realtime" mode override this with
+    // mockResolvedValueOnce.
+    waitForSyncNotification: vi.fn().mockImplementation(() => new Promise(() => {})),
+    pullRemoteEvents: vi.fn().mockResolvedValue({
+      receivedCount: 0,
+      appliedCount: 0,
+      recordedCount: 0
+    })
   };
 });
 
@@ -128,6 +139,21 @@ describe("SyncPanel mount load", () => {
 
     await waitFor(() => {
       expect(getByLabelText("Mode de synchronisation")).toHaveValue("automatic");
+    });
+  });
+
+  it("pulls immediately when a server push-notification arrives in realtime mode, instead of waiting for the interval", async () => {
+    vi.mocked(getProjectSyncMode).mockResolvedValueOnce("realtime");
+    vi.mocked(waitForSyncNotification)
+      .mockResolvedValueOnce(undefined)
+      .mockImplementation(() => new Promise(() => {}));
+
+    const { getByText } = render(<SyncPanel />);
+
+    await waitFor(() => {
+      expect(
+        getByText("0 événement(s) reçu(s) · 0 appliqué(s) · 0 enregistré(s)")
+      ).toBeInTheDocument();
     });
   });
 });

@@ -1,4 +1,5 @@
 use crate::storage::{DomainEventRecord, RemoteEvent};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -219,6 +220,70 @@ pub async fn list_presence(
         .map_err(|error| error.to_string())
 }
 
+/// Opens the sync server's SSE stream for a project (see
+/// `stream_events` in `sync-server/src/lib.rs`) and resolves as soon as a
+/// single `events` notification arrives -- i.e. the moment the server has
+/// accepted a push of new events from some other installation. Does not
+/// hand back the events themselves; the caller is expected to react by
+/// calling `pull_events`, reusing the existing pull/apply path instead of
+/// duplicating event data over a second channel.
+///
+/// This function connects, waits for exactly one notification, then
+/// returns -- it does not keep the connection open across multiple
+/// notifications. Reconnecting per notification is simpler to reason
+/// about than a persistent stream (no background-task lifecycle to start,
+/// stop, or restart on mode changes) and the reconnect overhead is
+/// negligible at the notification frequency this app expects; the caller
+/// is expected to call this again in a loop for the next one.
+///
+/// Errors (server unreachable, connection dropped, stream ended) are
+/// returned rather than retried here -- see `SyncPanel`'s realtime-mode
+/// listener effect in `src/App.tsx`, which backs off briefly before
+/// calling this again after an error, so a temporarily unreachable server
+/// doesn't cause a tight reconnect loop.
+pub async fn wait_for_next_event_notification(
+    base_url: &str,
+    project_id: &str,
+    access_token: &str,
+) -> SyncResult<()> {
+    let url = format!(
+        "{}/projects/{project_id}/events/stream",
+        base_url.trim_end_matches('/')
+    );
+    let response = client()?
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(describe_error_response(response).await);
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| error.to_string())?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        // SSE records are terminated by a blank line. Drain each complete
+        // record as it arrives; keep-alive comments produce their own
+        // records that just don't match and get skipped, so the buffer
+        // never grows past one record's worth of pending data.
+        while let Some(boundary) = buffer.find("\n\n") {
+            let record = buffer[..boundary].to_string();
+            buffer.drain(..boundary + 2);
+            if record.lines().any(|line| line == "event: events") {
+                return Ok(());
+            }
+        }
+    }
+
+    Err("sync server closed the event stream".to_string())
+}
+
 /// Publishes (overwrites) a project's public view snapshot on the sync
 /// server. `snapshot` is opaque to this function — the caller (a Tauri
 /// command, see `lib.rs`) builds it from data the frontend already
@@ -353,6 +418,14 @@ mod tests {
     #[tokio::test]
     async fn list_presence_fails_cleanly_when_the_server_is_unreachable() {
         let result = list_presence("http://127.0.0.1:1", "project_poolaupot", "token").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_next_event_notification_fails_cleanly_when_the_server_is_unreachable() {
+        let result =
+            wait_for_next_event_notification("http://127.0.0.1:1", "project_poolaupot", "token")
+                .await;
         assert!(result.is_err());
     }
 

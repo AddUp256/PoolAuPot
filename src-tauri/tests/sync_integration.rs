@@ -322,3 +322,57 @@ async fn a_heartbeat_makes_an_installation_show_up_ahead_of_one_that_never_sent_
     assert_eq!(after[1].label, "Installation B");
     assert!(after[1].last_seen_at.is_none());
 }
+
+/// End-to-end proof of genuine push-based real-time sync over a real
+/// spawned server (real TCP, not the in-process tower calls sync-server's
+/// own tests use): a task blocked in `wait_for_next_event_notification`
+/// resolves because another installation pushed, not because of a poll.
+#[tokio::test]
+async fn a_remote_push_wakes_a_pending_wait_for_notification_over_a_real_server() {
+    let base_url = spawn_test_sync_server().await;
+    let project_id = "project_poolaupot";
+    let invite_code = create_project_and_invite(&base_url, project_id).await;
+    let token = sync::join(&base_url, project_id, &invite_code, "Installation A")
+        .await
+        .expect("join should succeed");
+
+    let wait_base_url = base_url.clone();
+    let wait_project_id = project_id.to_string();
+    let wait_token = token.clone();
+    let wait_task = tokio::spawn(async move {
+        sync::wait_for_next_event_notification(&wait_base_url, &wait_project_id, &wait_token).await
+    });
+
+    // There is an unavoidable gap, over a real network connection, between
+    // "wait task spawned" and "its SSE subscription is registered on the
+    // server". Rather than bridge it with a fixed sleep, push a
+    // brand-new event on every retry until the wait task reports
+    // completion: each push is genuinely new (so it always triggers a
+    // fresh notify), and the wait task only ever picks up the first one
+    // that lands after it has subscribed, so this cannot produce a false
+    // pass -- it can only take a few retries before succeeding.
+    let mut attempt = 0;
+    let push_loop = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            attempt += 1;
+            let event = sample_event(&format!("event_{attempt}"), project_id);
+            sync::push_events(&base_url, project_id, &token, &[event])
+                .await
+                .expect("push should succeed");
+            if wait_task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        push_loop.is_ok(),
+        "the waiting task should have received a notification before the test timeout"
+    );
+
+    wait_task
+        .await
+        .expect("wait task should not panic")
+        .expect("waiting for the notification should succeed");
+}

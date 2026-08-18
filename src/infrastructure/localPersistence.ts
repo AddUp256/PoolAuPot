@@ -1205,6 +1205,24 @@ export async function listSyncPresence(projectId: string): Promise<PresenceEntry
   return invoke<PresenceEntry[]>("list_sync_presence", { projectId });
 }
 
+/**
+ * Waits for a single push-notification from the sync server's SSE stream
+ * for this project, resolving as soon as it arrives (see
+ * `sync::wait_for_next_event_notification` in `src-tauri/src/sync.rs`).
+ * Rejects if the connection fails or closes -- the caller (SyncPanel's
+ * realtime-mode listener) is expected to back off briefly and call this
+ * again, rather than this function retrying internally. A no-op in
+ * web-preview mode, matching every other sync wrapper here; in practice
+ * this is only ever called from an isTauriRuntime()-gated effect.
+ */
+export async function waitForSyncNotification(projectId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("wait_for_sync_notification", { projectId });
+}
+
 /** Allow-listed leaderboard row for the public view (Stage D) -- deliberately excludes participantId and anything else not needed to render a public leaderboard. */
 export interface PublicLeaderboardRow {
   displayName: string;

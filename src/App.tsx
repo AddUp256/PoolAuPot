@@ -161,6 +161,7 @@ import {
   publishPublicSnapshot,
   sendSyncPresenceHeartbeat,
   listSyncPresence,
+  waitForSyncNotification,
   requestIdentityLink,
   resolveIdentityLinkRequest,
   pushLocalEvents,
@@ -3034,6 +3035,48 @@ export function SyncPanel() {
     };
   }, [configured, syncMode, handlePush, handlePull]);
 
+  // Layers genuine server-push notification on top of the interval above
+  // for "realtime" mode: the sync server signals over SSE the moment
+  // another installation's push lands (see wait_for_sync_notification /
+  // src-tauri/src/sync.rs), and this pulls immediately rather than
+  // waiting for the interval's next tick. The interval stays as-is and
+  // keeps acting as a safety-net floor -- it covers the small window
+  // where a notification could be missed while this reconnects (each
+  // wait resolves once per notification and is called again for the
+  // next one, rather than holding one connection open indefinitely) and
+  // it's still what drives the push side, since pushing eagerly on every
+  // local mutation is a separate, larger feature (see docs/roadmap.md).
+  useEffect(() => {
+    if (!isTauriRuntime() || !configured || syncMode !== "realtime") {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function listenForServerNotifications() {
+      while (!cancelled) {
+        try {
+          await waitForSyncNotification(SYNC_PROJECT_ID);
+          if (cancelled) {
+            return;
+          }
+          await handlePull();
+        } catch {
+          if (cancelled) {
+            return;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 3_000));
+        }
+      }
+    }
+
+    void listenForServerNotifications();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [configured, syncMode, handlePull]);
+
   return (
     <div className="integration-credentials" aria-label="Synchronisation multi-organisateurs">
       <div className="panel-heading">
@@ -3076,7 +3119,7 @@ export function SyncPanel() {
               >
                 <option value="manual">Manuel</option>
                 <option value="automatic">Automatique (~1 min)</option>
-                <option value="realtime">Temps réel (~5 s)</option>
+                <option value="realtime">Temps réel (push + repli ~5 s)</option>
               </select>
             </div>
             {syncModeError ? <small className="credential-test-error">{syncModeError}</small> : null}

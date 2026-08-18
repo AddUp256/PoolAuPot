@@ -788,6 +788,100 @@ ever revisited.
       presence-count badge surfaced anywhere else in the UI outside this
       one panel.
 
+- [x] True push-based real-time sync over SSE (2026-08-19).
+
+      **Why SSE over WebSocket:** the direction this needed was
+      strictly one-way — server tells client "something changed,"
+      client decides what to do about it — which is exactly what SSE is
+      for, over plain HTTP, with no new protocol upgrade or framing to
+      implement on either side. A WebSocket would have bought
+      bidirectionality this feature has no use for. `axum`'s built-in
+      `response::sse` module needed no new cargo feature; the only new
+      dependency is `tokio-stream` (with the `sync` feature), to adapt a
+      `tokio::sync::broadcast::Receiver` into a `Stream` via
+      `BroadcastStream`.
+
+      **Why the notification carries no payload:** `GET
+      /projects/:id/events/stream` (authenticated like push/pull) emits
+      a bare `events` message the instant `push_events` accepts at
+      least one new event for that project — not the events themselves.
+      The client reacts by calling the existing `pull_events` endpoint,
+      reusing the whole pull/apply/conflict-detection path this session
+      already built rather than standing up a second, competing data
+      path with its own serialization and its own claim on "what the
+      client's local state should become."
+
+      **State:** one `tokio::sync::broadcast::Sender<()>` per project id
+      in `AppState.event_channels` (a plain `std::sync::Mutex<HashMap<...>>`,
+      never held across an `.await`), created lazily on first push or
+      first subscriber and kept for the life of the process — project
+      ids come from the admin-only `/admin/projects` endpoint, not
+      attacker-suppliable, so this can't be used to grow the map
+      unboundedly.
+
+      **Client reconnects per notification, deliberately:**
+      `sync::wait_for_next_event_notification` (`src-tauri/src/sync.rs`)
+      opens the SSE connection, hand-parses the response's byte stream
+      into SSE records (split on the blank-line record terminator,
+      looking for a record with `event: events`), and returns as soon as
+      one arrives — it does not hold the connection open across multiple
+      notifications. This trades a small reconnect cost per
+      notification for not needing any persistent background-task
+      lifecycle in the Tauri process (start/stop/restart around app and
+      mode-change events) — the same reasoning that kept the interval
+      logic for manual/automatic/realtime modes entirely client-side
+      and timer-driven rather than adding Rust-side scheduling.
+
+      **How it composes with the existing modes, and what's still
+      honest to call "a floor, not the whole story":** `SyncPanel`'s
+      existing ~5s interval for `"realtime"` mode (push then pull) is
+      untouched and still runs — it remains the mechanism for the push
+      (outgoing) side, and a safety-net floor for pull in case a
+      notification is missed during a reconnect gap or the connection
+      silently drops. A new, separate `useEffect` layers a
+      `waitForSyncNotification` → `handlePull` loop on top of it: on a
+      notification, it pulls immediately rather than waiting for the
+      interval's next tick, so a remote installation's change is
+      typically reflected in a fraction of a second rather than up to
+      5s later. On an error (server unreachable, connection dropped),
+      the loop backs off 3s before reconnecting rather than retrying in
+      a tight loop. Push itself stays interval-driven, not event-driven
+      off local mutations — making every local change push immediately
+      would mean hooking every mutation call site in the app, a
+      materially larger and separate feature from "listen for the
+      server's notification."
+
+      **Tested deterministically, not with sleeps:** the sync-server
+      test (`a_push_notifies_a_connected_stream_subscriber`) exploits
+      that `oneshot()` only resolves once the handler has *returned* its
+      `Sse` response, and the handler subscribes to the broadcast
+      channel synchronously before building that response — so by the
+      time the test has the response in hand, the subscription is
+      already registered, and pushing immediately afterward can't race
+      it. The `src-tauri` end-to-end test
+      (`a_remote_push_wakes_a_pending_wait_for_notification_over_a_real_server`)
+      runs over a real spawned server on a real TCP socket, where that
+      exact guarantee is harder to pin down across process/network
+      boundaries; instead of a fixed sleep, it retries pushing a
+      brand-new event every 50ms until the waiting task reports
+      completion — since push is already idempotent and each retry is a
+      genuinely new event id, this can't produce a false pass, only a
+      few harmless extra pushes before the first one that lands after
+      the subscription is registered gets picked up. 2 new sync-server
+      tests (401/403 on the stream endpoint, the deterministic
+      notify-on-push proof), 1 new `sync.rs` unit test
+      (unreachable-server error path), 1 new end-to-end integration
+      test, 1 new Vitest test asserting the realtime listener pulls
+      immediately on a mocked notification rather than waiting for the
+      interval.
+
+      **Not built yet:** push is still interval-driven, not
+      event-driven off local mutations (see above). No reconnection
+      backoff beyond a flat 3s delay (no exponential backoff or jitter).
+      No UI indicator of "SSE connected" vs. "falling back to the
+      interval" — the realtime mode's label and behavior are the same
+      whether the SSE listener is currently connected or mid-reconnect.
+
 **Not built yet — this is still a large remaining item:**
 - Projectors for the remaining event types (automation rules,
   game-name normalization settings, asset links) — the dispatch point
@@ -801,13 +895,6 @@ ever revisited.
   Asset links in particular should probably never be projected at all:
   their payload is a local absolute filesystem path, meaningful only on
   the installation that set it.
-- True push-based real-time sync (server-initiated notification —
-  SSE or WebSocket — the moment new events land, rather than any client
-  polling interval, however short). Would need `sync-server` to hold a
-  persistent per-project connection and broadcast on push, plus a
-  client-side listener that triggers a pull instead of running one on a
-  timer. Deliberately not attempted alongside the mode-switching work
-  above — it's a materially larger, separate feature.
 - Accounts/rights beyond the current single-admin-token-per-server,
   single-role-per-invitation model (e.g. per-organizer identity, revoking
   one organizer's access without rotating everyone's).
