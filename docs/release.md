@@ -74,6 +74,35 @@ Gatekeeper for `.deb`/`.rpm`/AppImage packages, so there is nothing to
 configure here. The build still runs on `ubuntu-latest` to produce these
 formats.
 
+## Launch shortcuts after install
+
+No `tauri.conf.json` configuration was needed for this — verified by
+running a real local `npx tauri build` (2026-08-19) and inspecting the
+actual generated installer scripts, not just Tauri's docs:
+
+- **Windows, both installer formats** (`.msi` via WiX and `-setup.exe`
+  via NSIS — this project's `bundle.targets` is `"all"`, so both are
+  produced): a normal interactive install creates a Start Menu shortcut
+  unconditionally and a desktop shortcut via a checkbox that defaults to
+  **checked** (confirmed by the absence of NSIS's
+  `MUI_FINISHPAGE_SHOWREADME_NOTCHECKED` override in the generated
+  `installer.nsi`, and by the WiX `main.wxs` including
+  `ApplicationShortcutDesktop` as a default-installed component, not an
+  opt-in feature). A silent/passive install (`/S` or `/passive`) creates
+  the desktop shortcut unconditionally too, since there's no finish page
+  to show the checkbox on.
+- **Linux**: `.deb`/`.rpm` bundles include a generated `.desktop` entry
+  automatically, so the app shows up in the system's application menu
+  with no extra config. AppImage does not — that format has no install
+  step at all to hook a menu entry into; a user needs something like
+  AppImageLauncher to get one, which is a property of the AppImage
+  ecosystem generally, not something this project's packaging can fix.
+- **macOS**: the `.dmg` is drag-to-`Applications`, Tauri's standard
+  default — there's no "shortcut" concept in the Windows sense.
+  Unverified here (no macOS runner available to build against locally);
+  take it on the same trust level as everything else in this doc that's
+  sourced from Tauri's documentation rather than a real local build.
+
 ## Running it unsigned
 
 Every secret above is optional. If none are set, the workflow still
