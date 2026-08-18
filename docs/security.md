@@ -116,6 +116,16 @@ CSV and project imports must validate:
 
 Sync should transfer events and conflict metadata, not raw local secrets. Conflict resolution decisions are themselves auditable events.
 
+Implemented: `apply_remote_events` detects a conflict when a remote
+mutation-type event targets the same entity as an unsynced local event
+(`conflict_entity_key` / `find_conflicting_local_event` in
+`storage.rs`), queues it in `sync_conflicts` rather than applying it, and
+records a `conflict.detected` event. `resolve_sync_conflict` requires an
+explicit human choice (`keepLocal` / `keepRemote`) and records a
+`conflict.resolved` event either way — no automatic resolution path
+exists. See `docs/roadmap.md` Stage C for the full design and its
+current scope (six event types covered, not the full event set).
+
 `sync-server/` (see `docs/roadmap.md` Stage C) never stores an admin
 token, invitation code, or access token in plaintext — only a SHA-256
 hash (`sync-server/src/auth.rs::hash_token`), with the plaintext

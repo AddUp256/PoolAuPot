@@ -154,6 +154,8 @@ import {
   recordMatchResult,
   recordOfficialDraw,
   pullRemoteEvents,
+  listPendingSyncConflicts,
+  resolveSyncConflict,
   publishPublicSnapshot,
   requestIdentityLink,
   resolveIdentityLinkRequest,
@@ -197,6 +199,7 @@ import {
   type ObsConnectionSummary,
   type PublicSnapshot,
   type PullRemoteEventsSummary,
+  type SyncConflictSummary,
   type PushLocalEventsSummary,
   type ReadOfficialDrawAuditExportSummary,
   type SecretNamespace,
@@ -2348,6 +2351,7 @@ function SetupAssistant({
       <IntegrationCredentialsPanel />
       <AssetLibraryPanel />
       <SyncPanel />
+      <SyncConflictsPanel />
       <PublicViewPanel leaderboard={leaderboard} projectName={localProjects[0]?.name ?? "PoolAuPot"} />
       <SeasonsPanel projectId={localProjects[0]?.id ?? null} />
       <TemplatesPanel
@@ -3088,6 +3092,154 @@ export function SyncPanel() {
             {joinError ? <small className="credential-test-error">{joinError}</small> : null}
           </>
         )
+      ) : null}
+    </div>
+  );
+}
+
+type SyncConflictsLoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded"; conflicts: SyncConflictSummary[] }
+  | { status: "error"; message: string };
+
+/// Conflicts `pull_remote_events` queued instead of overwriting an
+/// unsynced local change with a concurrent remote one -- see
+/// `apply_remote_events`'s conflict detection in `storage.rs`. Resolving
+/// one is a deliberate human decision (keep the local edit, or apply the
+/// remote one now), never automatic.
+export function SyncConflictsPanel() {
+  const [loadState, setLoadState] = useState<SyncConflictsLoadState>({ status: "idle" });
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadConflicts() {
+      setLoadState({ status: "loading" });
+
+      try {
+        const conflicts = await listPendingSyncConflicts(SYNC_PROJECT_ID);
+        if (!cancelled) {
+          setLoadState({ status: "loaded", conflicts });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setLoadState({
+            status: "error",
+            message: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+    }
+
+    void loadConflicts();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleResolve(conflict: SyncConflictSummary, resolution: "keepLocal" | "keepRemote") {
+    setResolvingId(conflict.id);
+    setResolveError(null);
+
+    try {
+      const result = await resolveSyncConflict(SYNC_PROJECT_ID, conflict.id, resolution);
+      if (result) {
+        setLoadState((current) =>
+          current.status === "loaded"
+            ? {
+                status: "loaded",
+                conflicts: current.conflicts.filter((item) => item.id !== conflict.id)
+              }
+            : current
+        );
+      } else {
+        setResolveError("Indisponible en prévisualisation web.");
+      }
+    } catch (error) {
+      setResolveError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setResolvingId(null);
+    }
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Conflits de synchronisation">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Conflits</p>
+          <h3>Conflits de synchronisation</h3>
+        </div>
+        <AlertTriangle size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Une modification locale pas encore poussée et une modification distante ont touché la
+        même donnée. Choisissez laquelle conserver — la décision elle-même est journalisée,
+        comme toute autre action de cette application.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour
+          résoudre les conflits.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() ? (
+        <>
+          {loadState.status === "loading" ? (
+            <p className="credentials-note">Chargement…</p>
+          ) : null}
+          {loadState.status === "error" ? (
+            <small className="credential-test-error">{loadState.message}</small>
+          ) : null}
+
+          {loadState.status === "loaded" ? (
+            loadState.conflicts.length === 0 ? (
+              <div className="empty-local-project">
+                <span>Aucun conflit en attente</span>
+              </div>
+            ) : (
+              <div className="local-export-list" aria-label="Liste des conflits">
+                {loadState.conflicts.map((conflict) => (
+                  <div className="local-project-row" key={conflict.id}>
+                    <div>
+                      <strong>{conflict.entityKey}</strong>
+                      <small>
+                        Local : {conflict.localEventType} · Distant : {conflict.remoteEventType} (
+                        {conflict.remoteInstallationId})
+                      </small>
+                    </div>
+                    <button
+                      type="button"
+                      className="compact-command"
+                      disabled={resolvingId === conflict.id}
+                      onClick={() => void handleResolve(conflict, "keepLocal")}
+                    >
+                      Garder local
+                    </button>
+                    <button
+                      type="button"
+                      className="compact-command primary-soft"
+                      disabled={resolvingId === conflict.id}
+                      onClick={() => void handleResolve(conflict, "keepRemote")}
+                    >
+                      Garder distant
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : null}
+          {resolveError ? <small className="credential-test-error">{resolveError}</small> : null}
+        </>
       ) : null}
     </div>
   );

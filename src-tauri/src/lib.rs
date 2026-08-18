@@ -740,6 +740,31 @@ async fn pull_remote_events(
     storage::apply_remote_events(&path, &project_id, &events).map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn list_pending_sync_conflicts(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::SyncConflictSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_pending_sync_conflicts(&path, &project_id).map_err(|error| error.to_string())
+}
+
+/// Resolves a conflict `pull_remote_events` queued instead of overwriting
+/// an unsynced local change. `resolution` is `"keepLocal"` (do nothing —
+/// the remote change was never applied) or `"keepRemote"` (apply it now).
+/// See `storage::resolve_sync_conflict`.
+#[tauri::command]
+fn resolve_sync_conflict(
+    app: tauri::AppHandle,
+    project_id: String,
+    conflict_id: String,
+    resolution: String,
+) -> Result<storage::ResolveSyncConflictSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::resolve_sync_conflict(&path, &project_id, &conflict_id, &resolution)
+        .map_err(|error| error.to_string())
+}
+
 /// Publishes a project's public view snapshot (Stage D — see
 /// `docs/roadmap.md`) to the configured sync server, overwriting whatever
 /// was published before. `snapshot` is passed through as opaque JSON —
@@ -856,6 +881,8 @@ pub fn run() {
             join_sync_server,
             push_local_events,
             pull_remote_events,
+            list_pending_sync_conflicts,
+            resolve_sync_conflict,
             publish_public_snapshot
         ])
         .run(tauri::generate_context!())

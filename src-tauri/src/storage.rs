@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use unicode_normalization::UnicodeNormalization;
 
 const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
-const LATEST_SCHEMA_VERSION: i64 = 7;
+const LATEST_SCHEMA_VERSION: i64 = 8;
 
 struct Migration {
     version: i64,
@@ -277,6 +277,33 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
   updated_at TEXT NOT NULL,
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
+"#,
+    },
+    Migration {
+        version: 8,
+        name: "sync_conflicts",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  entity_key TEXT NOT NULL,
+  local_event_id TEXT NOT NULL,
+  local_event_type TEXT NOT NULL,
+  local_payload_json TEXT NOT NULL,
+  remote_event_id TEXT NOT NULL,
+  remote_event_type TEXT NOT NULL,
+  remote_payload_json TEXT NOT NULL,
+  remote_installation_id TEXT NOT NULL,
+  detected_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  resolution TEXT,
+  resolved_at TEXT,
+  resolution_event_id TEXT,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS sync_conflicts_project_status_idx
+  ON sync_conflicts(project_id, status);
 "#,
     },
 ];
@@ -6443,6 +6470,163 @@ pub struct ApplyRemoteEventsSummary {
     pub received_count: usize,
     pub applied_count: usize,
     pub recorded_count: usize,
+    pub conflicted_count: usize,
+}
+
+/// Which event types are checked for conflicts, and how to read the
+/// entity id they mutate out of their payload. Deliberately narrow: only
+/// event types that *mutate* an existing entity are worth checking —
+/// creation events (`participant.registered`, `identity.linked`,
+/// `draw.completed`, `participation.joined`) already resolve safely via
+/// `INSERT OR IGNORE`, and two installations both creating the "same"
+/// thing independently isn't a conflict in any sense a human needs to
+/// arbitrate. Returns `None` for any event type not in this list, which
+/// simply skips conflict detection for it (not a claim that such an event
+/// can never conflict — just that it isn't checked yet).
+fn conflict_entity_key(event_type: &str, payload: &serde_json::Value) -> Option<String> {
+    match event_type {
+        "participant.status.changed"
+        | "participant.archived_for_deletion"
+        | "participant.display_name.changed"
+        | "participant.deleted" => {
+            json_string_field(payload, "participantId").map(|id| format!("participant:{id}"))
+        }
+        "match.result.recorded" => {
+            json_string_field(payload, "matchId").map(|id| format!("match:{id}"))
+        }
+        "configuration.changed" => json_string_field(payload, "scope")
+            .map(|scope| format!("project-configuration:{scope}")),
+        _ => None,
+    }
+}
+
+/// Finds a not-yet-synced local event (`sync_state != 'synced'`) that
+/// mutates the same entity as `entity_key` — the signal that this
+/// installation and the remote event's origin both changed the same
+/// thing independently, without either having seen the other's change
+/// yet. Scans rather than querying by a stored column because the entity
+/// key is derived from `payload_json`, not a column of its own; the
+/// local unsynced backlog is expected to be small (it shrinks every time
+/// `push_local_events` succeeds), so this is not the O(n) concern it
+/// would be against the full event history.
+fn find_conflicting_local_event(
+    transaction: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    entity_key: &str,
+) -> StorageResult<Option<DomainEventRecord>> {
+    let mut statement = transaction.prepare(
+        "SELECT id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json, sync_state, created_at
+         FROM domain_events
+         WHERE project_id = ?1 AND sync_state != 'synced'
+         ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        let payload_json: String = row.get(7)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            payload_json,
+            row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (
+            id,
+            event_type,
+            row_project_id,
+            season_id,
+            actor_id,
+            installation_id,
+            occurred_at,
+            payload_json,
+            sync_state,
+            created_at,
+        ) = row?;
+        let payload = json_value(&payload_json)?;
+        if conflict_entity_key(&event_type, &payload).as_deref() == Some(entity_key) {
+            return Ok(Some(DomainEventRecord {
+                id,
+                event_type,
+                project_id: row_project_id,
+                season_id,
+                actor_id,
+                installation_id,
+                occurred_at,
+                payload,
+                sync_state,
+                created_at,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Records a detected conflict (a queue row for human resolution via
+/// `resolve_sync_conflict`, plus a `conflict.detected` audit event) and
+/// returns its id. Conflict resolution is itself an auditable event, same
+/// as every other consequential decision in this app — see
+/// `docs/roadmap.md` Stage C, which named this as a stated requirement
+/// before conflict detection existed to satisfy it.
+fn record_sync_conflict(
+    transaction: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    entity_key: &str,
+    local: &DomainEventRecord,
+    remote: &RemoteEvent,
+    now: &str,
+) -> StorageResult<String> {
+    let conflict_id = format!("conflict_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+
+    transaction.execute(
+        "INSERT INTO sync_conflicts
+          (id, project_id, entity_key, local_event_id, local_event_type, local_payload_json,
+           remote_event_id, remote_event_type, remote_payload_json, remote_installation_id,
+           detected_at, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending')",
+        params![
+            conflict_id,
+            project_id,
+            entity_key,
+            local.id,
+            local.event_type,
+            json_string(local.payload.clone())?,
+            remote.id,
+            remote.event_type,
+            remote.payload_json.to_string(),
+            remote.installation_id,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'conflict.detected', ?2, 'user_creator', 'install_local', ?3, ?4)",
+        params![
+            event_id,
+            project_id,
+            now,
+            json_string(json!({
+                "conflictId": conflict_id,
+                "entityKey": entity_key,
+                "localEventId": local.id,
+                "localEventType": local.event_type,
+                "remoteEventId": remote.id,
+                "remoteEventType": remote.event_type,
+                "remoteInstallationId": remote.installation_id
+            }))?
+        ],
+    )?;
+
+    Ok(conflict_id)
 }
 
 /// Applies a batch of remote events (already pulled from a sync server, in
@@ -6453,6 +6637,15 @@ pub struct ApplyRemoteEventsSummary {
 /// audit trail stays complete even for event types this installation
 /// doesn't know how to project yet. Advances the per-project sync cursor to
 /// the last event in the batch.
+///
+/// Before projecting a mutation-type event (see `conflict_entity_key`),
+/// checks whether this installation has an unsynced local event mutating
+/// the same entity — a genuine concurrent edit, not just a missing
+/// dependency. When found, the remote event is *not* applied: instead it's
+/// queued in `sync_conflicts` for a human to resolve via
+/// `resolve_sync_conflict`, and `conflicted_count` is incremented instead
+/// of `applied_count`. The event is still recorded in `domain_events`
+/// either way, for audit completeness.
 ///
 /// Both the read-model writes and the `domain_events` insert are
 /// idempotent (`INSERT OR IGNORE` keyed by the event's own ids), so
@@ -6472,6 +6665,7 @@ pub fn apply_remote_events(
     let transaction = connection.transaction()?;
     let now = current_timestamp(&transaction)?;
     let mut applied_count = 0;
+    let mut conflicted_count = 0;
     let mut recorded_count = 0;
     let mut last_event_id: Option<&str> = None;
 
@@ -6488,7 +6682,18 @@ pub fn apply_remote_events(
         // installation's own id elsewhere in this file.
         ensure_installation_exists(&transaction, &event.installation_id, &now)?;
 
-        if apply_event_projection(&transaction, event)? {
+        let conflict = match conflict_entity_key(&event.event_type, &event.payload_json) {
+            Some(entity_key) => {
+                find_conflicting_local_event(&transaction, project_id, &entity_key)?
+                    .map(|local| (entity_key, local))
+            }
+            None => None,
+        };
+
+        if let Some((entity_key, local)) = conflict {
+            record_sync_conflict(&transaction, project_id, &entity_key, &local, event, &now)?;
+            conflicted_count += 1;
+        } else if apply_event_projection(&transaction, event)? {
             applied_count += 1;
         }
 
@@ -6531,6 +6736,204 @@ pub fn apply_remote_events(
         received_count: events.len(),
         applied_count,
         recorded_count,
+        conflicted_count,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConflictSummary {
+    pub id: String,
+    pub project_id: String,
+    pub entity_key: String,
+    pub local_event_id: String,
+    pub local_event_type: String,
+    pub local_payload: serde_json::Value,
+    pub remote_event_id: String,
+    pub remote_event_type: String,
+    pub remote_payload: serde_json::Value,
+    pub remote_installation_id: String,
+    pub detected_at: String,
+    pub status: String,
+}
+
+pub fn list_pending_sync_conflicts(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<SyncConflictSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let mut statement = connection.prepare(
+        "SELECT id, project_id, entity_key, local_event_id, local_event_type, local_payload_json,
+                remote_event_id, remote_event_type, remote_payload_json, remote_installation_id,
+                detected_at, status
+         FROM sync_conflicts
+         WHERE project_id = ?1 AND status = 'pending'
+         ORDER BY detected_at ASC",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        let local_payload_json: String = row.get(5)?;
+        let remote_payload_json: String = row.get(8)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            local_payload_json,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            remote_payload_json,
+            row.get::<_, String>(9)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, String>(11)?,
+        ))
+    })?;
+
+    let mut conflicts = Vec::new();
+    for row in rows {
+        let (
+            id,
+            project_id,
+            entity_key,
+            local_event_id,
+            local_event_type,
+            local_payload_json,
+            remote_event_id,
+            remote_event_type,
+            remote_payload_json,
+            remote_installation_id,
+            detected_at,
+            status,
+        ) = row?;
+        conflicts.push(SyncConflictSummary {
+            id,
+            project_id,
+            entity_key,
+            local_event_id,
+            local_event_type,
+            local_payload: json_value(&local_payload_json)?,
+            remote_event_id,
+            remote_event_type,
+            remote_payload: json_value(&remote_payload_json)?,
+            remote_installation_id,
+            detected_at,
+            status,
+        });
+    }
+    Ok(conflicts)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveSyncConflictSummary {
+    pub status: String,
+    pub conflict_id: String,
+    pub resolution: String,
+    pub event_id: String,
+}
+
+/// Resolves a pending conflict one of two ways: `"keepLocal"` leaves
+/// things exactly as they are — the remote event was never applied in
+/// the first place, so there's nothing to undo — while `"keepRemote"`
+/// applies the remote event's projector now, using the *current* moment
+/// as its effective timestamp (this is a deliberate human decision
+/// taking effect now, not a backdated replay). Either way the decision
+/// itself becomes a `conflict.resolved` audit event, per the same
+/// principle `record_sync_conflict` already applies to detection.
+pub fn resolve_sync_conflict(
+    path: &Path,
+    project_id: &str,
+    conflict_id: &str,
+    resolution: &str,
+) -> StorageResult<ResolveSyncConflictSummary> {
+    if resolution != "keepLocal" && resolution != "keepRemote" {
+        return Err(StorageError::InvalidInput(format!(
+            "unknown conflict resolution '{resolution}', expected 'keepLocal' or 'keepRemote'"
+        )));
+    }
+
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    let conflict = connection
+        .query_row(
+            "SELECT entity_key, remote_event_id, remote_event_type, remote_payload_json, remote_installation_id
+             FROM sync_conflicts
+             WHERE id = ?1 AND project_id = ?2 AND status = 'pending'",
+            params![conflict_id, project_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StorageError::NotFound(format!("pending conflict {conflict_id}")))?;
+    let (
+        entity_key,
+        remote_event_id,
+        remote_event_type,
+        remote_payload_json,
+        remote_installation_id,
+    ) = conflict;
+
+    let transaction = connection.transaction()?;
+
+    if resolution == "keepRemote" {
+        let remote_event = RemoteEvent {
+            id: remote_event_id,
+            project_id: project_id.to_string(),
+            event_type: remote_event_type,
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: remote_installation_id,
+            occurred_at: now.clone(),
+            payload_json: json_value(&remote_payload_json)?,
+        };
+        apply_event_projection(&transaction, &remote_event)?;
+    }
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+
+    transaction.execute(
+        "UPDATE sync_conflicts
+         SET status = 'resolved', resolution = ?1, resolved_at = ?2, resolution_event_id = ?3
+         WHERE id = ?4",
+        params![resolution, now, event_id, conflict_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'conflict.resolved', ?2, 'user_creator', 'install_local', ?3, ?4)",
+        params![
+            event_id,
+            project_id,
+            now,
+            json_string(json!({
+                "conflictId": conflict_id,
+                "entityKey": entity_key,
+                "resolution": resolution
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(ResolveSyncConflictSummary {
+        status: "resolved".to_string(),
+        conflict_id: conflict_id.to_string(),
+        resolution: resolution.to_string(),
+        event_id,
     })
 }
 
@@ -8995,6 +9398,271 @@ mod tests {
             health_after.participant_count,
             health_before.participant_count
         );
+
+        cleanup_database_files(&path);
+    }
+
+    fn remote_participant_status_changed_event(
+        id: &str,
+        participant_id: &str,
+        next_status: &str,
+    ) -> RemoteEvent {
+        RemoteEvent {
+            id: id.to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "participant.status.changed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-19T10:00:00.000Z".to_string(),
+            payload_json: json!({
+                "participantId": participant_id,
+                "displayName": "DragonYGO",
+                "previousStatus": "active",
+                "nextStatus": next_status
+            }),
+        }
+    }
+
+    #[test]
+    fn apply_remote_events_queues_a_conflict_instead_of_overwriting_an_unsynced_local_change() {
+        let path = test_database_path("apply_remote_events_conflict_detected");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        // A local, not-yet-pushed change to the same participant the
+        // incoming remote event also mutates.
+        update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "banned",
+        )
+        .expect("local status change should pass");
+
+        let event = remote_participant_status_changed_event(
+            "event_remote_conflict",
+            "participant_dragonygo",
+            "deregistered",
+        );
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a conflicting event should not error");
+
+        assert_eq!(summary.conflicted_count, 1);
+        assert_eq!(summary.applied_count, 0);
+        // Still recorded for audit completeness, just not projected.
+        assert!(summary.recorded_count >= 1);
+
+        // The remote change must NOT have overwritten the local one.
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.status, "banned");
+
+        let conflicts = list_pending_sync_conflicts(&path, "project_poolaupot")
+            .expect("pending conflicts should list");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].entity_key, "participant:participant_dragonygo");
+        assert_eq!(conflicts[0].local_event_type, "participant.status.changed");
+        assert_eq!(conflicts[0].remote_event_type, "participant.status.changed");
+        assert_eq!(conflicts[0].remote_event_id, "event_remote_conflict");
+        assert_eq!(conflicts[0].status, "pending");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_does_not_conflict_across_different_entities() {
+        let path = test_database_path("apply_remote_events_no_conflict_different_entity");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "banned",
+        )
+        .expect("local status change should pass");
+
+        // Targets a different participant than the local unsynced change.
+        let event = remote_participant_status_changed_event(
+            "event_remote_other",
+            "participant_nova",
+            "deregistered",
+        );
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying an unrelated event should pass");
+
+        assert_eq!(summary.conflicted_count, 0);
+        assert_eq!(summary.applied_count, 1);
+
+        let conflicts = list_pending_sync_conflicts(&path, "project_poolaupot")
+            .expect("pending conflicts should list");
+        assert!(conflicts.is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_does_not_conflict_with_an_already_synced_local_event() {
+        let path = test_database_path("apply_remote_events_no_conflict_already_synced");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "banned",
+        )
+        .expect("local status change should pass");
+        // Simulate that push_local_events already synced it.
+        let unsynced = unsynced_domain_events(&path, "project_poolaupot")
+            .expect("unsynced events should list");
+        let event_ids: Vec<String> = unsynced.iter().map(|event| event.id.clone()).collect();
+        mark_domain_events_synced(&path, "project_poolaupot", &event_ids)
+            .expect("marking events synced should pass");
+
+        let event = remote_participant_status_changed_event(
+            "event_remote_after_sync",
+            "participant_dragonygo",
+            "deregistered",
+        );
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying should pass");
+
+        assert_eq!(summary.conflicted_count, 0);
+        assert_eq!(summary.applied_count, 1);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn resolve_sync_conflict_keep_remote_applies_the_remote_change() {
+        let path = test_database_path("resolve_sync_conflict_keep_remote");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "banned",
+        )
+        .expect("local status change should pass");
+        let event = remote_participant_status_changed_event(
+            "event_remote_keep_remote",
+            "participant_dragonygo",
+            "deregistered",
+        );
+        apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying should pass");
+        let conflicts = list_pending_sync_conflicts(&path, "project_poolaupot")
+            .expect("pending conflicts should list");
+        let conflict_id = conflicts[0].id.clone();
+
+        let resolved =
+            resolve_sync_conflict(&path, "project_poolaupot", &conflict_id, "keepRemote")
+                .expect("resolving should pass");
+        assert_eq!(resolved.status, "resolved");
+        assert_eq!(resolved.resolution, "keepRemote");
+
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.status, "deregistered");
+
+        let remaining = list_pending_sync_conflicts(&path, "project_poolaupot")
+            .expect("pending conflicts should list");
+        assert!(remaining.is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn resolve_sync_conflict_keep_local_leaves_local_state_untouched() {
+        let path = test_database_path("resolve_sync_conflict_keep_local");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "banned",
+        )
+        .expect("local status change should pass");
+        let event = remote_participant_status_changed_event(
+            "event_remote_keep_local",
+            "participant_dragonygo",
+            "deregistered",
+        );
+        apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying should pass");
+        let conflicts = list_pending_sync_conflicts(&path, "project_poolaupot")
+            .expect("pending conflicts should list");
+        let conflict_id = conflicts[0].id.clone();
+
+        let resolved = resolve_sync_conflict(&path, "project_poolaupot", &conflict_id, "keepLocal")
+            .expect("resolving should pass");
+        assert_eq!(resolved.resolution, "keepLocal");
+
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.status, "banned");
+
+        let remaining = list_pending_sync_conflicts(&path, "project_poolaupot")
+            .expect("pending conflicts should list");
+        assert!(remaining.is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn resolve_sync_conflict_rejects_an_unknown_conflict_id() {
+        let path = test_database_path("resolve_sync_conflict_rejects_unknown_id");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = resolve_sync_conflict(
+            &path,
+            "project_poolaupot",
+            "conflict_does_not_exist",
+            "keepLocal",
+        )
+        .expect_err("resolving an unknown conflict should fail");
+
+        assert!(matches!(error, StorageError::NotFound(_)));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn resolve_sync_conflict_rejects_an_unknown_resolution() {
+        let path = test_database_path("resolve_sync_conflict_rejects_unknown_resolution");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        update_participant_status(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "banned",
+        )
+        .expect("local status change should pass");
+        let event = remote_participant_status_changed_event(
+            "event_remote_bad_resolution",
+            "participant_dragonygo",
+            "deregistered",
+        );
+        apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying should pass");
+        let conflicts = list_pending_sync_conflicts(&path, "project_poolaupot")
+            .expect("pending conflicts should list");
+        let conflict_id = conflicts[0].id.clone();
+
+        let error = resolve_sync_conflict(&path, "project_poolaupot", &conflict_id, "keepBoth")
+            .expect_err("an unknown resolution value should be rejected");
+
+        assert!(matches!(error, StorageError::InvalidInput(_)));
 
         cleanup_database_files(&path);
     }

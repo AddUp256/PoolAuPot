@@ -4,6 +4,7 @@ import {
   AssetLibraryPanel,
   IntegrationCredentialsPanel,
   SeasonsPanel,
+  SyncConflictsPanel,
   SyncPanel,
   TemplatesPanel
 } from "./App";
@@ -56,6 +57,22 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
         path: "C:/fake/exports/PoolAuPot-2026-01-01T00-00-00.000Z.poolaupot.template.json",
         bytes: 1024
       }
+    ]),
+    listPendingSyncConflicts: vi.fn().mockResolvedValue([
+      {
+        id: "conflict_1",
+        projectId: "project_poolaupot",
+        entityKey: "participant:participant_dragonygo",
+        localEventId: "event_local_1",
+        localEventType: "participant.status.changed",
+        localPayload: { participantId: "participant_dragonygo", nextStatus: "banned" },
+        remoteEventId: "event_remote_1",
+        remoteEventType: "participant.status.changed",
+        remotePayload: { participantId: "participant_dragonygo", nextStatus: "deregistered" },
+        remoteInstallationId: "install_remote",
+        detectedAt: "2026-01-01T00:00:00.000Z",
+        status: "pending"
+      }
     ])
   };
 });
@@ -106,6 +123,16 @@ describe("SeasonsPanel mount load", () => {
 
     await waitFor(() => {
       expect(getByText("Championnat ouvert Yu-Gi-Oh! 2026")).toBeInTheDocument();
+    });
+  });
+});
+
+describe("SyncConflictsPanel mount load", () => {
+  it("lists pending conflicts fetched on mount", async () => {
+    const { getByText } = render(<SyncConflictsPanel />);
+
+    await waitFor(() => {
+      expect(getByText("participant:participant_dragonygo")).toBeInTheDocument();
     });
   });
 });

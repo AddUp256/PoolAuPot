@@ -584,6 +584,71 @@ it's pre-existing behavior in the local command this projector mirrors —
 just a sharp edge worth remembering if the archive-vs-delete split is
 ever revisited.
 
+- [x] Conflict detection and a human-resolution queue, satisfying the
+      Phase 7 acceptance criterion that real conflicts are queued for
+      human resolution and that resolution decisions themselves become
+      auditable events (2026-08-19).
+
+      **Detection point:** in `apply_remote_events`, before a
+      *mutation*-type remote event (one that changes an existing entity,
+      as opposed to creating one) is projected, check whether this
+      installation already has an unsynced local event that mutates the
+      same entity. That's the actual signal a real conflict happened:
+      two installations independently changed the same thing before
+      either saw the other's change. Deliberately narrow —
+      `conflict_entity_key` only recognizes the event types where a
+      concurrent edit is a meaningful, human-decidable scenario
+      (`participant.status.changed`/`archived_for_deletion`/
+      `display_name.changed`/`deleted`, `match.result.recorded`,
+      `configuration.changed`). *Creation* events
+      (`participant.registered`, `identity.linked`, `draw.completed`,
+      `participation.joined`) are excluded on purpose: two installations
+      both creating the "same" thing independently already resolves
+      safely via `INSERT OR IGNORE`, and isn't something a human needs
+      to arbitrate.
+
+      **On detection:** the remote event's projector does *not* run —
+      local state is left untouched — and instead a `sync_conflicts` row
+      (new table, migration 8) queues it for resolution, paired with a
+      `conflict.detected` audit event. The remote event is still
+      recorded in `domain_events` either way, same as every other
+      "recorded but not applied" case already in this file;
+      `ApplyRemoteEventsSummary` gained a `conflictedCount` field
+      alongside `appliedCount` so the caller can tell the two apart.
+
+      **Resolution** (`resolve_sync_conflict`, two Tauri commands
+      `list_pending_sync_conflicts` / `resolve_sync_conflict`): a human
+      picks `"keepLocal"` (do nothing — the remote change was never
+      applied) or `"keepRemote"` (run the remote event's projector now,
+      using the moment of resolution as its effective timestamp, since
+      this is a deliberate decision taking effect now, not a backdated
+      replay). Either way, the decision itself becomes a
+      `conflict.resolved` audit event — not a special case, just the
+      same principle every other consequential action in this app
+      already follows.
+
+      New `SyncConflictsPanel` in the Setup Assistant, next to
+      `SyncPanel`: lists pending conflicts (entity key, local vs. remote
+      event type and origin installation) with "Garder local" / "Garder
+      distant" buttons per conflict, removing it from the list on
+      resolution.
+
+      7 new `storage.rs` tests: conflict detected and local state
+      preserved; no conflict across different entities; no conflict once
+      the local event is already synced; both resolution paths; both
+      resolution error cases (unknown conflict id, unknown resolution
+      value). Plus a Vitest mount-load test for `SyncConflictsPanel`
+      (same browser-stub-race reasoning as every other panel that
+      fetches on mount).
+
+      **Not built yet:** conflict detection only covers the six event
+      types listed above — extending it to more event types (queue
+      joins/leaves, for instance) means deciding what "the same entity"
+      means for each one, not just adding it to a list. No merge option
+      beyond picking one side wholesale (no field-level merge). No UI
+      indicator elsewhere in the app surfacing "you have N pending
+      conflicts" outside this one panel.
+
 **Not built yet — this is still a large remaining item:**
 - Projectors for the remaining event types (automation rules,
   game-name normalization settings, asset links) — the dispatch point
@@ -600,12 +665,6 @@ ever revisited.
 - Manual/automatic/real-time sync *modes* as distinct client behaviors
   (the server itself is mode-agnostic — it just relays a push or answers a
   pull whenever asked). Only a manual "push now" button exists.
-- Conflict detection and the human-resolution queue from the Phase 7
-  acceptance criteria — the server currently only deduplicates by exact
-  event id; it does not detect or surface conflicting concurrent edits to
-  the same underlying entity. Conflict resolution decisions need to
-  themselves become auditable events (already a stated project principle)
-  once this exists.
 - Presence/liveness signaling between installations.
 - Accounts/rights beyond the current single-admin-token-per-server,
   single-role-per-invitation model (e.g. per-organizer identity, revoking

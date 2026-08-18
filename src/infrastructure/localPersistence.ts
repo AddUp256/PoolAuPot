@@ -1085,6 +1085,61 @@ export async function pullRemoteEvents(projectId: string): Promise<PullRemoteEve
   return invoke<PullRemoteEventsSummary>("pull_remote_events", { projectId });
 }
 
+export interface SyncConflictSummary {
+  id: string;
+  projectId: string;
+  entityKey: string;
+  localEventId: string;
+  localEventType: string;
+  localPayload: unknown;
+  remoteEventId: string;
+  remoteEventType: string;
+  remotePayload: unknown;
+  remoteInstallationId: string;
+  detectedAt: string;
+  status: string;
+}
+
+/**
+ * Lists conflicts `pullRemoteEvents` queued instead of overwriting an
+ * unsynced local change with a concurrent remote one -- see
+ * `apply_remote_events`'s conflict detection in `src-tauri/src/storage.rs`.
+ */
+export async function listPendingSyncConflicts(projectId: string): Promise<SyncConflictSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<SyncConflictSummary[]>("list_pending_sync_conflicts", { projectId });
+}
+
+export interface ResolveSyncConflictSummary {
+  status: "resolved";
+  conflictId: string;
+  resolution: "keepLocal" | "keepRemote";
+  eventId: string;
+}
+
+/**
+ * Resolves a pending conflict: `"keepLocal"` does nothing (the remote
+ * change was never applied), `"keepRemote"` applies it now.
+ */
+export async function resolveSyncConflict(
+  projectId: string,
+  conflictId: string,
+  resolution: "keepLocal" | "keepRemote"
+): Promise<ResolveSyncConflictSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ResolveSyncConflictSummary>("resolve_sync_conflict", {
+    projectId,
+    conflictId,
+    resolution
+  });
+}
+
 /** Allow-listed leaderboard row for the public view (Stage D) -- deliberately excludes participantId and anything else not needed to render a public leaderboard. */
 export interface PublicLeaderboardRow {
   displayName: string;
