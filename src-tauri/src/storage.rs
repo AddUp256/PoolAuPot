@@ -6184,8 +6184,70 @@ fn apply_event_projection(
             Ok(true)
         }
         "identity.linked" => apply_identity_linked(transaction, event),
+        "configuration.changed" => apply_configuration_changed(transaction, event),
         _ => Ok(false),
     }
+}
+
+/// `configuration.changed` covers more than one setting, disambiguated by
+/// its `scope` field. Only `leaderboard` is projected today — replacing
+/// the tie-breaker list is a pure config write, no other table depends on
+/// it. `gameNameNormalization` is deliberately NOT projected: applying it
+/// correctly means recomputing `normalized_game_name` for every local
+/// participant with the new rules (see `update_project_normalization_settings`'s
+/// two-pass reindex), not just writing the settings — a renormalization
+/// pass over remote participants isn't built yet. Any other scope value
+/// (present or future) is likewise left recorded-only rather than guessed
+/// at.
+fn apply_configuration_changed(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<bool> {
+    match json_string_field(&event.payload_json, "scope").as_deref() {
+        Some("leaderboard") => {
+            apply_leaderboard_settings_changed(transaction, event)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn apply_leaderboard_settings_changed(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let next = event.payload_json.get("next").cloned().ok_or_else(|| {
+        StorageError::InvalidExport(
+            "configuration.changed(leaderboard) event is missing next".to_string(),
+        )
+    })?;
+    let settings: LeaderboardSettings = serde_json::from_value(next)?;
+    let settings = validate_leaderboard_settings(settings)?;
+
+    let configuration_json: String = transaction.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![event.project_id],
+        |row| row.get(0),
+    )?;
+    let mut configuration = json_value(&configuration_json)?;
+    if !configuration.is_object() {
+        configuration = json!({});
+    }
+    let configuration_object = configuration.as_object_mut().ok_or_else(|| {
+        StorageError::InvalidInput("project configuration must be an object".to_string())
+    })?;
+    configuration_object.insert("leaderboard".to_string(), serde_json::to_value(&settings)?);
+
+    transaction.execute(
+        "UPDATE projects SET configuration_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            json_string(configuration)?,
+            event.occurred_at,
+            event.project_id
+        ],
+    )?;
+
+    Ok(())
 }
 
 fn apply_participant_registered(
@@ -8372,6 +8434,90 @@ mod tests {
             .expect("applying an identity link for an unknown participant should not error");
         assert_eq!(summary.applied_count, 0);
         assert_eq!(summary.recorded_count, 1);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_leaderboard_settings_change() {
+        let path = test_database_path("apply_remote_events_leaderboard_settings");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_leaderboard".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "configuration.changed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-18T16:00:00.000Z".to_string(),
+            payload_json: json!({
+                "scope": "leaderboard",
+                "previous": { "tieBreakers": ["points", "wins", "winRate", "played", "name"] },
+                "next": { "tieBreakers": ["wins", "points", "name"] },
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a leaderboard settings change should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let settings = get_project_leaderboard_settings(&path, "project_poolaupot")
+            .expect("leaderboard settings should read");
+        // validate_leaderboard_settings appends any missing canonical
+        // tie-breakers after the caller's chosen order, same as the local
+        // command applies.
+        assert_eq!(
+            settings.tie_breakers,
+            vec!["wins", "points", "name", "winRate", "played"]
+        );
+
+        // The merge must not clobber the sibling gameNameNormalization key.
+        let normalization = get_project_normalization_settings(&path, "project_poolaupot")
+            .expect("normalization settings should still read");
+        assert_eq!(normalization.unicode, "NFKC");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_does_not_project_a_normalization_settings_change() {
+        let path = test_database_path("apply_remote_events_normalization_not_projected");
+
+        // gameNameNormalization changes are deliberately recorded-only:
+        // applying them correctly requires renormalizing every local
+        // participant, which isn't built yet.
+        seed_sample_project(&path).expect("sample seed should pass");
+        let health_before = database_health(&path).expect("health should pass");
+        let event = RemoteEvent {
+            id: "event_remote_normalization".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "configuration.changed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-18T16:01:00.000Z".to_string(),
+            payload_json: json!({
+                "scope": "gameNameNormalization",
+                "previous": { "caseSensitive": false, "trimWhitespace": true, "unicode": "NFKC", "ignoredSeparators": [] },
+                "next": { "caseSensitive": true, "trimWhitespace": true, "unicode": "NFC", "ignoredSeparators": [] },
+                "renormalizedParticipantCount": 8
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying an unrecognized-scope configuration change should not error");
+        assert_eq!(summary.applied_count, 0);
+        assert_eq!(summary.recorded_count, 1);
+
+        let normalization = get_project_normalization_settings(&path, "project_poolaupot")
+            .expect("normalization settings should read");
+        assert_eq!(normalization.unicode, "NFKC");
+        let health_after = database_health(&path).expect("health should pass");
+        assert_eq!(
+            health_after.participant_count,
+            health_before.participant_count
+        );
 
         cleanup_database_files(&path);
     }

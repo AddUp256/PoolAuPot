@@ -488,22 +488,42 @@ erroring — a real, documented gap (the event won't be retried once the
 cursor advances past it), not a silently "handled" one. 2 new tests cover
 the happy path (including idempotent re-apply) and this skip case.
 
+**Read-model coverage extended to leaderboard settings** (`configuration.changed`
+with `scope: "leaderboard"`, eight projected event types total now).
+`configuration.changed` covers two different settings sharing one event
+type, disambiguated by its `scope` field — `apply_configuration_changed`
+dispatches on that field, and only `"leaderboard"` is projected.
+`"gameNameNormalization"` is deliberately left recorded-only: applying it
+correctly means recomputing `normalized_game_name` for every local
+participant under the new rules (the local command does exactly this,
+via a two-pass reindex — see `update_project_normalization_settings`),
+not just writing the settings, and a renormalization pass over *remote*
+participant data isn't built yet. `apply_leaderboard_settings_changed`
+reuses the exact same `validate_leaderboard_settings` the local command
+calls, so a remote change is normalized identically (e.g. missing
+canonical tie-breakers get appended in the same order) rather than
+trusting the payload's `next` value as already-valid. 2 new tests: the
+leaderboard projection (including that it doesn't clobber the sibling
+`gameNameNormalization` key in the same `configuration_json` blob), and
+that a `gameNameNormalization`-scoped event is recorded but not applied.
+
 **Not built yet — this is still a large remaining item:**
 - Projectors for the remaining event types (draw completion, queue
-  joins/leaves, automation/leaderboard settings, CSV import, asset
-  links, ...) — the dispatch point (`apply_event_projection` in
-  `storage.rs`) is ready, but each needs its own projector written and
-  tested the same way. Queue joins/leaves in particular are more
-  involved than the projectors built so far: they touch two additional
-  tables (`participation_queues`, `queue_entries`), the origin's queue
-  entry id isn't in the event payload (a stable id would need to be
-  synthesized, e.g. from the event id, for idempotent replay), and
-  `participation.left` has no way to find its matching entry without
-  also replaying `participation.joined` first — not attempted yet since
-  it needs its own design pass, not a copy of the participant pattern.
-  Asset links in particular should probably never be projected at all:
-  their payload is a local absolute filesystem path, meaningful only on
-  the installation that set it.
+  joins/leaves, `gameNameNormalization` config changes, automation
+  rules, CSV import, asset links, ...) — the dispatch point
+  (`apply_event_projection` in `storage.rs`) is ready, but each needs
+  its own projector written and tested the same way. Queue joins/leaves
+  in particular are more involved than the projectors built so far:
+  they touch two additional tables (`participation_queues`,
+  `queue_entries`), the origin's queue entry id isn't in the event
+  payload (a stable id would need to be synthesized, e.g. from the
+  event id, for idempotent replay), and `participation.left` has no way
+  to find its matching entry without also replaying
+  `participation.joined` first — not attempted yet since it needs its
+  own design pass, not a copy of the participant pattern. Asset links in
+  particular should probably never be projected at all: their payload
+  is a local absolute filesystem path, meaningful only on the
+  installation that set it.
 - Manual/automatic/real-time sync *modes* as distinct client behaviors
   (the server itself is mode-agnostic — it just relays a push or answers a
   pull whenever asked). Only a manual "push now" button exists.
