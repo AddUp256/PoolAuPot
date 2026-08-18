@@ -457,12 +457,53 @@ tests cover each new projector, including the archive-not-delete case
 above (seeded `participant_dragonygo` has local matches, so a remote
 delete for it archives rather than removing the row).
 
+**Read-model coverage extended to platform identity linking**
+(`identity.linked`, seven projected event types total now). This one
+surfaced — and fixed — a real ordering bug rather than just adding a
+projector: `platform_identities.participant_id` foreign-keys to
+`participants`, and `identity.linked` always foreign-keys to a
+participant created by a `participant.registered` event written in the
+*same local transaction* moments earlier. Both events can share not just
+the same `occurred_at` but the same millisecond `created_at` (SQLite's
+`strftime('%f')` is only millisecond-precision), so
+`query_domain_events`'s old `ORDER BY occurred_at ASC, created_at ASC` had
+no reliable tiebreaker — on a tie, SQLite is free to return either row
+first, which could push `identity.linked` to a remote installation
+*before* the `participant.registered` it depends on, and the projector's
+`INSERT` would hit a foreign-key violation and abort the whole pull
+batch. Fixed by adding `rowid ASC` as a final tiebreaker (`rowid` is
+SQLite's true, gap-free insertion order) — the same class of bug already
+found and fixed once on the sync-server side
+(`cursor_pagination_returns_events_from_the_same_batch_after_the_cursor`).
+A new regression test (`unsynced_domain_events_preserves_insertion_order_when_timestamps_tie`)
+inserts two events with identical `occurred_at` *and* `created_at` and
+asserts they still come back in insertion order.
+
+`apply_identity_linked` additionally defends against a case the ordering
+fix doesn't fully close: `events_since`'s 500-event page limit could
+still split a `participant.registered`/`identity.linked` pair across two
+separate pull calls. Rather than let a missing participant row abort the
+batch, it checks first and returns "recorded, not applied" instead of
+erroring — a real, documented gap (the event won't be retried once the
+cursor advances past it), not a silently "handled" one. 2 new tests cover
+the happy path (including idempotent re-apply) and this skip case.
+
 **Not built yet — this is still a large remaining item:**
-- Projectors for the remaining event types (draw completion, identity
-  linking, queue joins/leaves, automation/leaderboard settings, CSV
-  import, asset links, ...) — the dispatch point
-  (`apply_event_projection` in `storage.rs`) is ready, but each needs its
-  own projector written and tested the same way.
+- Projectors for the remaining event types (draw completion, queue
+  joins/leaves, automation/leaderboard settings, CSV import, asset
+  links, ...) — the dispatch point (`apply_event_projection` in
+  `storage.rs`) is ready, but each needs its own projector written and
+  tested the same way. Queue joins/leaves in particular are more
+  involved than the projectors built so far: they touch two additional
+  tables (`participation_queues`, `queue_entries`), the origin's queue
+  entry id isn't in the event payload (a stable id would need to be
+  synthesized, e.g. from the event id, for idempotent replay), and
+  `participation.left` has no way to find its matching entry without
+  also replaying `participation.joined` first — not attempted yet since
+  it needs its own design pass, not a copy of the participant pattern.
+  Asset links in particular should probably never be projected at all:
+  their payload is a local absolute filesystem path, meaningful only on
+  the installation that set it.
 - Manual/automatic/real-time sync *modes* as distinct client behaviors
   (the server itself is mode-agnostic — it just relays a push or answers a
   pull whenever asked). Only a manual "push now" button exists.

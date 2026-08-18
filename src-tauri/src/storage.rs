@@ -5909,12 +5909,24 @@ fn query_domain_events(
     connection: &Connection,
     project_id: &str,
 ) -> StorageResult<Vec<DomainEventRecord>> {
+    // `occurred_at`/`created_at` alone can tie: two events written in the
+    // same transaction (e.g. a participant.registered + identity.linked
+    // pair) share one `occurred_at` and can share the same millisecond
+    // `created_at` too, since SQLite's `strftime('%f', 'now')` only has
+    // millisecond resolution. `rowid` breaks the tie with true insertion
+    // order, which matters here: sync push order determines the order a
+    // remote installation applies these events in, and a projector for a
+    // later event type (e.g. identity.linked, which foreign-keys to a
+    // participant row) can fail if it arrives before the event that
+    // creates that row. See sync-server's near-identical
+    // cursor_pagination_returns_events_from_the_same_batch_after_the_cursor
+    // fix for the same class of bug on the server side.
     let mut statement = connection.prepare(
         "
         SELECT id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json, sync_state, created_at
         FROM domain_events
         WHERE project_id = ?1
-        ORDER BY occurred_at ASC, created_at ASC
+        ORDER BY occurred_at ASC, created_at ASC, rowid ASC
         ",
     )?;
     let rows = statement.query_map(params![project_id], |row| {
@@ -6136,8 +6148,8 @@ fn ensure_installation_exists(
 /// error, it just has no read-model effect yet.
 ///
 /// Covers the participant lifecycle (registered/renamed/status changed/
-/// archived/deleted) and match results. Every other event type this app
-/// emits (draw completion, identity linking, queue joins/leaves,
+/// archived/deleted), match results, and platform identity linking. Every
+/// other event type this app emits (draw completion, queue joins/leaves,
 /// automation and leaderboard settings changes, ...) still gets recorded
 /// faithfully in `domain_events` by the caller above, but does not yet
 /// update a read-model table when it arrives from a remote installation.
@@ -6171,6 +6183,7 @@ fn apply_event_projection(
             apply_match_result_recorded(transaction, event)?;
             Ok(true)
         }
+        "identity.linked" => apply_identity_linked(transaction, event),
         _ => Ok(false),
     }
 }
@@ -6350,6 +6363,75 @@ fn apply_match_result_recorded(
     )?;
 
     Ok(())
+}
+
+/// Unlike the other projectors, this one can legitimately have nothing to
+/// do yet: `platform_identities.participant_id` foreign-keys to
+/// `participants`, and while a single local transaction always writes
+/// `participant.registered` before `identity.linked` (see
+/// `query_domain_events`'s rowid tiebreaker, which keeps that order
+/// intact through push), a pull page boundary (`events_since`'s 500-event
+/// limit) could in principle still split the two across two separate
+/// pulls. Rather than let a missing participant row abort the whole
+/// batch, this returns `Ok(false)` (recorded, not applied) and moves on —
+/// a real, documented gap rather than a silently "handled" one, since the
+/// cursor advances past this event regardless and it will not be
+/// retried automatically.
+fn apply_identity_linked(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<bool> {
+    let identity_id = json_string_field(&event.payload_json, "identityId").ok_or_else(|| {
+        StorageError::InvalidExport("identity.linked event is missing identityId".to_string())
+    })?;
+    let participant_id =
+        json_string_field(&event.payload_json, "participantId").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "identity.linked event is missing participantId".to_string(),
+            )
+        })?;
+    let platform = json_string_field(&event.payload_json, "platform").ok_or_else(|| {
+        StorageError::InvalidExport("identity.linked event is missing platform".to_string())
+    })?;
+    let stable_platform_id = json_string_field(&event.payload_json, "stablePlatformId")
+        .ok_or_else(|| {
+            StorageError::InvalidExport(
+                "identity.linked event is missing stablePlatformId".to_string(),
+            )
+        })?;
+    let display_name = json_string_field(&event.payload_json, "displayName").ok_or_else(|| {
+        StorageError::InvalidExport("identity.linked event is missing displayName".to_string())
+    })?;
+
+    let participant_exists = transaction
+        .query_row(
+            "SELECT 1 FROM participants WHERE id = ?1 AND project_id = ?2",
+            params![participant_id, event.project_id],
+            |_row| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    if !participant_exists {
+        return Ok(false);
+    }
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO platform_identities
+          (id, project_id, participant_id, platform, stable_platform_id, display_name, linked_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            identity_id,
+            event.project_id,
+            participant_id,
+            platform,
+            stable_platform_id,
+            display_name,
+            event.occurred_at
+        ],
+    )?;
+
+    Ok(true)
 }
 
 pub fn get_sync_cursor(path: &Path, project_id: &str) -> StorageResult<Option<String>> {
@@ -8216,6 +8298,85 @@ mod tests {
     }
 
     #[test]
+    fn apply_remote_events_projects_an_identity_link_for_an_existing_participant() {
+        let path = test_database_path("apply_remote_events_identity_linked");
+
+        // participant_dragonygo already has one seeded "twitch" identity;
+        // this adds a second, on "youtube".
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_identity".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "identity.linked".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-18T15:30:00.000Z".to_string(),
+            payload_json: json!({
+                "participantId": "participant_dragonygo",
+                "identityId": "identity_remote_yt_dragon",
+                "platform": "youtube",
+                "stablePlatformId": "yt_dragon",
+                "displayName": "DragonYGO"
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying an identity link should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.identity_count, 2);
+
+        // Idempotent: reapplying the same event does not double-link.
+        apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("reapplying the identity link should pass");
+        let participant_again =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant_again.identity_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_records_but_does_not_link_identity_for_an_unknown_participant() {
+        let path = test_database_path("apply_remote_events_identity_unknown_participant");
+
+        // The participant.registered event for this id hasn't been applied
+        // here yet (e.g. split across two pull pages) -- the identity
+        // link must not error the whole batch.
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_identity_orphan".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "identity.linked".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-18T15:31:00.000Z".to_string(),
+            payload_json: json!({
+                "participantId": "participant_not_yet_local",
+                "identityId": "identity_remote_orphan",
+                "platform": "youtube",
+                "stablePlatformId": "yt_orphan",
+                "displayName": "Orphan"
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying an identity link for an unknown participant should not error");
+        assert_eq!(summary.applied_count, 0);
+        assert_eq!(summary.recorded_count, 1);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
     fn apply_remote_events_projects_a_match_result() {
         let path = test_database_path("apply_remote_events_match_result");
 
@@ -8258,6 +8419,48 @@ mod tests {
             match_summary.winner_id,
             Some("participant_mistral".to_string())
         );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn unsynced_domain_events_preserves_insertion_order_when_timestamps_tie() {
+        let path = test_database_path("unsynced_events_tie_break");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let connection = database_connection(&path);
+        // Both events share the exact same occurred_at AND created_at, as
+        // two events written in the same local transaction realistically
+        // can (see the comment on query_domain_events's ORDER BY). Without
+        // a rowid tiebreaker, SQLite is free to return these in either
+        // order.
+        let tied_timestamp = "2026-08-18T15:00:00.000Z";
+        connection
+            .execute(
+                "INSERT INTO domain_events
+                  (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json, created_at)
+                 VALUES ('event_first', 'participant.registered', 'project_poolaupot', 'user_creator', 'install_local', ?1, '{}', ?1)",
+                params![tied_timestamp],
+            )
+            .expect("first tied event should insert");
+        connection
+            .execute(
+                "INSERT INTO domain_events
+                  (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json, created_at)
+                 VALUES ('event_second', 'identity.linked', 'project_poolaupot', 'user_creator', 'install_local', ?1, '{}', ?1)",
+                params![tied_timestamp],
+            )
+            .expect("second tied event should insert");
+
+        let unsynced = unsynced_domain_events(&path, "project_poolaupot")
+            .expect("unsynced events should list");
+        let tied_ids: Vec<&str> = unsynced
+            .iter()
+            .filter(|event| event.id == "event_first" || event.id == "event_second")
+            .map(|event| event.id.as_str())
+            .collect();
+
+        assert_eq!(tied_ids, vec!["event_first", "event_second"]);
 
         cleanup_database_files(&path);
     }
