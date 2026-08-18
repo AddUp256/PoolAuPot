@@ -1452,8 +1452,10 @@ here explicitly rather than left implicit):
 phase — file paths, exact acceptance tests, what's reused vs. newly
 built):**
 
-- [ ] UX-R1 — Feature Manifest (schema, persistence via the existing
-      `configuration.changed`/scope pattern, sync projector).
+- [x] UX-R1 — Feature Manifest (schema, persistence via the existing
+      `configuration.changed`/scope pattern, sync projector) — 2026-08-19,
+      see `docs/ux-corrective-roadmap.md` for full detail. 127
+      `src-tauri` tests passing (123 baseline + 4 new), no regressions.
 - [ ] UX-R2 — Project Hub launch screen.
 - [ ] UX-R3 — Real project-creation wizard (progressive disclosure).
 - [ ] UX-R4 — Feature-Manifest-driven conditional navigation.

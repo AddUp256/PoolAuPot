@@ -191,10 +191,39 @@ Zones fixes : identité projet, état courant, timer, action principale. Zones �
 
 Chaque phase suit le format déjà en usage dans `docs/roadmap.md` : problème → fichiers concernés → plan, avant implémentation ; puis vérification (typecheck/lint/tests/build) et documentation après. Ordre repris de la mission, avec une justification quand il diffère.
 
-### UX-R1 — Feature Manifest (fondation)
-**Fichiers :** `src-tauri/src/storage.rs` (type, validation, get/update, projecteur), `src-tauri/src/lib.rs` (2 commandes), `src/infrastructure/localPersistence.ts` (wrappers TS), tests Rust + Vitest.
+### UX-R1 — Feature Manifest (fondation) — ✅ livré (2026-08-19)
+**Fichiers :** `src-tauri/src/storage.rs` (type, validation, get/update, projecteur), `src-tauri/src/lib.rs` (2 commandes), `src/infrastructure/localPersistence.ts` (wrappers TS), tests Rust.
 **Critère d'acceptation :** un manifeste par défaut est créé pour tout nouveau projet ; lecture/écriture round-trip ; synchronisé entre organisateurs (test d'intégration réel, comme les autres scopes) ; un projet existant sans manifeste ne casse rien (valeur par défaut permissive tant que UX-R15 n'a pas migré).
 **Ne dépend d'aucune autre phase.** Fondation de tout le reste.
+
+**Livré :** `ProjectFeatureManifest` (+ `DrawFeatures`, `RegistrationFeatures`,
+`ExternalAutomationFeatures`) persisté exactement sur le patron
+`configuration.changed`/`scope` déjà utilisé par `leaderboard` et
+`gameNameNormalization` — aucune nouvelle table, aucun nouveau mécanisme
+de persistance. `get_project_feature_manifest`/`update_project_feature_manifest`
+(commandes Tauri), projecteur `apply_feature_manifest_changed` (synchronisé
+entre organisateurs comme tout autre réglage partagé — la détection de
+conflit générique par `scope` couvre déjà `featureManifest` sans code
+supplémentaire). Valeur par défaut **permissive** (tout activé,
+`configuredAt: null`) tant que UX-R4 (navigation conditionnelle) n'existe
+pas encore — un projet sans manifeste explicite continue de tout
+afficher, comme aujourd'hui. `configuredAt` est horodaté automatiquement
+dès qu'un manifeste est écrit sans en fournir un, pour distinguer « jamais
+configuré » de « tout désactivé volontairement ».
+**Testé :** 4 nouveaux tests Rust (défaut permissif, mise à jour auditée
++ horodatage, no-op quand inchangé, projection synchronisée réelle via
+`apply_remote_events`) — 127 tests `src-tauri` passants (123 + 4), aucune
+régression. Pas de test frontend dédié à ce stade : les wrappers TS sont
+de purs passe-plats (comme leurs équivalents `leaderboard`/`normalization`,
+eux-mêmes non testés isolément) et aucun composant ne les consomme encore
+— la couverture frontend viendra naturellement avec UX-R2/R3/R4 quand un
+vrai composant existera à tester, plutôt que d'écrire un test synthétique
+pour une fonction qu'aucune UI n'appelle encore.
+**Pas encore fait (attendu, phases suivantes) :** rien ne lit ce
+manifeste côté UI — c'est exactement l'objet de UX-R4. Aucune UI pour
+l'éditer manuellement — viendra avec l'Administration (UX-R5) et
+l'assistant (UX-R3). Pas de migration pour les projets pré-refonte —
+UX-R15.
 
 ### UX-R2 — Project Hub
 **Fichiers :** `src/App.tsx` (nouveau composant `ProjectHub`, point d'entrée conditionnel), CSS nouveau.

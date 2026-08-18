@@ -726,6 +726,83 @@ pub struct UpdateLeaderboardSettingsSummary {
     pub event_id: Option<String>,
 }
 
+/// Which optional draw systems a project has declared intent to use.
+/// `weighted`/`weighted_structured` are the only two backed by a real
+/// engine (`src/domain/drawEngine.ts`) as of this writing -- the rest
+/// exist here purely so the creation wizard can record intent for a
+/// system not built yet without silently dropping the requirement or
+/// faking a working UI for an engine that doesn't exist. See
+/// `docs/ux-corrective-roadmap.md` §2 for the full reasoning.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawFeatures {
+    pub weighted: bool,
+    pub weighted_structured: bool,
+    pub bracket: bool,
+    pub swiss: bool,
+    pub round_robin: bool,
+    pub double_round_robin: bool,
+    pub single_elimination: bool,
+    pub double_elimination: bool,
+    pub pools: bool,
+    pub seeding: bool,
+    pub teams: bool,
+    pub draft: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistrationFeatures {
+    pub manual: bool,
+    pub csv: bool,
+    pub twitch: bool,
+    pub youtube: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalAutomationFeatures {
+    pub streamer_bot: bool,
+    pub mix_it_up: bool,
+}
+
+/// Persisted per-project record of which optional capabilities are
+/// enabled -- the single source of truth the frontend uses to decide
+/// what to mount (see `docs/ux-corrective-roadmap.md` §3). Disabling a
+/// capability here only ever changes what's rendered; it never touches
+/// the underlying tables or the data already recorded through it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFeatureManifest {
+    pub schema_version: u32,
+    /// `None` until the creation wizard (or a one-time migration prompt
+    /// for pre-existing projects) has actually run -- distinguishes "the
+    /// wizard was never completed" from "everything was deliberately
+    /// turned off."
+    pub configured_at: Option<String>,
+    pub seasons: bool,
+    pub public_leaderboard: bool,
+    pub registration: RegistrationFeatures,
+    pub queue: bool,
+    pub draw: DrawFeatures,
+    pub allow_draw_system_switch: bool,
+    pub secondary_draws: bool,
+    pub chained_draws: bool,
+    pub dice: bool,
+    pub obs: bool,
+    pub chat_automation: bool,
+    pub external_automation: ExternalAutomationFeatures,
+    pub synchronization: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFeatureManifestSummary {
+    pub status: String,
+    pub manifest: ProjectFeatureManifest,
+    pub event_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRuleConfig {
@@ -2023,6 +2100,111 @@ pub fn update_project_leaderboard_settings(
     Ok(UpdateLeaderboardSettingsSummary {
         status: "updated".to_string(),
         settings: next_settings,
+        event_id: Some(event_id),
+    })
+}
+
+pub fn get_project_feature_manifest(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<ProjectFeatureManifest> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    project_feature_manifest(&connection, project_id)
+}
+
+/// Sets `configuredAt` to `now` whenever the incoming manifest doesn't
+/// already carry one -- the creation wizard (UX-R3) is expected to send
+/// its own timestamp, but any other caller (including a manual
+/// Administration edit) marks the project as configured simply by
+/// successfully writing a manifest.
+pub fn update_project_feature_manifest(
+    path: &Path,
+    project_id: &str,
+    manifest: ProjectFeatureManifest,
+) -> StorageResult<UpdateFeatureManifestSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let mut next_manifest = validate_feature_manifest(manifest)?;
+    if next_manifest.configured_at.is_none() {
+        next_manifest.configured_at = Some(now.clone());
+    }
+    let current_manifest = project_feature_manifest(&connection, project_id)?;
+
+    if current_manifest == next_manifest {
+        return Ok(UpdateFeatureManifestSummary {
+            status: "unchanged".to_string(),
+            manifest: next_manifest,
+            event_id: None,
+        });
+    }
+
+    let configuration_json: String = connection.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+    let mut configuration = json_value(&configuration_json)?;
+    if !configuration.is_object() {
+        configuration = json!({});
+    }
+    let configuration_object = configuration.as_object_mut().ok_or_else(|| {
+        StorageError::InvalidInput("project configuration must be an object".to_string())
+    })?;
+    configuration_object.insert(
+        "featureManifest".to_string(),
+        serde_json::to_value(&next_manifest)?,
+    );
+
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET configuration_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![json_string(configuration)?, now, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'configuration.changed', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "scope": "featureManifest",
+                "previous": current_manifest,
+                "next": next_manifest.clone()
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(UpdateFeatureManifestSummary {
+        status: "updated".to_string(),
+        manifest: next_manifest,
         event_id: Some(event_id),
     })
 }
@@ -7298,9 +7480,9 @@ fn apply_participation_left(
 }
 
 /// `configuration.changed` covers more than one setting, disambiguated by
-/// its `scope` field. `leaderboard` is a pure config write, no other
-/// table depends on it. `gameNameNormalization` also reindexes every
-/// local participant's `normalized_game_name` (see
+/// its `scope` field. `leaderboard` and `featureManifest` are pure
+/// config writes, no other table depends on either. `gameNameNormalization`
+/// also reindexes every local participant's `normalized_game_name` (see
 /// `apply_normalization_settings_changed`) -- the settings write alone
 /// would leave existing participants matched under the old rules while
 /// new registrations used the new ones. Any other scope value (present
@@ -7315,6 +7497,10 @@ fn apply_configuration_changed(
             Ok(true)
         }
         Some("gameNameNormalization") => apply_normalization_settings_changed(transaction, event),
+        Some("featureManifest") => {
+            apply_feature_manifest_changed(transaction, event)?;
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -7344,6 +7530,52 @@ fn apply_leaderboard_settings_changed(
         StorageError::InvalidInput("project configuration must be an object".to_string())
     })?;
     configuration_object.insert("leaderboard".to_string(), serde_json::to_value(&settings)?);
+
+    transaction.execute(
+        "UPDATE projects SET configuration_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![
+            json_string(configuration)?,
+            event.occurred_at,
+            event.project_id
+        ],
+    )?;
+
+    Ok(())
+}
+
+/// A shared Feature Manifest is exactly what "Projet partagé" (see
+/// `docs/ux-corrective-roadmap.md` §21) means for what's enabled --
+/// organizers co-running a project should see the same capabilities, so
+/// this projects like `leaderboard`, not like the per-installation-only
+/// settings this file has none of yet.
+fn apply_feature_manifest_changed(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let next = event.payload_json.get("next").cloned().ok_or_else(|| {
+        StorageError::InvalidExport(
+            "configuration.changed(featureManifest) event is missing next".to_string(),
+        )
+    })?;
+    let manifest: ProjectFeatureManifest = serde_json::from_value(next)?;
+    let manifest = validate_feature_manifest(manifest)?;
+
+    let configuration_json: String = transaction.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![event.project_id],
+        |row| row.get(0),
+    )?;
+    let mut configuration = json_value(&configuration_json)?;
+    if !configuration.is_object() {
+        configuration = json!({});
+    }
+    let configuration_object = configuration.as_object_mut().ok_or_else(|| {
+        StorageError::InvalidInput("project configuration must be an object".to_string())
+    })?;
+    configuration_object.insert(
+        "featureManifest".to_string(),
+        serde_json::to_value(&manifest)?,
+    );
 
     transaction.execute(
         "UPDATE projects SET configuration_json = ?1, updated_at = ?2 WHERE id = ?3",
@@ -8014,6 +8246,57 @@ fn default_leaderboard_settings() -> LeaderboardSettings {
     }
 }
 
+/// Deliberately permissive: until the conditional navigation this
+/// manifest is meant to drive (`docs/ux-corrective-roadmap.md` UX-R4) is
+/// actually built, a restrictive default would hide capabilities the UI
+/// doesn't yet know how to hide safely. This is also exactly the
+/// fallback a pre-refonte project (with no manifest row of its own)
+/// reads today -- matching its current de facto behavior of showing
+/// everything, rather than surprising it with a newly-hidden feature. A
+/// project created deliberately through the future wizard gets a
+/// narrower manifest written explicitly; this default only ever applies
+/// before that.
+fn default_feature_manifest() -> ProjectFeatureManifest {
+    ProjectFeatureManifest {
+        schema_version: 1,
+        configured_at: None,
+        seasons: true,
+        public_leaderboard: true,
+        registration: RegistrationFeatures {
+            manual: true,
+            csv: true,
+            twitch: true,
+            youtube: true,
+        },
+        queue: true,
+        draw: DrawFeatures {
+            weighted: true,
+            weighted_structured: true,
+            bracket: true,
+            swiss: true,
+            round_robin: true,
+            double_round_robin: true,
+            single_elimination: true,
+            double_elimination: true,
+            pools: true,
+            seeding: true,
+            teams: true,
+            draft: true,
+        },
+        allow_draw_system_switch: true,
+        secondary_draws: true,
+        chained_draws: true,
+        dice: true,
+        obs: true,
+        chat_automation: true,
+        external_automation: ExternalAutomationFeatures {
+            streamer_bot: true,
+            mix_it_up: true,
+        },
+        synchronization: true,
+    }
+}
+
 fn project_normalization_settings(
     connection: &Connection,
     project_id: &str,
@@ -8040,6 +8323,19 @@ fn project_leaderboard_settings(
     leaderboard_settings_from_configuration(&configuration)
 }
 
+fn project_feature_manifest(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<ProjectFeatureManifest> {
+    let configuration_json: String = connection.query_row(
+        "SELECT configuration_json FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| row.get(0),
+    )?;
+    let configuration = json_value(&configuration_json)?;
+    feature_manifest_from_configuration(&configuration)
+}
+
 fn normalization_settings_from_configuration(
     configuration: &serde_json::Value,
 ) -> StorageResult<GameNameNormalizationSettings> {
@@ -8060,6 +8356,33 @@ fn leaderboard_settings_from_configuration(
 
     let settings: LeaderboardSettings = serde_json::from_value(value.clone())?;
     validate_leaderboard_settings(settings)
+}
+
+fn feature_manifest_from_configuration(
+    configuration: &serde_json::Value,
+) -> StorageResult<ProjectFeatureManifest> {
+    let Some(value) = configuration.get("featureManifest") else {
+        return Ok(default_feature_manifest());
+    };
+
+    let manifest: ProjectFeatureManifest = serde_json::from_value(value.clone())?;
+    validate_feature_manifest(manifest)
+}
+
+/// Unlike `validate_leaderboard_settings`/`validate_game_name_normalization_settings`,
+/// there's little to reject here -- every field is a plain bool (or a
+/// struct of bools), which has no invalid state. This exists mainly to
+/// pin `schema_version` and keep the same shape as every other
+/// `configuration.changed` scope in this file, so a future field that
+/// does need validation (or a schema migration) has an established place
+/// to add it.
+fn validate_feature_manifest(
+    manifest: ProjectFeatureManifest,
+) -> StorageResult<ProjectFeatureManifest> {
+    Ok(ProjectFeatureManifest {
+        schema_version: 1,
+        ..manifest
+    })
 }
 
 fn validate_game_name_normalization_settings(
@@ -9321,6 +9644,96 @@ mod tests {
         cleanup_database_files(&path);
     }
 
+    fn permissive_feature_manifest_with_configured_at(
+        configured_at: Option<&str>,
+    ) -> ProjectFeatureManifest {
+        ProjectFeatureManifest {
+            configured_at: configured_at.map(str::to_string),
+            ..default_feature_manifest()
+        }
+    }
+
+    #[test]
+    fn project_feature_manifest_defaults_to_permissive_and_unconfigured() {
+        let path = test_database_path("feature_manifest_default");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let manifest = get_project_feature_manifest(&path, "project_poolaupot")
+            .expect("feature manifest should load");
+
+        // Permissive by design until UX-R4's conditional navigation
+        // actually reads this -- see default_feature_manifest's doc
+        // comment. `configuredAt` stays None: the wizard never ran.
+        assert_eq!(manifest.schema_version, 1);
+        assert!(manifest.configured_at.is_none());
+        assert!(manifest.seasons);
+        assert!(manifest.dice);
+        assert!(manifest.obs);
+        assert!(manifest.draw.weighted);
+        assert!(manifest.draw.bracket);
+        assert!(manifest.registration.twitch);
+        assert!(manifest.external_automation.streamer_bot);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_feature_manifest_update_is_audited_and_stamps_configured_at() {
+        let path = test_database_path("feature_manifest_update");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let mut next = permissive_feature_manifest_with_configured_at(None);
+        next.dice = false;
+        next.draw.bracket = false;
+        next.draw.swiss = false;
+
+        let updated = update_project_feature_manifest(&path, "project_poolaupot", next)
+            .expect("feature manifest should update");
+        let loaded = get_project_feature_manifest(&path, "project_poolaupot")
+            .expect("feature manifest should reload");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(updated.status, "updated");
+        assert!(!loaded.dice);
+        assert!(!loaded.draw.bracket);
+        assert!(!loaded.draw.swiss);
+        // The wizard didn't set configuredAt explicitly, so the write
+        // stamps it -- proves a project is never left ambiguous about
+        // whether it was actually configured.
+        assert!(loaded.configured_at.is_some());
+        assert!(updated.event_id.is_some());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_feature_manifest_update_is_a_no_op_when_unchanged() {
+        let path = test_database_path("feature_manifest_update_unchanged");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let first = update_project_feature_manifest(
+            &path,
+            "project_poolaupot",
+            permissive_feature_manifest_with_configured_at(Some("2026-08-19T10:00:00.000Z")),
+        )
+        .expect("first feature manifest update should pass");
+        assert_eq!(first.status, "updated");
+
+        // Resubmitting the exact manifest just returned (configuredAt
+        // included) should be recognized as unchanged, not re-audited.
+        let second =
+            update_project_feature_manifest(&path, "project_poolaupot", first.manifest.clone())
+                .expect("second feature manifest update should pass");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(second.status, "unchanged");
+        assert!(second.event_id.is_none());
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
     #[test]
     fn project_leaderboard_settings_reject_unknown_tie_breakers() {
         let path = test_database_path("leaderboard_settings_reject_unknown");
@@ -10159,6 +10572,66 @@ mod tests {
         let normalization = get_project_normalization_settings(&path, "project_poolaupot")
             .expect("normalization settings should still read");
         assert_eq!(normalization.unicode, "NFKC");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_projects_a_feature_manifest_change() {
+        let path = test_database_path("apply_remote_events_feature_manifest");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let event = RemoteEvent {
+            id: "event_remote_feature_manifest".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "configuration.changed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-19T16:00:00.000Z".to_string(),
+            payload_json: json!({
+                "scope": "featureManifest",
+                "previous": default_feature_manifest(),
+                "next": {
+                    "schemaVersion": 1,
+                    "configuredAt": "2026-08-19T15:59:00.000Z",
+                    "seasons": true,
+                    "publicLeaderboard": true,
+                    "registration": { "manual": true, "csv": true, "twitch": true, "youtube": true },
+                    "queue": true,
+                    "draw": {
+                        "weighted": true, "weightedStructured": true, "bracket": false,
+                        "swiss": false, "roundRobin": false, "doubleRoundRobin": false,
+                        "singleElimination": false, "doubleElimination": false, "pools": false,
+                        "seeding": false, "teams": false, "draft": false
+                    },
+                    "allowDrawSystemSwitch": false,
+                    "secondaryDraws": true,
+                    "chainedDraws": false,
+                    "dice": false,
+                    "obs": false,
+                    "chatAutomation": true,
+                    "externalAutomation": { "streamerBot": false, "mixItUp": false },
+                    "synchronization": true
+                }
+            }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying a feature manifest change should pass");
+        assert_eq!(summary.applied_count, 1);
+
+        let manifest = get_project_feature_manifest(&path, "project_poolaupot")
+            .expect("feature manifest should read");
+        assert!(!manifest.dice);
+        assert!(!manifest.obs);
+        assert!(!manifest.draw.bracket);
+        assert!(manifest.draw.weighted);
+
+        // The merge must not clobber sibling scopes.
+        let leaderboard = get_project_leaderboard_settings(&path, "project_poolaupot")
+            .expect("leaderboard settings should still read");
+        assert!(!leaderboard.tie_breakers.is_empty());
 
         cleanup_database_files(&path);
     }

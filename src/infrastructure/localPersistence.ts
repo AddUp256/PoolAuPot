@@ -169,6 +169,62 @@ export interface UpdateLeaderboardSettingsSummary {
   eventId: string | null;
 }
 
+export interface DrawFeatures {
+  weighted: boolean;
+  weightedStructured: boolean;
+  // The rest have no backing engine yet (see docs/ux-corrective-roadmap.md
+  // §2) -- "true" here only records intent from the creation wizard, it
+  // never activates any UI on its own.
+  bracket: boolean;
+  swiss: boolean;
+  roundRobin: boolean;
+  doubleRoundRobin: boolean;
+  singleElimination: boolean;
+  doubleElimination: boolean;
+  pools: boolean;
+  seeding: boolean;
+  teams: boolean;
+  draft: boolean;
+}
+
+export interface RegistrationFeatures {
+  manual: boolean;
+  csv: boolean;
+  twitch: boolean;
+  youtube: boolean;
+}
+
+export interface ExternalAutomationFeatures {
+  streamerBot: boolean;
+  mixItUp: boolean;
+}
+
+/** Persisted per-project record of which optional capabilities are enabled -- the source of truth conditional navigation (UX-R4) reads from. */
+export interface ProjectFeatureManifest {
+  schemaVersion: number;
+  /** Null until the creation wizard (or the one-time migration prompt for pre-existing projects) has actually run. */
+  configuredAt: string | null;
+  seasons: boolean;
+  publicLeaderboard: boolean;
+  registration: RegistrationFeatures;
+  queue: boolean;
+  draw: DrawFeatures;
+  allowDrawSystemSwitch: boolean;
+  secondaryDraws: boolean;
+  chainedDraws: boolean;
+  dice: boolean;
+  obs: boolean;
+  chatAutomation: boolean;
+  externalAutomation: ExternalAutomationFeatures;
+  synchronization: boolean;
+}
+
+export interface UpdateFeatureManifestSummary {
+  status: "updated" | "unchanged";
+  manifest: ProjectFeatureManifest;
+  eventId: string | null;
+}
+
 export interface ProjectAutomationRulesSummary {
   projectId: string;
   ruleCount: number;
@@ -641,6 +697,30 @@ export async function updateProjectLeaderboardSettings(
   return invoke<UpdateLeaderboardSettingsSummary>("update_project_leaderboard_settings", {
     projectId,
     settings
+  });
+}
+
+export async function getProjectFeatureManifest(
+  projectId: string
+): Promise<ProjectFeatureManifest | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ProjectFeatureManifest>("get_project_feature_manifest", { projectId });
+}
+
+export async function updateProjectFeatureManifest(
+  projectId: string,
+  manifest: ProjectFeatureManifest
+): Promise<UpdateFeatureManifestSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<UpdateFeatureManifestSummary>("update_project_feature_manifest", {
+    projectId,
+    manifest
   });
 }
 

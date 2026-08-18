@@ -209,6 +209,29 @@ fn update_project_leaderboard_settings(
         .map_err(|error| error.to_string())
 }
 
+/// Reads the project's `ProjectFeatureManifest` (see `docs/ux-corrective-roadmap.md`
+/// §3), the persisted record of which optional capabilities are enabled --
+/// what drives conditional navigation once UX-R4 wires it in.
+#[tauri::command]
+fn get_project_feature_manifest(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::ProjectFeatureManifest, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::get_project_feature_manifest(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn update_project_feature_manifest(
+    app: tauri::AppHandle,
+    project_id: String,
+    manifest: storage::ProjectFeatureManifest,
+) -> Result<storage::UpdateFeatureManifestSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::update_project_feature_manifest(&path, &project_id, manifest)
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn get_project_automation_rules(
     app: tauri::AppHandle,
@@ -910,6 +933,8 @@ pub fn run() {
             update_project_normalization_settings,
             get_project_leaderboard_settings,
             update_project_leaderboard_settings,
+            get_project_feature_manifest,
+            update_project_feature_manifest,
             get_project_automation_rules,
             update_project_automation_rules,
             create_manual_participant,
