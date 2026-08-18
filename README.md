@@ -53,8 +53,10 @@ cargo test --manifest-path sync-server/Cargo.toml
 [`sync-server/`](sync-server/) is a standalone, self-hosted relay for
 Phase 7 multi-organizer sync (see [docs/roadmap.md](docs/roadmap.md) Stage
 C) — a single Docker container the organizer runs themselves, not a
-service this project hosts. The desktop app can join a server and push its
-local event log to it (one-way); nothing pulls events back down yet.
+service this project hosts. The desktop app can join a server, push its
+local event log to it, and pull events back down and apply them locally
+(currently only `participant.registered` is projected onto the UI; other
+event types are recorded for audit completeness only).
 
 ## Project Principles
 

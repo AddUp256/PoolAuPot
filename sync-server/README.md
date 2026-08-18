@@ -17,9 +17,11 @@ payloads — it stores and forwards opaque JSON, exactly like the local
 SQLite journal already does.
 
 The Tauri app now has a real client (`../src-tauri/src/sync.rs`) that can
-join a server via invitation code and push local events — one-way, local
-to server only. Nothing pulls events back down or applies them to local
-state yet. See `../docs/roadmap.md` Stage C for what's next.
+join a server via invitation code, push local events, and pull events back
+down. Applying pulled events locally only has a read-model projector for
+`participant.registered` today — other event types are recorded for audit
+completeness but not yet reflected elsewhere in the app. See
+`../docs/roadmap.md` Stage C for what's next.
 
 ## Running it
 

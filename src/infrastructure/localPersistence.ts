@@ -405,6 +405,12 @@ export interface PushLocalEventsSummary {
   acceptedCount: number;
 }
 
+export interface PullRemoteEventsSummary {
+  receivedCount: number;
+  appliedCount: number;
+  recordedCount: number;
+}
+
 const webPreviewHealth: PersistenceHealth = {
   available: false,
   mode: "web-preview",
@@ -951,6 +957,21 @@ export async function pushLocalEvents(projectId: string): Promise<PushLocalEvent
   }
 
   return invoke<PushLocalEventsSummary>("push_local_events", { projectId });
+}
+
+/**
+ * Pulls every event newer than this installation's saved cursor from the
+ * configured sync server and applies it locally. Only `participant.registered`
+ * has a read-model projector today (see `apply_remote_events` in
+ * `src-tauri/src/storage.rs`) — other event types are still recorded for
+ * audit completeness but won't yet be reflected elsewhere in the UI.
+ */
+export async function pullRemoteEvents(projectId: string): Promise<PullRemoteEventsSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<PullRemoteEventsSummary>("pull_remote_events", { projectId });
 }
 
 /**

@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use unicode_normalization::UnicodeNormalization;
 
 const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
-const LATEST_SCHEMA_VERSION: i64 = 6;
+const LATEST_SCHEMA_VERSION: i64 = 7;
 
 struct Migration {
     version: i64,
@@ -263,6 +263,18 @@ CREATE TABLE IF NOT EXISTS asset_links (
   file_path TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (project_id, slot_id),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+"#,
+    },
+    Migration {
+        version: 7,
+        name: "sync_cursors",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS sync_cursors (
+  project_id TEXT PRIMARY KEY,
+  last_pulled_event_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 "#,
@@ -5953,6 +5965,210 @@ pub fn mark_domain_events_synced(
     Ok(updated)
 }
 
+/// An event as received from a sync server (see `sync-server/` and
+/// `src-tauri/src/sync.rs`) — the same shape the server stores and forwards,
+/// before it's been decided whether this installation has a projector for
+/// its `event_type`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteEvent {
+    pub id: String,
+    pub project_id: String,
+    pub event_type: String,
+    pub season_id: Option<String>,
+    pub actor_id: String,
+    pub installation_id: String,
+    pub occurred_at: String,
+    pub payload_json: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyRemoteEventsSummary {
+    pub received_count: usize,
+    pub applied_count: usize,
+    pub recorded_count: usize,
+}
+
+/// Applies a batch of remote events (already pulled from a sync server, in
+/// server order) to this installation: for event types with a known
+/// projector, updates the corresponding read-model tables; for every event
+/// regardless of whether it has a projector, records it in `domain_events`
+/// (`sync_state = 'synced'`, since it's already on the server) so the local
+/// audit trail stays complete even for event types this installation
+/// doesn't know how to project yet. Advances the per-project sync cursor to
+/// the last event in the batch.
+///
+/// Both the read-model writes and the `domain_events` insert are
+/// idempotent (`INSERT OR IGNORE` keyed by the event's own ids), so
+/// reapplying an already-seen batch — including a batch made up entirely of
+/// this installation's own previously-pushed events — is always safe.
+pub fn apply_remote_events(
+    path: &Path,
+    project_id: &str,
+    events: &[RemoteEvent],
+) -> StorageResult<ApplyRemoteEventsSummary> {
+    let mut connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let transaction = connection.transaction()?;
+    let now = current_timestamp(&transaction)?;
+    let mut applied_count = 0;
+    let mut recorded_count = 0;
+    let mut last_event_id: Option<&str> = None;
+
+    for event in events {
+        if event.project_id != project_id {
+            continue;
+        }
+
+        // A remote event's installation_id is, by definition, likely one
+        // this database has never seen before — it belongs to another
+        // organizer's machine. domain_events has a FOREIGN KEY on
+        // installations(id), so it must exist locally before the insert
+        // below, same as upsert_local_installation does for this
+        // installation's own id elsewhere in this file.
+        ensure_installation_exists(&transaction, &event.installation_id, &now)?;
+
+        if apply_event_projection(&transaction, event)? {
+            applied_count += 1;
+        }
+
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO domain_events
+              (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json, sync_state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'synced')",
+            params![
+                event.id,
+                event.event_type,
+                event.project_id,
+                event.season_id,
+                event.actor_id,
+                event.installation_id,
+                event.occurred_at,
+                event.payload_json.to_string()
+            ],
+        )?;
+        if inserted > 0 {
+            recorded_count += 1;
+        }
+
+        last_event_id = Some(&event.id);
+    }
+
+    if let Some(cursor) = last_event_id {
+        transaction.execute(
+            "INSERT INTO sync_cursors (project_id, last_pulled_event_id, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET
+               last_pulled_event_id = excluded.last_pulled_event_id,
+               updated_at = excluded.updated_at",
+            params![project_id, cursor, now],
+        )?;
+    }
+
+    transaction.commit()?;
+
+    Ok(ApplyRemoteEventsSummary {
+        received_count: events.len(),
+        applied_count,
+        recorded_count,
+    })
+}
+
+fn ensure_installation_exists(
+    transaction: &rusqlite::Transaction<'_>,
+    installation_id: &str,
+    now: &str,
+) -> StorageResult<()> {
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?1, ?2, ?2)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, now],
+    )?;
+    Ok(())
+}
+
+/// Read-model projectors, one per known `event_type`. Returns whether a
+/// projector ran (used for the "applied" vs. "recorded only" counts in
+/// `ApplyRemoteEventsSummary`) — an unrecognized event type is not an
+/// error, it just has no read-model effect yet.
+///
+/// **Only `participant.registered` is projected today.** Every other event
+/// type this app emits (draw completion, match results, identity linking,
+/// queue joins/leaves, participant status/rename/delete, automation and
+/// leaderboard settings changes, ...) still gets recorded faithfully in
+/// `domain_events` by the caller above, but does not yet update the
+/// corresponding read-model table when it arrives from a remote installation.
+/// Extending coverage means adding one arm here per event type plus its own
+/// projector function, following the same pattern as
+/// `apply_participant_registered` below.
+fn apply_event_projection(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<bool> {
+    match event.event_type.as_str() {
+        "participant.registered" => {
+            apply_participant_registered(transaction, event)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn apply_participant_registered(
+    transaction: &rusqlite::Transaction<'_>,
+    event: &RemoteEvent,
+) -> StorageResult<()> {
+    let participant_id =
+        json_string_field(&event.payload_json, "participantId").ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participant.registered event is missing participantId".to_string(),
+            )
+        })?;
+    let display_name = json_string_field(&event.payload_json, "displayName").ok_or_else(|| {
+        StorageError::InvalidExport(
+            "participant.registered event is missing displayName".to_string(),
+        )
+    })?;
+    let normalized_game_name = json_string_field(&event.payload_json, "normalizedGameName")
+        .ok_or_else(|| {
+            StorageError::InvalidExport(
+                "participant.registered event is missing normalizedGameName".to_string(),
+            )
+        })?;
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO participants
+          (id, project_id, display_name, normalized_game_name, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?5)",
+        params![
+            participant_id,
+            event.project_id,
+            display_name,
+            normalized_game_name,
+            event.occurred_at
+        ],
+    )?;
+
+    Ok(())
+}
+
+pub fn get_sync_cursor(path: &Path, project_id: &str) -> StorageResult<Option<String>> {
+    let connection = open_initialized_connection(path)?;
+    Ok(connection
+        .query_row(
+            "SELECT last_pulled_event_id FROM sync_cursors WHERE project_id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 fn query_snapshots(
     connection: &Connection,
     project_id: &str,
@@ -7565,6 +7781,136 @@ mod tests {
         assert!(matches.iter().any(|item| item.slot_id == "queue.waiting"));
 
         fs::remove_dir_all(&temp_dir).expect("temp dir cleanup should pass");
+    }
+
+    fn remote_participant_registered_event(
+        id: &str,
+        participant_id: &str,
+        display_name: &str,
+    ) -> RemoteEvent {
+        RemoteEvent {
+            id: id.to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "participant.registered".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-16T22:00:00.000Z".to_string(),
+            payload_json: json!({
+                "participantId": participant_id,
+                "displayName": display_name,
+                "normalizedGameName": display_name.to_lowercase(),
+                "source": "manual"
+            }),
+        }
+    }
+
+    #[test]
+    fn apply_remote_events_projects_participant_registered_and_advances_the_cursor() {
+        let path = test_database_path("apply_remote_events_projects_participant");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        assert_eq!(
+            get_sync_cursor(&path, "project_poolaupot").expect("cursor read should pass"),
+            None
+        );
+
+        let events = vec![
+            remote_participant_registered_event("event_remote_1", "participant_remote_1", "Zephyr"),
+            remote_participant_registered_event("event_remote_2", "participant_remote_2", "Comet"),
+        ];
+        let summary = apply_remote_events(&path, "project_poolaupot", &events)
+            .expect("applying remote events should pass");
+
+        assert_eq!(summary.received_count, 2);
+        assert_eq!(summary.applied_count, 2);
+        assert_eq!(summary.recorded_count, 2);
+
+        let participants = list_project_participants(&path, "project_poolaupot")
+            .expect("participants should list");
+        assert!(participants
+            .iter()
+            .any(|participant| participant.id == "participant_remote_1"
+                && participant.display_name == "Zephyr"));
+        assert!(participants
+            .iter()
+            .any(|participant| participant.id == "participant_remote_2"
+                && participant.display_name == "Comet"));
+
+        assert_eq!(
+            get_sync_cursor(&path, "project_poolaupot").expect("cursor read should pass"),
+            Some("event_remote_2".to_string())
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_is_idempotent_when_reapplying_the_same_batch() {
+        let path = test_database_path("apply_remote_events_idempotent");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let events = vec![remote_participant_registered_event(
+            "event_remote_1",
+            "participant_remote_1",
+            "Zephyr",
+        )];
+
+        apply_remote_events(&path, "project_poolaupot", &events).expect("first apply should pass");
+        let health_after_first = database_health(&path).expect("health should pass");
+
+        let second_summary = apply_remote_events(&path, "project_poolaupot", &events)
+            .expect("reapplying the same batch should pass, not error");
+        let health_after_second = database_health(&path).expect("health should pass");
+
+        // Idempotent: no new participant row, no new domain_events row.
+        assert_eq!(second_summary.recorded_count, 0);
+        assert_eq!(
+            health_after_first.participant_count,
+            health_after_second.participant_count
+        );
+        assert_eq!(
+            health_after_first.event_count,
+            health_after_second.event_count
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn apply_remote_events_records_but_does_not_project_an_unrecognized_event_type() {
+        let path = test_database_path("apply_remote_events_unknown_type");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let health_before = database_health(&path).expect("health should pass");
+
+        let event = RemoteEvent {
+            id: "event_remote_unknown".to_string(),
+            project_id: "project_poolaupot".to_string(),
+            event_type: "draw.completed".to_string(),
+            season_id: None,
+            actor_id: "user_creator".to_string(),
+            installation_id: "install_remote".to_string(),
+            occurred_at: "2026-08-16T22:00:00.000Z".to_string(),
+            payload_json: json!({ "seed": "poolaupot-remote-seed" }),
+        };
+
+        let summary = apply_remote_events(&path, "project_poolaupot", std::slice::from_ref(&event))
+            .expect("applying an event with no projector should still pass");
+        let health_after = database_health(&path).expect("health should pass");
+
+        // Recorded for audit completeness...
+        assert_eq!(summary.recorded_count, 1);
+        assert_eq!(health_after.event_count, health_before.event_count + 1);
+        // ...but not projected: no participant/match table has a projector
+        // for draw.completed yet, so nothing else should change.
+        assert_eq!(summary.applied_count, 0);
+        assert_eq!(
+            health_after.participant_count,
+            health_before.participant_count
+        );
+
+        cleanup_database_files(&path);
     }
 
     #[test]

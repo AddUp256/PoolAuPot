@@ -145,6 +145,7 @@ import {
   readDatabaseHealth,
   recordMatchResult,
   recordOfficialDraw,
+  pullRemoteEvents,
   requestIdentityLink,
   resolveIdentityLinkRequest,
   pushLocalEvents,
@@ -182,6 +183,7 @@ import {
   type ProjectAutomationRulesSummary,
   type ProjectSummary,
   type ObsConnectionSummary,
+  type PullRemoteEventsSummary,
   type PushLocalEventsSummary,
   type ReadOfficialDrawAuditExportSummary,
   type SecretNamespace,
@@ -2844,6 +2846,12 @@ type SyncPushState =
   | { status: "done"; summary: PushLocalEventsSummary }
   | { status: "error"; message: string };
 
+type SyncPullState =
+  | { status: "idle" }
+  | { status: "pulling" }
+  | { status: "done"; summary: PullRemoteEventsSummary }
+  | { status: "error"; message: string };
+
 export function SyncPanel() {
   const [baseUrlDraft, setBaseUrlDraft] = useState("");
   const [inviteCodeDraft, setInviteCodeDraft] = useState("");
@@ -2853,6 +2861,7 @@ export function SyncPanel() {
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [pushState, setPushState] = useState<SyncPushState>({ status: "idle" });
+  const [pullState, setPullState] = useState<SyncPullState>({ status: "idle" });
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -2917,6 +2926,24 @@ export function SyncPanel() {
     }
   }
 
+  async function handlePull() {
+    setPullState({ status: "pulling" });
+
+    try {
+      const summary = await pullRemoteEvents(SYNC_PROJECT_ID);
+      if (summary) {
+        setPullState({ status: "done", summary });
+      } else {
+        setPullState({ status: "error", message: "Indisponible en prévisualisation web." });
+      }
+    } catch (error) {
+      setPullState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
   return (
     <div className="integration-credentials" aria-label="Synchronisation multi-organisateurs">
       <div className="panel-heading">
@@ -2930,9 +2957,10 @@ export function SyncPanel() {
         Optionnel. Connectez ce projet à votre propre serveur de synchronisation auto-hébergé
         (voir <code>sync-server/</code>) pour partager le journal d&apos;événements avec
         d&apos;autres organisateurs. Rien n&apos;est envoyé sans un serveur que vous avez
-        configuré vous-même — aucun service tiers n&apos;est impliqué. Pour l&apos;instant, seul
-        l&apos;envoi (local vers serveur) est disponible ; rien n&apos;est encore récupéré depuis
-        le serveur.
+        configuré vous-même — aucun service tiers n&apos;est impliqué. Seul l&apos;événement
+        « participant enregistré » est répercuté dans l&apos;affichage après récupération pour
+        l&apos;instant ; les autres types d&apos;événements sont bien enregistrés mais pas
+        encore reflétés ailleurs dans l&apos;interface.
       </p>
 
       {!isTauriRuntime() ? (
@@ -2966,6 +2994,25 @@ export function SyncPanel() {
             ) : null}
             {pushState.status === "error" ? (
               <small className="credential-test-error">{pushState.message}</small>
+            ) : null}
+            <button
+              type="button"
+              className="compact-command primary-soft"
+              disabled={pullState.status === "pulling"}
+              onClick={() => void handlePull()}
+            >
+              Récupérer les événements
+            </button>
+            {pullState.status === "pulling" ? <small>Récupération en cours…</small> : null}
+            {pullState.status === "done" ? (
+              <small className="credential-test-success">
+                {pullState.summary.receivedCount} événement(s) reçu(s) ·{" "}
+                {pullState.summary.appliedCount} appliqué(s) ·{" "}
+                {pullState.summary.recordedCount} enregistré(s)
+              </small>
+            ) : null}
+            {pullState.status === "error" ? (
+              <small className="credential-test-error">{pullState.message}</small>
             ) : null}
           </div>
         ) : (

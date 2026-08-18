@@ -391,37 +391,55 @@ its build):**
   running `docker build`, since Docker isn't available in this
   environment; say so plainly rather than claim it.
 
-**Client wired up (one-way push only):** the Tauri app now has a real sync
-client (`src-tauri/src/sync.rs`, `join`/`push_events` over `reqwest`),
-exposed as `join_sync_server` / `push_local_events` and a "Synchronisation
-multi-organisateurs" panel in the Setup Assistant (server URL + invite
-code → join; a button pushes every not-yet-synced local domain event).
-`storage.rs` gained `unsynced_domain_events` / `mark_domain_events_synced`,
-reading and updating the `sync_state` column that already existed for
-exactly this. The server URL and access token are stored via the existing
-OS credential store (`secrets.rs`, a new `sync` namespace).
+**Client wired up (push and pull, with replay for one event type):** the
+Tauri app has a real sync client (`src-tauri/src/sync.rs`,
+`join`/`push_events`/`pull_events` over `reqwest`), exposed as
+`join_sync_server` / `push_local_events` / `pull_remote_events` and a
+"Synchronisation multi-organisateurs" panel in the Setup Assistant (server
+URL + invite code → join; one button pushes every not-yet-synced local
+domain event, another pulls and applies everything newer than this
+installation's saved cursor). `storage.rs` gained
+`unsynced_domain_events` / `mark_domain_events_synced` for push, and for
+pull: a `sync_cursors` table (keyed by project, storing the last applied
+remote event id), `get_sync_cursor`, and `apply_remote_events` — which
+inserts each remote event into local `domain_events` (`sync_state =
+'synced'`, for audit completeness) and, for recognized event types, also
+projects it onto the relevant read-model table via
+`apply_event_projection`. Only `participant.registered` has a projector
+today (`apply_participant_registered`), proving the mechanism end-to-end;
+every other event type is still recorded but not yet reflected elsewhere
+in the UI. Replaying a remote event does **not** re-run the local command
+handler's own validation (which assumes it's the one generating the
+id/timestamp/etc.) — it's a distinct, narrower code path that trusts the
+already-validated remote payload. A remote event's `installation_id` is
+upserted into the local `installations` table before the event row is
+inserted (`ensure_installation_exists`), since it references an
+installation this database has never seen. The server URL and access
+token are stored via the existing OS credential store (`secrets.rs`, the
+`sync` namespace).
 
 Tested three ways, in increasing order of how much of the real system each
 one exercises: (1) `src-tauri/src/sync.rs` unit tests for the wire-format
-mapping and unreachable-server error handling; (2)
+mapping and unreachable-server error handling (push and pull), plus
+`storage.rs` unit tests for the projector, idempotent re-apply, and
+unrecognized-event-type recording; (2)
 `src-tauri/tests/sync_integration.rs` — the sync client (`poolaupot_lib`)
 against the **real** `sync-server` router running in-process
 (`poolaupot-sync-server` added as a path dev-dependency specifically so
 this isn't a hand-maintained mock that could drift from the real protocol),
-covering join, idempotent push, an invalid invite code, and a
-cross-project access token; (3) the join/push/disconnect UI flow through a
-stubbed `window.__TAURI_INTERNALS__` in a browser preview, including the
-error path for a rejected invite code.
+covering join, idempotent push, an invalid invite code, a cross-project
+access token, and — the key end-to-end case — a participant created on one
+installation's local SQLite database appearing on a second, independent
+installation's database after push, join, and pull; (3) the
+join/push/pull/disconnect UI flow through a stubbed
+`window.__TAURI_INTERNALS__` in a browser preview, including the error
+path for a rejected invite code.
 
 **Not built yet — this is still a large remaining item:**
-- **Pull and replay.** Nothing fetches events back down from the server or
-  applies them to local `participants`/`matches`/other read-model tables.
-  This is the hard remaining part: local command handlers currently write
-  to those tables and `domain_events` together in one transaction (e.g.
-  `create_manual_participant`); replaying a *remote* event needs the same
-  effect without re-running the local command handler's own validation
-  (which assumes it's the one generating the id/timestamp/etc.). That's a
-  distinct subsystem, not an extension of `push_events`.
+- Projectors for event types beyond `participant.registered` (match
+  results, participant renames/deletes, etc.) — the dispatch point
+  (`apply_event_projection` in `storage.rs`) is ready, but each event type
+  needs its own projector written and tested the same way.
 - Manual/automatic/real-time sync *modes* as distinct client behaviors
   (the server itself is mode-agnostic — it just relays a push or answers a
   pull whenever asked). Only a manual "push now" button exists.

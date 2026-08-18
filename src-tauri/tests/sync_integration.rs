@@ -32,10 +32,8 @@ async fn spawn_test_sync_server() -> String {
     format!("http://{addr}")
 }
 
-async fn create_project_and_invite(base_url: &str, project_id: &str) -> String {
-    let client = reqwest::Client::new();
-
-    let response = client
+async fn create_project(base_url: &str, project_id: &str) {
+    let response = reqwest::Client::new()
         .post(format!("{base_url}/admin/projects"))
         .bearer_auth(ADMIN_TOKEN)
         .json(&serde_json::json!({ "id": project_id, "name": "Integration test project" }))
@@ -46,13 +44,15 @@ async fn create_project_and_invite(base_url: &str, project_id: &str) -> String {
         response.status().is_success(),
         "project creation should succeed"
     );
+}
 
-    let response = client
+async fn create_invitation(base_url: &str, project_id: &str, label: &str) -> String {
+    let response = reqwest::Client::new()
         .post(format!(
             "{base_url}/admin/projects/{project_id}/invitations"
         ))
         .bearer_auth(ADMIN_TOKEN)
-        .json(&serde_json::json!({ "label": "Integration test" }))
+        .json(&serde_json::json!({ "label": label }))
         .send()
         .await
         .expect("invitation request should complete");
@@ -69,6 +69,11 @@ async fn create_project_and_invite(base_url: &str, project_id: &str) -> String {
         .as_str()
         .expect("invitation response should include a code")
         .to_string()
+}
+
+async fn create_project_and_invite(base_url: &str, project_id: &str) -> String {
+    create_project(base_url, project_id).await;
+    create_invitation(base_url, project_id, "Integration test").await
 }
 
 fn sample_event(id: &str, project_id: &str) -> DomainEventRecord {
@@ -121,6 +126,96 @@ async fn join_fails_with_an_invalid_invitation_code() {
 
     let result = sync::join(&base_url, project_id, "not-a-real-code", "Installation A").await;
     assert!(result.is_err());
+}
+
+fn local_db_path(name: &str) -> std::path::PathBuf {
+    let dir = tempfile::tempdir().expect("temp dir should be creatable");
+    dir.keep().join(format!("{name}.sqlite"))
+}
+
+/// End-to-end proof that push + pull actually move a participant from one
+/// installation's local SQLite database to another's, through the real
+/// sync-server relay — not just that the HTTP calls succeed in isolation.
+#[tokio::test]
+async fn a_participant_created_on_one_installation_appears_on_another_after_push_and_pull() {
+    let base_url = spawn_test_sync_server().await;
+    let project_id = "project_poolaupot";
+    let invite_code = create_project_and_invite(&base_url, project_id).await;
+
+    // Both installations start from the same deterministic sample seed, so
+    // they agree on the project and its baseline participants before either
+    // one syncs anything.
+    let path_a = local_db_path("installation-a");
+    let path_b = local_db_path("installation-b");
+    poolaupot_lib::storage::seed_sample_project(&path_a)
+        .expect("seeding installation A should pass");
+    poolaupot_lib::storage::seed_sample_project(&path_b)
+        .expect("seeding installation B should pass");
+
+    let token_a = sync::join(&base_url, project_id, &invite_code, "Installation A")
+        .await
+        .expect("installation A should be able to join");
+
+    // Only installation A creates this participant.
+    poolaupot_lib::storage::create_manual_participant(&path_a, project_id, "Zephyr")
+        .expect("creating a manual participant on installation A should pass");
+    assert!(
+        !poolaupot_lib::storage::list_project_participants(&path_b, project_id)
+            .expect("installation B participants should list")
+            .iter()
+            .any(|participant| participant.display_name == "Zephyr"),
+        "installation B should not have Zephyr before syncing"
+    );
+
+    // Push everything installation A hasn't synced yet (the seed events plus
+    // Zephyr's registration) to the server.
+    let unsynced = poolaupot_lib::storage::unsynced_domain_events(&path_a, project_id)
+        .expect("reading installation A's unsynced events should pass");
+    assert!(unsynced
+        .iter()
+        .any(|event| event.event_type == "participant.registered"));
+    sync::push_events(&base_url, project_id, &token_a, &unsynced)
+        .await
+        .expect("pushing installation A's events should pass");
+
+    // A second, independent installation joins with its own invitation (the
+    // project already exists) and pulls the full history (no cursor yet).
+    let invite_code_b = create_invitation(&base_url, project_id, "Installation B invite").await;
+    let token_b = sync::join(&base_url, project_id, &invite_code_b, "Installation B")
+        .await
+        .expect("installation B should be able to join");
+
+    let cursor = poolaupot_lib::storage::get_sync_cursor(&path_b, project_id)
+        .expect("reading installation B's cursor should pass");
+    assert_eq!(cursor, None, "installation B has never pulled before");
+
+    let pulled = sync::pull_events(&base_url, project_id, &token_b, cursor.as_deref())
+        .await
+        .expect("pulling into installation B should pass");
+    let summary = poolaupot_lib::storage::apply_remote_events(&path_b, project_id, &pulled)
+        .expect("applying the pulled events to installation B should pass");
+    assert!(
+        summary.applied_count >= 1,
+        "at least Zephyr's registration should have a projector"
+    );
+
+    let participants_on_b = poolaupot_lib::storage::list_project_participants(&path_b, project_id)
+        .expect("installation B participants should list");
+    assert!(
+        participants_on_b
+            .iter()
+            .any(|participant| participant.display_name == "Zephyr"),
+        "installation B should have Zephyr after pulling and applying"
+    );
+
+    // The cursor advanced, so pulling again with it yields nothing new.
+    let new_cursor = poolaupot_lib::storage::get_sync_cursor(&path_b, project_id)
+        .expect("reading installation B's cursor should pass")
+        .expect("installation B should have a cursor after applying events");
+    let pulled_again = sync::pull_events(&base_url, project_id, &token_b, Some(&new_cursor))
+        .await
+        .expect("pulling again with the advanced cursor should pass");
+    assert!(pulled_again.is_empty());
 }
 
 #[tokio::test]

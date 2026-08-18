@@ -1,4 +1,4 @@
-use crate::storage::DomainEventRecord;
+use crate::storage::{DomainEventRecord, RemoteEvent};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -126,6 +126,39 @@ pub async fn push_events(
         .map_err(|error| error.to_string())
 }
 
+/// Pulls events for a project from a sync server, optionally after a given
+/// event id cursor (see `storage::get_sync_cursor` /
+/// `storage::apply_remote_events`, which is where the returned events get
+/// applied to local state). `since: None` fetches the full history.
+pub async fn pull_events(
+    base_url: &str,
+    project_id: &str,
+    access_token: &str,
+    since: Option<&str>,
+) -> SyncResult<Vec<RemoteEvent>> {
+    let mut url =
+        url::Url::parse(&events_url(base_url, project_id)).map_err(|error| error.to_string())?;
+    if let Some(cursor) = since {
+        url.query_pairs_mut().append_pair("since", cursor);
+    }
+
+    let response = client()?
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(describe_error_response(response).await);
+    }
+
+    response
+        .json::<Vec<RemoteEvent>>()
+        .await
+        .map_err(|error| error.to_string())
+}
+
 async fn describe_error_response(response: reqwest::Response) -> String {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
@@ -187,6 +220,12 @@ mod tests {
         // without depending on a real server being reachable in CI.
         let result =
             push_events("http://127.0.0.1:1", "project_poolaupot", "token", &[event]).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn pull_events_fails_cleanly_when_the_server_is_unreachable() {
+        let result = pull_events("http://127.0.0.1:1", "project_poolaupot", "token", None).await;
         assert!(result.is_err());
     }
 }

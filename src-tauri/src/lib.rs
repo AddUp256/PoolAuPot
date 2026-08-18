@@ -529,6 +529,29 @@ async fn push_local_events(
     })
 }
 
+/// Pulls every event newer than this installation's saved cursor from the
+/// configured sync server and applies it locally (see
+/// storage::apply_remote_events — only participant.registered has a
+/// read-model projector today; every other event type is still recorded in
+/// domain_events for audit completeness, just not reflected in the UI yet).
+#[tauri::command]
+async fn pull_remote_events(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<storage::ApplyRemoteEventsSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    let base_url = secrets::read_secret("sync", "baseUrl")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+    let access_token = secrets::read_secret("sync", "accessToken")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+
+    let cursor = storage::get_sync_cursor(&path, &project_id).map_err(|error| error.to_string())?;
+    let events =
+        sync::pull_events(&base_url, &project_id, &access_token, cursor.as_deref()).await?;
+
+    storage::apply_remote_events(&path, &project_id, &events).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn store_integration_secret(namespace: String, key: String, value: String) -> Result<(), String> {
     secrets::store_secret(&namespace, &key, &value)
@@ -608,7 +631,8 @@ pub fn run() {
             check_obs_connection,
             build_oauth_authorization_request,
             join_sync_server,
-            push_local_events
+            push_local_events,
+            pull_remote_events
         ])
         .run(tauri::generate_context!())
         .expect("failed to run PoolAuPot");
