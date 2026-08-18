@@ -278,9 +278,83 @@ fonctionnelle mais rudimentaire (pas de bascule à chaud entre deux
 projets déjà ouverts sans repasser par le Hub) — suffisant pour cet
 incrément, à revisiter si un besoin réel de bascule rapide émerge.
 
-### UX-R3 — Assistant de création
+### UX-R3 — Assistant de création — ✅ livré (2026-08-19)
 **Fichiers :** nouveau composant wizard, écrit le Feature Manifest (UX-R1) à la fin.
 **Critère d'acceptation :** progressive disclosure vérifiable par test (sélectionner "aucune inscription chat" masque les questions OAuth/commandes) ; le préréglage "Championnat ouvert Yu-Gi-Oh!" produit un manifeste correspondant exactement au §15 de la mission ; les systèmes de tirage non implémentés sont visibles mais étiquetés, jamais présentés comme actifs (§2 de ce document).
+
+**Livré :** `ProjectCreationWizard` (`src/App.tsx`), un vrai assistant à
+étapes avec divulgation progressive réelle — `wizardVisibleSteps(answers)`
+recalcule la liste des étapes à chaque changement de réponse, retirant
+structurellement l'étape "Commandes chat" tant qu'aucune inscription
+Twitch/YouTube n'est cochée (pas de simple `disabled`). Étapes : Usage
+(3 préréglages : Championnat ouvert, Tournoi fermé, Configuration
+personnalisée — préréglages comme valeurs initiales, jamais bloquants),
+Nom du projet (identité + première saison, bloque "Suivant" tant que le
+nom est vide), Inscriptions (manuel/CSV/Twitch/YouTube), Commandes chat
+(informatif — voir écart assumé ci-dessous), Normalisation des pseudos
+(questions en langage humain d'abord — "DragonYGo et  DragonYGo
+doivent-ils être considérés comme le même pseudo ?" — options avancées
+NFC/NFKC/NFD/NFKD repliées derrière un disclosure), Systèmes de tirage
+(12 systèmes nommés, seuls "Tirage pondéré" et sa variante structurée
+sans étiquette — les 10 autres portent "· Bientôt disponible" et ne
+s'activent pas), Fonctionnalités additionnelles (tirages secondaires,
+chaînage, dés, OBS, automatisation chat, Streamer.bot, Mix It Up, sync,
+classement public, saisons multiples, file d'attente), Résumé.
+
+**Nouvelle primitive backend nécessaire :** `create_project`
+(`src-tauri/src/storage.rs` + commande Tauri dans `lib.rs`) — aucune
+fonction existante ne permettait de créer un projet vierge nommé ; ajoutée
+en réutilisant exactement le patron déjà établi par
+`import_project_template_from_directory` (mêmes générations d'UUID, même
+enregistrement d'événement `project.created`, même transaction). À la
+création : `createProject` → `updateProjectFeatureManifest` (avec les
+réponses du wizard traduites en `DrawFeatures`/`RegistrationFeatures`/
+`ExternalAutomationFeatures`) → `updateProjectNormalizationSettings` →
+ouverture directe du projet créé (plus de retour au Hub intermédiaire).
+
+**Écarts honnêtes assumés (documentés, pas dissimulés) :** l'étape
+"Commandes chat" est purement informative — confirme la convention fixe
+`!inscription [PseudoInGame]` / `!join` / `!leave` — car aucune primitive
+de persistance ne permet aujourd'hui d'éditer ces commandes (elles ne
+sont écrites en dur que dans les données de démonstration). Les 10
+systèmes de tirage non implémentés s'enregistrent comme intention
+(`DrawFeatures`) mais n'activent aucune UI, conformément à la décision
+de §2 de ce document.
+
+**Deux bugs réels trouvés et corrigés par les tests (pas des artefacts de
+test) :** (1) jsdom ne fournit pas `Element.scrollIntoView` — un vrai
+gap d'API que le retour-au-Hub aurait fait planter dans certains
+environnements ; corrigé en gardant l'appel derrière
+`typeof element?.scrollIntoView === "function"`. (2)
+`getByLabelText` de Testing Library matche tout élément portant un
+`aria-label` littéral, pas seulement les champs de formulaire — la
+`<section aria-label="Nom du projet">` de l'étape entrait en collision
+avec le vrai champ `<input>` du même nom ; corrigé en préfixant les
+noms de région avec `"Étape : "`, ce qui est aussi une amélioration
+réelle pour les lecteurs d'écran (désambiguïse région vs champ).
+
+**Vérifié en navigateur réel (pas seulement en tests) :** parcours
+complet Hub → assistant → Usage (préréglage "Championnat ouvert") → Nom
+du projet → Inscriptions (Twitch coché) → Commandes chat (texte exact
+confirmé) → Normalisation (options avancées dépliées, NFC/NFKC/NFD/NFKD
+visibles) → Systèmes de tirage (10 "Bientôt disponible" confirmés à
+l'écran) → Fonctionnalités additionnelles → Résumé (récapitulatif exact
+des choix) → clic "Créer le projet" → message honnête "Indisponible en
+prévisualisation web." (attendu : `isTauriRuntime()` est faux hors
+application Tauri) sans aucune erreur console.
+
+**Tests :** 130 tests Rust (123 lib + 7 intégration), clippy et fmt
+propres. 101 tests frontend sur 19 fichiers, dont un nouveau fichier
+`App.projectCreationWizard.test.tsx` (7 tests : masquage de l'étape
+chat, révélation de l'étape chat, étiquetage "Bientôt disponible",
+préréglage Yu-Gi-Oh!, annulation sans effet de bord, création complète
+avec assertions sur les trois appels backend, blocage de progression
+sans nom de projet), `tsc --noEmit` et `eslint` propres, `npm run build`
+réussi.
+
+**Pas encore fait (attendu, phases suivantes) :** rien ne lit encore le
+Feature Manifest écrit par le wizard pour piloter la navigation — c'est
+l'objet de UX-R4. Pas d'édition du manifeste après création — UX-R5.
 
 ### UX-R4 — Navigation conditionnelle
 **Fichiers :** `src/App.tsx` (nouvelle nav pilotée par le manifeste), suppression du montage inconditionnel des panneaux.

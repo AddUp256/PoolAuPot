@@ -3988,6 +3988,98 @@ pub fn list_project_templates(export_dir: &Path) -> StorageResult<Vec<LocalExpor
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreateProjectSummary {
+    pub project_id: String,
+    pub project_name: String,
+    pub season_id: String,
+    pub event_id: String,
+}
+
+/// Creates a brand-new, empty project (name + one active season, no
+/// participants/matches/history) -- the primitive the creation wizard
+/// (`docs/ux-corrective-roadmap.md` UX-R3) needs and that didn't exist
+/// before it: every prior way to get a project either seeded the fixed
+/// demo dataset or required an already-existing template/export file.
+/// Mirrors `import_project_template_from_directory`'s project/season
+/// insertion exactly, minus the template-reading step -- same id
+/// generation, same `configuration_json` shape (an empty object; the
+/// wizard fills it in afterward via the existing
+/// `update_project_feature_manifest`/`update_project_normalization_settings`
+/// commands rather than this one trying to do everything at once).
+pub fn create_project(
+    path: &Path,
+    project_name: &str,
+    season_name: &str,
+) -> StorageResult<CreateProjectSummary> {
+    let trimmed_name = project_name.trim();
+    if trimmed_name.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "project name cannot be empty".to_string(),
+        ));
+    }
+    let trimmed_season_name = season_name.trim();
+    let season_name = if trimmed_season_name.is_empty() {
+        "Saison 1"
+    } else {
+        trimmed_season_name
+    };
+
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    let new_project_id = format!("project_{}", uuid::Uuid::new_v4());
+    let new_season_id = format!("season_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+
+    transaction.execute(
+        "INSERT INTO projects (id, name, local_state, sync_mode, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, 'active', 'manual', '{}', ?3, ?3)",
+        params![new_project_id, trimmed_name, now],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO seasons (id, project_id, name, status, starts_at, ends_at, configuration_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', NULL, NULL, '{}', ?4, ?4)",
+        params![new_season_id, new_project_id, season_name, now],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'project.created', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            new_project_id,
+            new_season_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "projectId": new_project_id,
+                "projectName": trimmed_name,
+                "seasonId": new_season_id,
+                "seasonName": season_name
+            }))?
+        ],
+    )?;
+
+    transaction.commit()?;
+
+    Ok(CreateProjectSummary {
+        project_id: new_project_id,
+        project_name: trimmed_name.to_string(),
+        season_id: new_season_id,
+        event_id,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportTemplateSummary {
     pub status: String,
     pub project_id: String,
@@ -12388,6 +12480,67 @@ mod tests {
 
         cleanup_database_files(&path);
         let _ = fs::remove_dir_all(export_dir);
+    }
+
+    #[test]
+    fn create_project_makes_a_brand_new_empty_project_with_one_season() {
+        let path = test_database_path("create_project_makes_empty_project");
+
+        let created = create_project(&path, "Championnat ouvert Yu-Gi-Oh! 2026", "Saison 1")
+            .expect("project creation should pass");
+
+        assert_eq!(created.project_name, "Championnat ouvert Yu-Gi-Oh! 2026");
+
+        let projects = list_projects(&path).expect("projects should list");
+        assert_eq!(projects.len(), 1);
+        let project = &projects[0];
+        assert_eq!(project.id, created.project_id);
+        assert_eq!(project.name, "Championnat ouvert Yu-Gi-Oh! 2026");
+        assert_eq!(project.participant_count, 0);
+        assert_eq!(project.season_count, 1);
+        assert_eq!(project.event_count, 1, "only project.created");
+
+        let seasons =
+            list_project_seasons(&path, &created.project_id).expect("seasons should list");
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(seasons[0].id, created.season_id);
+        assert_eq!(seasons[0].name, "Saison 1");
+
+        let matches =
+            list_project_matches(&path, &created.project_id).expect("matches should list");
+        assert!(matches.is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn create_project_rejects_an_empty_project_name() {
+        let path = test_database_path("create_project_rejects_empty_name");
+
+        let error = create_project(&path, "   ", "Saison 1")
+            .expect_err("an empty project name should be rejected");
+
+        assert!(matches!(error, StorageError::InvalidInput(_)));
+        assert!(list_projects(&path)
+            .expect("projects should list")
+            .is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn create_project_defaults_the_season_name_when_left_blank() {
+        let path = test_database_path("create_project_defaults_season_name");
+
+        let created =
+            create_project(&path, "Ligue amicale", "   ").expect("project creation should pass");
+        let seasons =
+            list_project_seasons(&path, &created.project_id).expect("seasons should list");
+
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(seasons[0].name, "Saison 1");
+
+        cleanup_database_files(&path);
     }
 
     #[test]

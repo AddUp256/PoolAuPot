@@ -2733,6 +2733,83 @@ th {
   background: var(--surface);
 }
 
+.wizard-card {
+  max-width: 640px;
+}
+
+.wizard-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wizard-steps li {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+.wizard-steps li.wizard-step-current {
+  border-color: var(--teal);
+  color: var(--teal);
+  background: #eef7f6;
+}
+
+.wizard-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wizard-preset-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.wizard-preset-row.wizard-preset-selected {
+  border-color: var(--teal);
+  background: #eef7f6;
+}
+
+.wizard-preset-row input {
+  margin-top: 3px;
+}
+
+.wizard-preset-row span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wizard-preset-row small {
+  color: var(--muted);
+}
+
+.wizard-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.wizard-nav-primary {
+  display: flex;
+  gap: 10px;
+}
+
 @media (max-width: 1180px) {
   .dashboard-grid {
     grid-template-columns: minmax(280px, 1fr) minmax(320px, 1fr);

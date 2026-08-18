@@ -1463,7 +1463,17 @@ built):**
       so opening a second project from the Hub would have silently kept
       showing the first one's data. 94 frontend tests passing (85 + 9
       new), verified in a real browser, not just jsdom.
-- [ ] UX-R3 — Real project-creation wizard (progressive disclosure).
+- [x] UX-R3 — Real project-creation wizard (progressive disclosure) —
+      2026-08-19, see `docs/ux-corrective-roadmap.md`. Added a new
+      backend primitive (`create_project`, mirroring the existing
+      template-import pattern) since none existed for a blank named
+      project. 130 `src-tauri` tests passing (123 lib + 7 integration,
+      including 3 new `create_project` tests), 101 frontend tests
+      passing across 19 files (94 + 7 new for the wizard), verified
+      end-to-end in a real browser including the two structural
+      progressive-disclosure paths (chat step hidden/shown) and the
+      honest "Bientôt disponible" labeling of the 10 unimplemented draw
+      systems.
 - [ ] UX-R4 — Feature-Manifest-driven conditional navigation.
 - [ ] UX-R5 — Administration / Control Room separation.
 - [ ] UX-R6 — Control Room state machine.

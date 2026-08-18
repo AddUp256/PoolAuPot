@@ -1019,6 +1019,25 @@ export async function listLocalProjectTemplates(): Promise<LocalExportSummary[]>
   return invoke<LocalExportSummary[]>("list_project_templates");
 }
 
+export interface CreateProjectSummary {
+  projectId: string;
+  projectName: string;
+  seasonId: string;
+  eventId: string;
+}
+
+/** Creates a brand-new, empty project (name + one active season, no history) -- the primitive the creation wizard (UX-R3) uses. */
+export async function createProject(
+  projectName: string,
+  seasonName: string
+): Promise<CreateProjectSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<CreateProjectSummary>("create_project", { projectName, seasonName });
+}
+
 export interface ImportTemplateSummary {
   status: "created";
   projectId: string;

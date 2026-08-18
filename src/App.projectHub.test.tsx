@@ -25,6 +25,7 @@ describe("ProjectHub", () => {
         onOpenProject={vi.fn()}
         onExploreDemo={vi.fn()}
         onImportExport={vi.fn()}
+        onCreateProject={vi.fn()}
         onJoinProject={vi.fn()}
       />
     );
@@ -41,6 +42,7 @@ describe("ProjectHub", () => {
         onOpenProject={onOpenProject}
         onExploreDemo={vi.fn()}
         onImportExport={vi.fn()}
+        onCreateProject={vi.fn()}
         onJoinProject={vi.fn()}
       />
     );
@@ -63,6 +65,7 @@ describe("ProjectHub", () => {
         onOpenProject={vi.fn()}
         onExploreDemo={vi.fn()}
         onImportExport={vi.fn()}
+        onCreateProject={vi.fn()}
         onJoinProject={vi.fn()}
       />
     );
@@ -82,6 +85,7 @@ describe("ProjectHub", () => {
         onOpenProject={vi.fn()}
         onExploreDemo={onExploreDemo}
         onImportExport={vi.fn()}
+        onCreateProject={vi.fn()}
         onJoinProject={vi.fn()}
       />
     );
@@ -93,7 +97,8 @@ describe("ProjectHub", () => {
     });
   });
 
-  it("shows an honest note instead of a fake wizard when 'Créer un projet' is clicked", () => {
+  it("calls onCreateProject (opens the real wizard) when 'Créer un projet' is clicked", () => {
+    const onCreateProject = vi.fn();
     render(
       <ProjectHub
         localProjects={[]}
@@ -101,13 +106,13 @@ describe("ProjectHub", () => {
         onOpenProject={vi.fn()}
         onExploreDemo={vi.fn()}
         onImportExport={vi.fn()}
+        onCreateProject={onCreateProject}
         onJoinProject={vi.fn()}
       />
     );
 
-    expect(screen.queryByText(/assistant de création complet/)).toBeNull();
     fireEvent.click(screen.getByText("Créer un projet"));
-    expect(screen.getByText(/assistant de création complet/)).toBeInTheDocument();
+    expect(onCreateProject).toHaveBeenCalledTimes(1);
   });
 
   it("calls onJoinProject when 'Rejoindre un projet' is clicked", () => {
@@ -119,6 +124,7 @@ describe("ProjectHub", () => {
         onOpenProject={vi.fn()}
         onExploreDemo={vi.fn()}
         onImportExport={vi.fn()}
+        onCreateProject={vi.fn()}
         onJoinProject={onJoinProject}
       />
     );
@@ -138,6 +144,7 @@ describe("ProjectHub", () => {
         onOpenProject={vi.fn()}
         onExploreDemo={vi.fn()}
         onImportExport={onImportExport}
+        onCreateProject={vi.fn()}
         onJoinProject={vi.fn()}
       />
     );
@@ -159,6 +166,7 @@ describe("ProjectHub", () => {
         onOpenProject={vi.fn()}
         onExploreDemo={onExploreDemo}
         onImportExport={vi.fn()}
+        onCreateProject={vi.fn()}
         onJoinProject={vi.fn()}
       />
     );

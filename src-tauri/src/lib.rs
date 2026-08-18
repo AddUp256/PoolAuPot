@@ -512,6 +512,19 @@ fn list_project_templates(
     storage::list_project_templates(&export_dir).map_err(|error| error.to_string())
 }
 
+/// Creates a brand-new, empty project (name + one active season) — the
+/// primitive the creation wizard (`docs/ux-corrective-roadmap.md` UX-R3)
+/// needs. See `storage::create_project`.
+#[tauri::command]
+fn create_project(
+    app: tauri::AppHandle,
+    project_name: String,
+    season_name: String,
+) -> Result<storage::CreateProjectSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::create_project(&path, &project_name, &season_name).map_err(|error| error.to_string())
+}
+
 /// Creates a brand new project from a template file. See
 /// `storage::import_project_template_from_directory` — always mints a
 /// fresh project, unlike importing a full export, which refuses to
@@ -955,6 +968,7 @@ pub fn run() {
             read_official_draw_audit_export_from_app_data,
             import_project_export_from_app_data,
             export_project_template_to_app_data,
+            create_project,
             list_project_templates,
             import_project_template_from_app_data,
             get_project_asset_links,

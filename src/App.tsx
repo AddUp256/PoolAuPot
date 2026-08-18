@@ -121,6 +121,7 @@ import {
   checkObsConnection,
   checkingPersistenceHealth,
   createManualParticipant,
+  createProject,
   deleteIntegrationSecret,
   deleteOrArchiveParticipant,
   exportDiagnosticsBundle,
@@ -174,6 +175,7 @@ import {
   undoMatchResult,
   updateProjectAssetLinks,
   updateProjectAutomationRules,
+  updateProjectFeatureManifest,
   updateProjectLeaderboardSettings,
   updateProjectNormalizationSettings,
   updateParticipantStatus,
@@ -183,6 +185,8 @@ import {
   type CsvParticipantPreviewRow,
   type CsvParticipantPreviewSummary,
   type DiagnosticsBundle,
+  type DrawFeatures,
+  type ExternalAutomationFeatures,
   type ExportOfficialDrawAuditSummary,
   type ExportSummary,
   type ExportTemplateSummary,
@@ -202,11 +206,13 @@ import {
   type OfficialDrawAuditSummary,
   type PersistenceHealth,
   type ProjectAutomationRulesSummary,
+  type ProjectFeatureManifest,
   type ProjectSummary,
   type ObsConnectionSummary,
   type PresenceEntry,
   type PublicSnapshot,
   type PullRemoteEventsSummary,
+  type RegistrationFeatures,
   type SyncConflictSummary,
   type SyncMode,
   type PushLocalEventsSummary,
@@ -555,6 +561,7 @@ export function App() {
   // whether local projects already exist (per docs/ux-corrective-roadmap.md
   // UX-R2: "au lancement, afficher un Project Hub").
   const [hubVisible, setHubVisible] = useState(true);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   // Set by ProjectHub's "Rejoindre un projet" action -- there's no
   // routing, so dismissing the Hub and scrolling to the existing Sync
@@ -1770,6 +1777,19 @@ export function App() {
       )
     })) ?? [];
 
+  if (wizardOpen) {
+    return (
+      <ProjectCreationWizard
+        onCancel={() => setWizardOpen(false)}
+        onProjectCreated={(projectId) => {
+          setWizardOpen(false);
+          setHubVisible(false);
+          void refreshPersistenceHealth(projectId);
+        }}
+      />
+    );
+  }
+
   if (hubVisible) {
     return (
       <ProjectHub
@@ -1787,6 +1807,7 @@ export function App() {
           await handleImportLocalExport(fileName);
           setHubVisible(false);
         }}
+        onCreateProject={() => setWizardOpen(true)}
         onJoinProject={() => {
           setHubVisible(false);
           setPendingScrollTarget("settings");
@@ -2234,28 +2255,27 @@ interface ProjectHubProps {
   onOpenProject(projectId: string): void;
   onExploreDemo(): Promise<void>;
   onImportExport(fileName: string): Promise<void>;
+  onCreateProject(): void;
   onJoinProject(): void;
 }
 
 // Launch gate (docs/ux-corrective-roadmap.md UX-R2): the app opens here,
 // never straight onto the operational screen. Deliberately shows nothing
-// about how the project is stored -- no SQLite, no tokens, no mocks. A
-// full multi-step creation wizard is UX-R3's job; "Créer un projet" here
-// is honest about only offering what already exists today (the demo
-// project, or importing something the user already has) rather than
-// pretending a wizard is behind it before one is built.
+// about how the project is stored -- no SQLite, no tokens, no mocks.
+// "Créer un projet" opens the real wizard (UX-R3, ProjectCreationWizard
+// below) rather than a placeholder.
 export function ProjectHub({
   localProjects,
   localExports,
   onOpenProject,
   onExploreDemo,
   onImportExport,
+  onCreateProject,
   onJoinProject
 }: ProjectHubProps) {
   const [busyAction, setBusyAction] = useState<"demo" | "import" | null>(null);
   const [importingFileName, setImportingFileName] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [showCreateNotice, setShowCreateNotice] = useState(false);
 
   async function handleExploreDemo() {
     setBusyAction("demo");
@@ -2345,21 +2365,10 @@ export function ProjectHub({
                 ? "Préparation…"
                 : "Explorer un projet de démonstration"}
             </button>
-            <button
-              type="button"
-              className="compact-command"
-              aria-expanded={showCreateNotice}
-              onClick={() => setShowCreateNotice((current) => !current)}
-            >
+            <button type="button" className="compact-command" onClick={onCreateProject}>
               <Plus size={16} aria-hidden="true" />
               Créer un projet
             </button>
-            {showCreateNotice ? (
-              <p className="project-hub-note">
-                L&apos;assistant de création complet arrive dans une prochaine étape. En
-                attendant, explorez la démonstration ou importez un projet existant ci-dessous.
-              </p>
-            ) : null}
             <button type="button" className="compact-command" onClick={onJoinProject}>
               <LogIn size={16} aria-hidden="true" />
               Rejoindre un projet
@@ -2391,6 +2400,735 @@ export function ProjectHub({
 
         {actionError ? <small className="credential-test-error">{actionError}</small> : null}
       </div>
+    </div>
+  );
+}
+
+type WizardStepId =
+  | "usage"
+  | "identity"
+  | "registration"
+  | "chat"
+  | "normalization"
+  | "draws"
+  | "extras"
+  | "review";
+
+interface WizardAnswers {
+  presetId: string;
+  projectName: string;
+  seasonName: string;
+  registration: RegistrationFeatures;
+  caseSensitive: boolean;
+  trimWhitespace: boolean;
+  unicode: GameNameNormalizationSettings["unicode"];
+  ignoredSeparatorsText: string;
+  showAdvancedNormalization: boolean;
+  draw: DrawFeatures;
+  allowDrawSystemSwitch: boolean;
+  secondaryDraws: boolean;
+  chainedDraws: boolean;
+  dice: boolean;
+  obs: boolean;
+  chatAutomation: boolean;
+  externalAutomation: ExternalAutomationFeatures;
+  synchronization: boolean;
+  seasons: boolean;
+  publicLeaderboard: boolean;
+  queue: boolean;
+}
+
+const noDrawSystems: DrawFeatures = {
+  weighted: false,
+  weightedStructured: false,
+  bracket: false,
+  swiss: false,
+  roundRobin: false,
+  doubleRoundRobin: false,
+  singleElimination: false,
+  doubleElimination: false,
+  pools: false,
+  seeding: false,
+  teams: false,
+  draft: false
+};
+
+const defaultWizardAnswers: WizardAnswers = {
+  presetId: "custom",
+  projectName: "",
+  seasonName: "Saison 1",
+  registration: { manual: true, csv: true, twitch: false, youtube: false },
+  caseSensitive: false,
+  trimWhitespace: true,
+  unicode: "NFKC",
+  ignoredSeparatorsText: "",
+  showAdvancedNormalization: false,
+  draw: { ...noDrawSystems, weighted: true },
+  allowDrawSystemSwitch: false,
+  secondaryDraws: false,
+  chainedDraws: false,
+  dice: false,
+  obs: false,
+  chatAutomation: false,
+  externalAutomation: { streamerBot: false, mixItUp: false },
+  synchronization: false,
+  seasons: true,
+  publicLeaderboard: false,
+  queue: true
+};
+
+// Presets are only ever *initial values* -- every field they set stays
+// fully editable on every later step, matching the mission's "maximiser
+// les possibilités tout en minimisant le nombre de questions" principle:
+// a preset shortcuts the common case, it never forecloses the advanced
+// one. Only three today (not the mission's full named list) -- each one
+// needs real, considered defaults to be worth having, not just a label;
+// more can be added the same way once there's a concrete need.
+interface WizardPreset {
+  id: string;
+  label: string;
+  description: string;
+  answers: Partial<WizardAnswers>;
+}
+
+const wizardPresets: WizardPreset[] = [
+  {
+    id: "openChampionship",
+    label: "Championnat ouvert",
+    description:
+      "Inscriptions permanentes, classement public, nouveaux participants bienvenus à tout moment. Correspond au cas d'usage Yu-Gi-Oh! (docs/ux-corrective-roadmap.md §15).",
+    answers: {
+      registration: { manual: true, csv: true, twitch: true, youtube: true },
+      draw: { ...noDrawSystems, weighted: true, weightedStructured: true },
+      secondaryDraws: true,
+      seasons: true,
+      publicLeaderboard: true,
+      queue: true
+    }
+  },
+  {
+    id: "closedTournament",
+    label: "Tournoi fermé",
+    description:
+      "Liste de participants fixée à l'avance par l'organisation, pas d'inscriptions en cours de tournoi.",
+    answers: {
+      registration: { manual: true, csv: true, twitch: false, youtube: false },
+      draw: { ...noDrawSystems, weighted: true },
+      queue: false,
+      publicLeaderboard: false
+    }
+  },
+  {
+    id: "custom",
+    label: "Configuration personnalisée",
+    description: "Partez d'une base neutre et choisissez chaque option vous-même.",
+    answers: {}
+  }
+];
+
+const drawSystemOptions: { key: keyof DrawFeatures; label: string; implemented: boolean }[] = [
+  { key: "weighted", label: "Tirage pondéré", implemented: true },
+  { key: "weightedStructured", label: "Tirage pondéré structuré (par blocs)", implemented: true },
+  { key: "bracket", label: "Bracket", implemented: false },
+  { key: "swiss", label: "Système suisse", implemented: false },
+  { key: "roundRobin", label: "Round-robin", implemented: false },
+  { key: "doubleRoundRobin", label: "Round-robin double", implemented: false },
+  { key: "singleElimination", label: "Élimination directe", implemented: false },
+  { key: "doubleElimination", label: "Double élimination", implemented: false },
+  { key: "pools", label: "Poules", implemented: false },
+  { key: "seeding", label: "Seeding", implemented: false },
+  { key: "teams", label: "Équipes", implemented: false },
+  { key: "draft", label: "Draft", implemented: false }
+];
+
+function wizardVisibleSteps(answers: WizardAnswers): WizardStepId[] {
+  const steps: WizardStepId[] = ["usage", "identity", "registration"];
+  if (answers.registration.twitch || answers.registration.youtube) {
+    steps.push("chat");
+  }
+  steps.push("normalization", "draws", "extras", "review");
+  return steps;
+}
+
+interface ProjectCreationWizardProps {
+  onCancel(): void;
+  onProjectCreated(projectId: string): void;
+}
+
+// The real assistant (docs/ux-corrective-roadmap.md UX-R3), replacing
+// ProjectHub's earlier honest placeholder note. Progressive disclosure is
+// structural, not cosmetic: wizardVisibleSteps recomputes which steps
+// exist from the answers so far -- e.g. the "chat" step (join command
+// convention) only exists at all when Twitch or YouTube registration is
+// selected, it isn't just hidden/disabled.
+export function ProjectCreationWizard({ onCancel, onProjectCreated }: ProjectCreationWizardProps) {
+  const [answers, setAnswers] = useState<WizardAnswers>(defaultWizardAnswers);
+  const [currentStepId, setCurrentStepId] = useState<WizardStepId>("usage");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const visibleSteps = wizardVisibleSteps(answers);
+  const currentIndex = Math.max(0, visibleSteps.indexOf(currentStepId));
+  const activeStepId = visibleSteps[currentIndex] ?? "usage";
+
+  function applyPreset(preset: WizardPreset) {
+    setAnswers((current) => ({ ...current, ...preset.answers, presetId: preset.id }));
+  }
+
+  function goNext() {
+    const nextIndex = Math.min(currentIndex + 1, visibleSteps.length - 1);
+    setCurrentStepId(visibleSteps[nextIndex]);
+  }
+
+  function goBack() {
+    const previousIndex = Math.max(currentIndex - 1, 0);
+    setCurrentStepId(visibleSteps[previousIndex]);
+  }
+
+  async function handleCreate() {
+    setCreating(true);
+    setCreateError(null);
+
+    try {
+      const created = await createProject(answers.projectName, answers.seasonName);
+      if (!created) {
+        setCreateError("Indisponible en prévisualisation web.");
+        return;
+      }
+
+      const manifest: ProjectFeatureManifest = {
+        schemaVersion: 1,
+        configuredAt: null,
+        seasons: answers.seasons,
+        publicLeaderboard: answers.publicLeaderboard,
+        registration: answers.registration,
+        queue: answers.queue,
+        draw: answers.draw,
+        allowDrawSystemSwitch: answers.allowDrawSystemSwitch,
+        secondaryDraws: answers.secondaryDraws,
+        chainedDraws: answers.chainedDraws,
+        dice: answers.dice,
+        obs: answers.obs,
+        chatAutomation: answers.chatAutomation,
+        externalAutomation: answers.externalAutomation,
+        synchronization: answers.synchronization
+      };
+      await updateProjectFeatureManifest(created.projectId, manifest);
+
+      const ignoredSeparators = answers.ignoredSeparatorsText
+        .split(",")
+        .map((separator) => separator.trim())
+        .filter((separator) => separator.length > 0);
+      await updateProjectNormalizationSettings(created.projectId, {
+        caseSensitive: answers.caseSensitive,
+        trimWhitespace: answers.trimWhitespace,
+        unicode: answers.unicode,
+        ignoredSeparators
+      });
+
+      onProjectCreated(created.projectId);
+    } catch (error) {
+      setCreateError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  return (
+    <div className="project-hub">
+      <div className="project-hub-card wizard-card">
+        <div className="project-hub-brand">
+          <div className="project-hub-brand-mark" aria-hidden="true">
+            PP
+          </div>
+          <h1>Créer un projet</h1>
+        </div>
+
+        <ol className="wizard-steps" aria-label="Étapes">
+          {visibleSteps.map((stepId, index) => (
+            <li key={stepId} className={index === currentIndex ? "wizard-step-current" : ""}>
+              {wizardStepLabel(stepId)}
+            </li>
+          ))}
+        </ol>
+
+        <section
+          className="project-hub-section"
+          aria-label={`Étape : ${wizardStepLabel(activeStepId)}`}
+        >
+          {activeStepId === "usage" ? (
+            <WizardUsageStep answers={answers} onSelectPreset={applyPreset} />
+          ) : null}
+          {activeStepId === "identity" ? (
+            <WizardIdentityStep
+              answers={answers}
+              onChange={(patch) => setAnswers((current) => ({ ...current, ...patch }))}
+            />
+          ) : null}
+          {activeStepId === "registration" ? (
+            <WizardRegistrationStep
+              registration={answers.registration}
+              onChange={(registration) => setAnswers((current) => ({ ...current, registration }))}
+            />
+          ) : null}
+          {activeStepId === "chat" ? <WizardChatStep /> : null}
+          {activeStepId === "normalization" ? (
+            <WizardNormalizationStep
+              answers={answers}
+              onChange={(patch) => setAnswers((current) => ({ ...current, ...patch }))}
+            />
+          ) : null}
+          {activeStepId === "draws" ? (
+            <WizardDrawsStep
+              answers={answers}
+              onChange={(patch) => setAnswers((current) => ({ ...current, ...patch }))}
+            />
+          ) : null}
+          {activeStepId === "extras" ? (
+            <WizardExtrasStep
+              answers={answers}
+              onChange={(patch) => setAnswers((current) => ({ ...current, ...patch }))}
+            />
+          ) : null}
+          {activeStepId === "review" ? <WizardReviewStep answers={answers} /> : null}
+        </section>
+
+        {createError ? <small className="credential-test-error">{createError}</small> : null}
+
+        <div className="wizard-nav">
+          <button type="button" className="compact-command" onClick={onCancel}>
+            Annuler
+          </button>
+          <div className="wizard-nav-primary">
+            {currentIndex > 0 ? (
+              <button type="button" className="compact-command" onClick={goBack}>
+                Précédent
+              </button>
+            ) : null}
+            {activeStepId === "review" ? (
+              <button
+                type="button"
+                className="compact-command primary-soft"
+                disabled={creating || answers.projectName.trim().length === 0}
+                onClick={() => void handleCreate()}
+              >
+                {creating ? "Création…" : "Créer le projet"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="compact-command primary-soft"
+                disabled={activeStepId === "identity" && answers.projectName.trim().length === 0}
+                onClick={goNext}
+              >
+                Suivant
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function wizardStepLabel(stepId: WizardStepId): string {
+  switch (stepId) {
+    case "usage":
+      return "Usage";
+    case "identity":
+      return "Nom du projet";
+    case "registration":
+      return "Inscriptions";
+    case "chat":
+      return "Commandes chat";
+    case "normalization":
+      return "Normalisation des pseudos";
+    case "draws":
+      return "Systèmes de tirage";
+    case "extras":
+      return "Fonctionnalités additionnelles";
+    case "review":
+      return "Résumé";
+    default:
+      return stepId;
+  }
+}
+
+function WizardUsageStep({
+  answers,
+  onSelectPreset
+}: {
+  answers: WizardAnswers;
+  onSelectPreset(preset: WizardPreset): void;
+}) {
+  return (
+    <div className="wizard-preset-list">
+      <p className="credentials-note">Que voulez-vous organiser ?</p>
+      {wizardPresets.map((preset) => (
+        <label
+          key={preset.id}
+          className={
+            answers.presetId === preset.id ? "wizard-preset-row wizard-preset-selected" : "wizard-preset-row"
+          }
+        >
+          <input
+            type="radio"
+            name="wizard-preset"
+            checked={answers.presetId === preset.id}
+            onChange={() => onSelectPreset(preset)}
+          />
+          <span>
+            <strong>{preset.label}</strong>
+            <small>{preset.description}</small>
+          </span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function WizardIdentityStep({
+  answers,
+  onChange
+}: {
+  answers: WizardAnswers;
+  onChange(patch: Partial<WizardAnswers>): void;
+}) {
+  return (
+    <div className="credential-field">
+      <label htmlFor="wizard-project-name">Nom du projet</label>
+      <input
+        id="wizard-project-name"
+        type="text"
+        value={answers.projectName}
+        autoComplete="off"
+        onChange={(event) => onChange({ projectName: event.target.value })}
+      />
+      <label htmlFor="wizard-season-name">Nom de la première saison</label>
+      <input
+        id="wizard-season-name"
+        type="text"
+        value={answers.seasonName}
+        autoComplete="off"
+        onChange={(event) => onChange({ seasonName: event.target.value })}
+      />
+    </div>
+  );
+}
+
+function WizardRegistrationStep({
+  registration,
+  onChange
+}: {
+  registration: RegistrationFeatures;
+  onChange(value: RegistrationFeatures): void;
+}) {
+  const options: { key: keyof RegistrationFeatures; label: string }[] = [
+    { key: "manual", label: "Manuellement par l'organisation" },
+    { key: "csv", label: "Import CSV" },
+    { key: "twitch", label: "Twitch" },
+    { key: "youtube", label: "YouTube" }
+  ];
+
+  return (
+    <div>
+      <p className="credentials-note">Comment les participants peuvent-ils s&apos;inscrire ?</p>
+      <div className="source-grid" aria-label="Sources d'inscription">
+        {options.map((option) => (
+          <label key={option.key} className="toggle-row">
+            <input
+              type="checkbox"
+              checked={registration[option.key]}
+              onChange={(event) =>
+                onChange({ ...registration, [option.key]: event.target.checked })
+              }
+            />
+            {option.label}
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function WizardChatStep() {
+  return (
+    <div className="credentials-note">
+      <p>
+        Les viewers s&apos;inscrivent avec <code>!inscription [PseudoInGame]</code>. Exécuter la
+        commande vaut acceptation des règles/modalités annoncées par l&apos;organisation — aucun
+        formulaire supplémentaire n&apos;est requis pour ce cas d&apos;usage.
+      </p>
+      <p>
+        Rejoindre/quitter la file d&apos;attente utilise <code>!join</code> et <code>!leave</code>.
+      </p>
+    </div>
+  );
+}
+
+function WizardNormalizationStep({
+  answers,
+  onChange
+}: {
+  answers: WizardAnswers;
+  onChange(patch: Partial<WizardAnswers>): void;
+}) {
+  return (
+    <div className="normalization-box">
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={!answers.caseSensitive}
+          onChange={(event) => onChange({ caseSensitive: !event.target.checked })}
+        />
+        <code>DragonYGO</code> et <code>dragonygo</code> doivent-ils être considérés comme le même
+        pseudo ?
+      </label>
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.trimWhitespace}
+          onChange={(event) => onChange({ trimWhitespace: event.target.checked })}
+        />
+        Les espaces au début et à la fin doivent-ils être ignorés ?
+      </label>
+      <button
+        type="button"
+        className="compact-command"
+        aria-expanded={answers.showAdvancedNormalization}
+        onClick={() =>
+          onChange({ showAdvancedNormalization: !answers.showAdvancedNormalization })
+        }
+      >
+        Options avancées
+      </button>
+      {answers.showAdvancedNormalization ? (
+        <div className="credential-field">
+          <label htmlFor="wizard-unicode">Normalisation Unicode</label>
+          <select
+            id="wizard-unicode"
+            value={answers.unicode}
+            onChange={(event) =>
+              onChange({
+                unicode: event.target.value as GameNameNormalizationSettings["unicode"]
+              })
+            }
+          >
+            {(["NFKC", "NFC", "NFD", "NFKD", "none"] as GameNameNormalizationSettings["unicode"][]).map(
+              (value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
+              )
+            )}
+          </select>
+          <label htmlFor="wizard-separators">Séparateurs ignorés (séparés par des virgules)</label>
+          <input
+            id="wizard-separators"
+            type="text"
+            placeholder="-, _, ."
+            value={answers.ignoredSeparatorsText}
+            onChange={(event) => onChange({ ignoredSeparatorsText: event.target.value })}
+          />
+        </div>
+      ) : null}
+      <p className="credentials-note">
+        Ces réglages resteront modifiables plus tard depuis Projet → Participants → Règles
+        d&apos;identité.
+      </p>
+    </div>
+  );
+}
+
+function WizardDrawsStep({
+  answers,
+  onChange
+}: {
+  answers: WizardAnswers;
+  onChange(patch: Partial<WizardAnswers>): void;
+}) {
+  return (
+    <div>
+      <p className="credentials-note">
+        Quels systèmes voulez-vous pouvoir utiliser dans ce projet ? Seuls le tirage pondéré et sa
+        variante structurée sont implémentés aujourd&apos;hui — les autres systèmes restent
+        sélectionnables pour enregistrer votre intention, mais n&apos;activeront aucune interface
+        tant qu&apos;ils ne seront pas construits.
+      </p>
+      <div className="source-grid" aria-label="Systèmes de tirage">
+        {drawSystemOptions.map((option) => (
+          <label key={option.key} className="toggle-row">
+            <input
+              type="checkbox"
+              checked={answers.draw[option.key]}
+              onChange={(event) =>
+                onChange({ draw: { ...answers.draw, [option.key]: event.target.checked } })
+              }
+            />
+            {option.label}
+            {option.implemented ? null : <small> · Bientôt disponible</small>}
+          </label>
+        ))}
+      </div>
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.allowDrawSystemSwitch}
+          onChange={(event) => onChange({ allowDrawSystemSwitch: event.target.checked })}
+        />
+        Permettre de changer de système en cours de projet
+      </label>
+    </div>
+  );
+}
+
+function WizardExtrasStep({
+  answers,
+  onChange
+}: {
+  answers: WizardAnswers;
+  onChange(patch: Partial<WizardAnswers>): void;
+}) {
+  const chatDependent = answers.registration.twitch || answers.registration.youtube;
+
+  return (
+    <div className="source-grid" aria-label="Fonctionnalités additionnelles">
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.secondaryDraws}
+          onChange={(event) => onChange({ secondaryDraws: event.target.checked })}
+        />
+        Tirages secondaires (règle de partie indépendante du pool de joueurs)
+      </label>
+      {answers.secondaryDraws ? (
+        <label className="toggle-row">
+          <input
+            type="checkbox"
+            checked={answers.chainedDraws}
+            onChange={(event) => onChange({ chainedDraws: event.target.checked })}
+          />
+          Chaînage (tirage joueurs → tirage règle → dés → automatisation)
+        </label>
+      ) : null}
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.dice}
+          onChange={(event) => onChange({ dice: event.target.checked })}
+        />
+        Dés
+      </label>
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.obs}
+          onChange={(event) => onChange({ obs: event.target.checked })}
+        />
+        OBS
+      </label>
+      {chatDependent ? (
+        <label className="toggle-row">
+          <input
+            type="checkbox"
+            checked={answers.chatAutomation}
+            onChange={(event) => onChange({ chatAutomation: event.target.checked })}
+          />
+          Automatisation de chat
+        </label>
+      ) : null}
+      {chatDependent ? (
+        <label className="toggle-row">
+          <input
+            type="checkbox"
+            checked={answers.externalAutomation.streamerBot}
+            onChange={(event) =>
+              onChange({
+                externalAutomation: {
+                  ...answers.externalAutomation,
+                  streamerBot: event.target.checked
+                }
+              })
+            }
+          />
+          Streamer.bot
+        </label>
+      ) : null}
+      {chatDependent ? (
+        <label className="toggle-row">
+          <input
+            type="checkbox"
+            checked={answers.externalAutomation.mixItUp}
+            onChange={(event) =>
+              onChange({
+                externalAutomation: {
+                  ...answers.externalAutomation,
+                  mixItUp: event.target.checked
+                }
+              })
+            }
+          />
+          Mix It Up
+        </label>
+      ) : null}
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.synchronization}
+          onChange={(event) => onChange({ synchronization: event.target.checked })}
+        />
+        Synchronisation multi-organisateurs
+      </label>
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.publicLeaderboard}
+          onChange={(event) => onChange({ publicLeaderboard: event.target.checked })}
+        />
+        Classement public
+      </label>
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.seasons}
+          onChange={(event) => onChange({ seasons: event.target.checked })}
+        />
+        Saisons multiples
+      </label>
+      <label className="toggle-row">
+        <input
+          type="checkbox"
+          checked={answers.queue}
+          onChange={(event) => onChange({ queue: event.target.checked })}
+        />
+        File d&apos;attente
+      </label>
+    </div>
+  );
+}
+
+function WizardReviewStep({ answers }: { answers: WizardAnswers }) {
+  const enabledRegistration = (Object.keys(answers.registration) as (keyof RegistrationFeatures)[])
+    .filter((key) => answers.registration[key])
+    .join(", ");
+  const enabledDraws = drawSystemOptions
+    .filter((option) => answers.draw[option.key])
+    .map((option) => option.label)
+    .join(", ");
+
+  return (
+    <div className="summary-line">
+      <p>
+        <strong>{answers.projectName || "(sans nom)"}</strong> · saison «{" "}
+        {answers.seasonName || "Saison 1"} »
+      </p>
+      <p>Inscriptions : {enabledRegistration || "aucune"}</p>
+      <p>Systèmes de tirage : {enabledDraws || "aucun"}</p>
+      <p>
+        Dés : {answers.dice ? "oui" : "non"} · OBS : {answers.obs ? "oui" : "non"} ·
+        Synchronisation : {answers.synchronization ? "oui" : "non"} · Classement public :{" "}
+        {answers.publicLeaderboard ? "oui" : "non"}
+      </p>
     </div>
   );
 }
