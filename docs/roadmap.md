@@ -1502,7 +1502,19 @@ built):**
       passing across 22 files (103 + 4 new), verified in a real
       browser that neither space leaks the other's content and that
       switching between them works cleanly, zero console errors.
-- [ ] UX-R6 — Control Room state machine.
+- [x] UX-R6 — Control Room state machine — 2026-08-19, see
+      `docs/ux-corrective-roadmap.md`. The mission's 9-state list
+      assumes an automatic draw-to-match pipeline that doesn't exist in
+      this engine (a draw and a match record are independent entities);
+      collapsed honestly to 5 real, derivable states
+      (`src/domain/controlRoomState.ts`, pure function, no React
+      dependency) rather than inventing a signal for "attente
+      joueurs"/"partie en cours". A new `ControlRoomStateBanner` shows
+      one dominant action per state, reusing existing handlers
+      (`setParticipationOpen`, `handleOfficialDraw`). 115 frontend
+      tests passing across 23 files (107 + 8 new), verified in a real
+      browser transition-by-transition (participation open → closed →
+      draw-ready → drawn), zero console errors.
 - [ ] UX-R7 — Stream Dock, dedicated responsive view.
 - [ ] UX-R8 — Leaderboard admin/live/compact/public views.
 - [ ] UX-R9 — Simulation/Diagnostics/Tools relocation.

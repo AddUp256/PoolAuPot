@@ -112,6 +112,11 @@ import {
   type ProjectReadinessCheck,
   type ProjectReadinessReport
 } from "./domain/projectReadiness";
+import {
+  deriveControlRoomState,
+  type ControlRoomPrimaryAction,
+  type ControlRoomStateDerivation
+} from "./domain/controlRoomState";
 import { sampleAutomationCatalog, sampleAutomationRules } from "./data/sampleAutomations";
 import { buildMockChatMessage, mockChatScenarios } from "./infrastructure/mockChatAdapter";
 import { buildMockObsCatalogSnapshot } from "./infrastructure/mockObsAdapter";
@@ -585,6 +590,10 @@ export function App() {
   );
   const [drawAudit, setDrawAudit] = useState<DrawAudit | null>(null);
   const [drawAuditMode, setDrawAuditMode] = useState<DrawMode | null>(null);
+  // UX-R6: feeds deriveControlRoomState -- ephemeral, not persisted (see
+  // src/domain/controlRoomState.ts). Reset whenever participation reopens,
+  // set once an official draw completes while it's closed.
+  const [drawnSinceClose, setDrawnSinceClose] = useState(false);
   const [drawPersistenceNote, setDrawPersistenceNote] = useState<DrawPersistenceNote | null>(null);
   const [diceExpression, setDiceExpression] = useState(diceExpressionPresets[0]);
   const [diceAudit, setDiceAudit] = useState<DiceRollAudit | null>(null);
@@ -929,6 +938,22 @@ export function App() {
     ]
   );
 
+  const pendingMatchCount = useMemo(
+    () => localMatches.filter((match) => match.status === "pending").length,
+    [localMatches]
+  );
+  const controlRoomStateDerivation = useMemo(
+    () =>
+      deriveControlRoomState({
+        participationOpen: isParticipationOpen,
+        eligibleCount: preview.eligibleCount,
+        selectedCount: drawConfig.selectedCount,
+        drawnSinceClose,
+        pendingMatchCount
+      }),
+    [drawConfig.selectedCount, drawnSinceClose, isParticipationOpen, pendingMatchCount, preview.eligibleCount]
+  );
+
   useEffect(() => {
     setAutomationRun(null);
     setAutomationRunNote(null);
@@ -937,6 +962,18 @@ export function App() {
   useEffect(() => {
     setAutomationDispatchBatch(null);
   }, [automationDispatchPlan]);
+
+  useEffect(() => {
+    if (isParticipationOpen) {
+      setDrawnSinceClose(false);
+    }
+  }, [isParticipationOpen]);
+
+  useEffect(() => {
+    if (drawAuditMode === "official" && drawAudit) {
+      setDrawnSinceClose(true);
+    }
+  }, [drawAudit, drawAuditMode]);
 
   useEffect(() => {
     void refreshPersistenceHealth();
@@ -1678,6 +1715,27 @@ export function App() {
     void runDraw("official");
   }
 
+  function handleControlRoomPrimaryAction(action: ControlRoomPrimaryAction) {
+    switch (action) {
+      case "open_participation":
+        setParticipationOpen(true);
+        return;
+      case "close_participation":
+        setParticipationOpen(false);
+        return;
+      case "run_official_draw":
+        handleOfficialDraw();
+        return;
+      case "record_result": {
+        const element = document.getElementById("matches");
+        if (typeof element?.scrollIntoView === "function") {
+          element.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        return;
+      }
+    }
+  }
+
   function handleSelectOfficialDraw(snapshotId: string) {
     setOpenedAuditExport(null);
     setSelectedOfficialDrawSnapshotId(snapshotId);
@@ -1972,6 +2030,13 @@ export function App() {
         </header>
 
         {workspaceView === "control" ? (
+          <ControlRoomStateBanner
+            derivation={controlRoomStateDerivation}
+            onPrimaryAction={handleControlRoomPrimaryAction}
+          />
+        ) : null}
+
+        {workspaceView === "control" ? (
         <section className="dock" id="dock" aria-label="Dock stream">
           <div className="dock-metric">
             <span className="metric-value">{drawConfig.queueParticipantIds.length}</span>
@@ -2208,6 +2273,35 @@ export function App() {
         ) : null}
       </section>
     </main>
+  );
+}
+
+interface ControlRoomStateBannerProps {
+  derivation: ControlRoomStateDerivation;
+  onPrimaryAction(action: ControlRoomPrimaryAction): void;
+}
+
+// UX-R6: the Control Room's single dominant action (§72 of the mission)
+// -- one state, one label, one button. See src/domain/controlRoomState.ts
+// for how the state itself is derived.
+function ControlRoomStateBanner({ derivation, onPrimaryAction }: ControlRoomStateBannerProps) {
+  return (
+    <section
+      className={`control-room-state ${derivation.state}`}
+      aria-label="État de la session"
+    >
+      <div>
+        <span className="metric-label">{derivation.label}</span>
+        <strong>{derivation.detail}</strong>
+      </div>
+      <button
+        type="button"
+        className="primary-command"
+        onClick={() => onPrimaryAction(derivation.primaryAction)}
+      >
+        {derivation.primaryActionLabel}
+      </button>
+    </section>
   );
 }
 

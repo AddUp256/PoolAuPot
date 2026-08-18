@@ -282,6 +282,50 @@ h2 {
   color: #ffffff;
 }
 
+/* UX-R6: the Control Room's single dominant action -- one visually
+   prominent banner, one state label, one button (§72 of the mission). */
+.control-room-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #eef7f6;
+  box-shadow: var(--shadow);
+}
+
+.control-room-state strong {
+  display: block;
+  font-size: 1.05rem;
+}
+
+.control-room-state.attente_resultat {
+  background: #fff4e6;
+}
+
+.control-room-state.tirage_pret,
+.control-room-state.tirage_termine {
+  background: #eaf6ec;
+}
+
+.primary-command {
+  min-height: 42px;
+  padding: 9px 18px;
+  border: none;
+  border-radius: 8px;
+  background: #0f766e;
+  color: #ffffff;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.primary-command:hover {
+  background: #0c5f59;
+}
+
 .icon-command:disabled {
   cursor: not-allowed;
   opacity: 0.48;

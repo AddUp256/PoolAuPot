@@ -486,8 +486,72 @@ proprement parler pour le Control Room (c'est l'objet de UX-R6) --
 Le Dock reste une section du Control Room plutôt qu'une route dédiée
 responsive -- prévu par UX-R7.
 
-### UX-R6 — Machine à états Control Room
+### UX-R6 — Machine à états Control Room — ✅ livré (2026-08-19)
 Voir §4.1. **Critère d'acceptation :** test par état — chaque état affiche l'action principale attendue et masque les actions non pertinentes.
+
+**Écart honnête assumé, décidé avant d'écrire le code :** la mission
+(§22-25) liste neuf états (préparation, participation ouverte/fermée,
+tirage prêt/effectué, attente joueurs, partie en cours, attente
+résultat, inter-partie). Ce moteur n'a **aucun pipeline automatique
+tirage → match** : un tirage officiel et un enregistrement de match
+sont deux entités indépendantes, jamais liées entre elles dans les
+données. Distinguer "attente joueurs" et "partie en cours" de "tirage
+effectué" exigerait d'inventer un signal qui n'existe pas. Plutôt que
+de fabriquer un état factice, collapse honnête vers **cinq états**,
+tous dérivés de signaux réels et documentés dans
+`src/domain/controlRoomState.ts` :
+
+```
+participation_ouverte              (isParticipationOpen)
+  → preparation                    (fermée, pas assez d'éligibles)
+  → tirage_pret                    (fermée, assez d'éligibles, pas encore tiré)
+  → tirage_termine                 (tirage officiel effectué depuis la fermeture)
+  → attente_resultat                (au moins un match "pending" -- priorité sur tout le reste)
+```
+
+**Livré :** `deriveControlRoomState()` (fonction pure, aucune
+dépendance React) prend en entrée `participationOpen`, `eligibleCount`,
+`selectedCount`, `drawnSinceClose` (état éphémère React, remis à zéro à
+la réouverture de la participation, positionné à `true` après un tirage
+officiel -- dérivé, jamais persisté, conformément à la mission §173) et
+`pendingMatchCount` (dérivé de `localMatches.filter(status ===
+"pending")`, donnée déjà chargée). Retourne un état + un libellé + une
+seule action principale (§72 de la mission : "une action principale
+unique, visuellement dominante").
+
+Nouveau composant `ControlRoomStateBanner`, affiché en tête du Control
+Room (sous le bandeau de santé, au-dessus du Dock) -- absent de
+l'espace Administration. Son unique bouton appelle
+`handleControlRoomPrimaryAction`, qui réutilise les handlers déjà
+existants (`setParticipationOpen`, `handleOfficialDraw`, défilement
+vers `#matches`) plutôt que d'en écrire de nouveaux.
+
+**Vérifié en navigateur réel, transition par transition :** projet
+démo ouvert → bannière "Participation ouverte" (action "Fermer la
+participation") ; clic → bascule aussi le bouton du Dock ("Fermer" →
+"Ouvrir"), bannière passe à "Prêt pour le tirage · 4 participant(s)
+éligible(s)" (action "Lancer le tirage officiel") ; clic → bannière
+passe à "Tirage effectué · Dernier tirage enregistré, prêt pour la
+manche suivante" (action "Rouvrir la participation"), le panneau
+Tirage affiche bien le résultat ("Rook vs DragonYGO", seed réel).
+Aucune erreur console à aucune étape.
+
+**Tests :** nouveau `src/domain/controlRoomState.test.ts` (6 tests
+directs sur la fonction pure -- un par état plus le cas limite
+`selectedCount = 0`) et nouveau `App.controlRoomState.test.tsx` (2
+tests d'intégration : la bannière et le bouton du Dock partagent bien
+le même état sous-jacent après un clic sur l'action principale ; la
+bannière est absente en Administration). 115 tests frontend au total
+sur 23 fichiers (107 + 8 nouveaux), `tsc --noEmit` et `eslint` propres,
+`npm run build` réussi. Aucun changement Rust ce tour-ci.
+
+**Pas encore fait (limite honnête) :** "masque les actions non
+pertinentes" est interprété au niveau de la bannière elle-même (un
+seul bouton, jamais plusieurs actions concurrentes) ; les boutons
+manuels existants du Dock (Tester/Officiel/Dés) restent visibles à
+tout moment comme contrôles avancés/de secours -- ils ne sont pas
+masqués selon l'état. Revisiter si l'usage réel montre que ça prête à
+confusion.
 
 ### UX-R7 — Dock responsive
 Voir §4.2. **Critère d'acceptation :** tests de rendu aux largeurs 320/360/420/500/768px (jsdom + resize simulé ou vérification CSS ciblée) ; aucune action essentielle inaccessible à aucune largeur testée.
