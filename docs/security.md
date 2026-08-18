@@ -140,6 +140,14 @@ originally compared the raw admin token directly rather than its hash;
 fixed during a 2026-08-18 security pass over the Stage B/C network and
 auth surfaces.)
 
+`/projects/:id/presence` (heartbeat + list, see `docs/roadmap.md` Stage
+C) is authenticated like push/pull, not public like the snapshot
+endpoints below — it reveals which installations are currently active
+on a project, which is organizer-facing coordination information, not
+audience-facing content. Both the `POST` (heartbeat) and `GET` (list)
+handlers go through the same project-scoped access-token check as
+`/events`.
+
 ## Public Views (Stage D)
 
 `sync-server`'s `GET /public/projects/:id` and `GET /public/projects/:id/view`

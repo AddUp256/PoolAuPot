@@ -710,6 +710,84 @@ ever revisited.
       project's already-saved mode on mount rather than defaulting to
       "manual").
 
+- [x] Presence/liveness signaling between installations (2026-08-19).
+
+      **Why a dedicated heartbeat instead of piggybacking on push/pull:**
+      "online" is meant to reflect "the app is open and someone is
+      actively working," not "this installation happened to sync
+      recently." An organizer on `"manual"` sync mode who hasn't clicked
+      Pousser/Récupérer in an hour should still be able to show up as
+      present. Tying presence to push/pull activity would have made it a
+      function of `sync_mode`, which is exactly the coupling this design
+      avoids — `SyncPresencePanel` sends its own heartbeat on a fixed
+      ~30s interval, entirely independent of `SyncPanel`'s mode-driven
+      interval.
+
+      **Why authenticated, unlike the public snapshot:** knowing who
+      else is currently active on a project is organizer-facing
+      coordination information, not audience-facing content — it stays
+      behind the same project-scoped access token as push/pull, on
+      `/projects/:id/presence` (both GET and POST require it), in
+      contrast to the deliberately public, unauthenticated
+      `/public/projects/:id` snapshot endpoint from Stage D.
+
+      **Why reusing `access_tokens` instead of a new table:** every
+      joined installation already has exactly one `access_tokens` row
+      carrying the human-readable `label` presence needs to report
+      against, so presence is a `last_seen_at` column on that table
+      (`sync-server/src/db.rs`) rather than a redundant new schema
+      concept. `touch_access_token_last_seen` updates it;
+      `list_presence` returns every joined installation ordered
+      most-recently-seen first, installations that never sent a
+      heartbeat last.
+
+      **A real bug caught by tests:** the first attempt added the new
+      column with `ALTER TABLE access_tokens ADD COLUMN IF NOT EXISTS
+      last_seen_at TEXT` inline in the startup DDL, assuming the bundled
+      SQLite version supported `IF NOT EXISTS` on `ADD COLUMN` (added in
+      SQLite 3.35). Running the existing test suite immediately failed
+      every test that opens a database (`near "EXISTS": syntax error`) —
+      the bundled version doesn't support it. Fixed by moving the column
+      addition to its own function using a bare `ADD COLUMN`, with a
+      `match` arm that treats a "duplicate column name" `SqliteFailure`
+      as success on subsequent opens (hand-rolled idempotency, since the
+      syntax for it isn't available). A regression test
+      (`opening_the_same_database_twice_does_not_fail_on_the_second_alter_table`)
+      opens the same database file twice to guard against this
+      regressing.
+
+      **What was built and tested:** server side —
+      `POST /projects/:id/presence` (heartbeat, 204 no body) and
+      `GET /projects/:id/presence` (list, both authenticated) in
+      `sync-server/src/lib.rs`, with `require_project_access` split into
+      a reusable `authorized_access_token_hash` so the heartbeat handler
+      can get back the token hash it needs to update without
+      duplicating the lookup/validation logic. 2 new `db.rs` unit tests
+      plus 2 new `tests/api.rs` integration tests (auth required for
+      both read and write; a heartbeat moves an installation to the
+      front of the list ahead of one that never checked in) — 18/18
+      sync-server tests passing. Client side — `sync::send_presence_heartbeat` /
+      `sync::list_presence` in `src-tauri/src/sync.rs` (unit tests for
+      unreachable-server error handling and wire field names), two Tauri
+      commands (`send_sync_presence_heartbeat`, `list_sync_presence`) in
+      `lib.rs`, and an end-to-end integration test in
+      `tests/sync_integration.rs` proving a heartbeat from one
+      installation is visible to another through the real spawned
+      sync-server. Frontend — `sendSyncPresenceHeartbeat` /
+      `listSyncPresence` in `localPersistence.ts`, a new
+      `SyncPresencePanel` component (mount effect sends an initial
+      heartbeat and loads the list, then a 30s `setInterval` keeps both
+      going while mounted) rendered in the Setup Assistant next to the
+      other sync panels, and a Vitest mount-load test.
+
+      **Not built yet:** no "who's editing what" granularity — presence
+      is project-wide, not per-entity. No server-side expiry/cleanup of
+      stale `last_seen_at` values (an installation that closes the app
+      simply stops refreshing; the list doesn't distinguish "closed
+      cleanly" from "still open but not on this network right now"). No
+      presence-count badge surfaced anywhere else in the UI outside this
+      one panel.
+
 **Not built yet — this is still a large remaining item:**
 - Projectors for the remaining event types (automation rules,
   game-name normalization settings, asset links) — the dispatch point
@@ -730,7 +808,6 @@ ever revisited.
   client-side listener that triggers a pull instead of running one on a
   timer. Deliberately not attempted alongside the mode-switching work
   above — it's a materially larger, separate feature.
-- Presence/liveness signaling between installations.
 - Accounts/rights beyond the current single-admin-token-per-server,
   single-role-per-invitation model (e.g. per-organizer identity, revoking
   one organizer's access without rotating everyone's).

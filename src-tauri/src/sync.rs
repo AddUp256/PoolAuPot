@@ -159,6 +159,66 @@ pub async fn pull_events(
         .map_err(|error| error.to_string())
 }
 
+/// Records that this installation is currently active. No response body
+/// — the server just timestamps the calling access token.
+pub async fn send_presence_heartbeat(
+    base_url: &str,
+    project_id: &str,
+    access_token: &str,
+) -> SyncResult<()> {
+    let url = format!(
+        "{}/projects/{project_id}/presence",
+        base_url.trim_end_matches('/')
+    );
+    let response = client()?
+        .post(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(describe_error_response(response).await);
+    }
+
+    Ok(())
+}
+
+/// One row per joined installation of a project, `None` for
+/// `last_seen_at` if that installation has never sent a heartbeat.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceEntry {
+    pub label: String,
+    pub last_seen_at: Option<String>,
+}
+
+pub async fn list_presence(
+    base_url: &str,
+    project_id: &str,
+    access_token: &str,
+) -> SyncResult<Vec<PresenceEntry>> {
+    let url = format!(
+        "{}/projects/{project_id}/presence",
+        base_url.trim_end_matches('/')
+    );
+    let response = client()?
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if !response.status().is_success() {
+        return Err(describe_error_response(response).await);
+    }
+
+    response
+        .json::<Vec<PresenceEntry>>()
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Publishes (overwrites) a project's public view snapshot on the sync
 /// server. `snapshot` is opaque to this function — the caller (a Tauri
 /// command, see `lib.rs`) builds it from data the frontend already
@@ -281,6 +341,30 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn send_presence_heartbeat_fails_cleanly_when_the_server_is_unreachable() {
+        let result =
+            send_presence_heartbeat("http://127.0.0.1:1", "project_poolaupot", "token").await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn list_presence_fails_cleanly_when_the_server_is_unreachable() {
+        let result = list_presence("http://127.0.0.1:1", "project_poolaupot", "token").await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn presence_entry_uses_the_server_expected_field_names() {
+        let entry = PresenceEntry {
+            label: "Installation A".to_string(),
+            last_seen_at: Some("2026-08-18T10:00:00.000Z".to_string()),
+        };
+        let json = serde_json::to_value(&entry).expect("presence entry should serialize");
+        assert_eq!(json["label"], "Installation A");
+        assert_eq!(json["lastSeenAt"], "2026-08-18T10:00:00.000Z");
     }
 
     #[test]

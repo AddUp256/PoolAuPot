@@ -80,6 +80,10 @@ pub fn build_router(state: AppState) -> Router {
             post(push_events).get(pull_events),
         )
         .route(
+            "/projects/{project_id}/presence",
+            post(send_presence_heartbeat).get(get_presence),
+        )
+        .route(
             "/projects/{project_id}/public-snapshot",
             put(publish_public_snapshot),
         )
@@ -288,6 +292,45 @@ async fn pull_events(
     Ok(Json(events))
 }
 
+/// Records that the calling installation is currently active. Uses the
+/// access token's own row (`access_tokens.last_seen_at`) rather than a
+/// separate presence table — one already exists per joined installation,
+/// labeled at join time, which is exactly the identity presence needs to
+/// report against.
+async fn send_presence_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let token_hash = authorized_access_token_hash(&headers, &state, &project_id).await?;
+
+    let connection = state.db.lock().await;
+    let timestamp = db::current_timestamp(&connection)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    db::touch_access_token_last_seen(&connection, &token_hash, &timestamp)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Unlike the public snapshot, presence is authenticated: it reveals
+/// which of a project's organizers are currently active, which is
+/// organizer-facing coordination information, not something meant for
+/// the public.
+async fn get_presence(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<Vec<db::PresenceEntry>>, (StatusCode, String)> {
+    require_project_access(&headers, &state, &project_id).await?;
+
+    let connection = state.db.lock().await;
+    let entries = db::list_presence(&connection, &project_id)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+
+    Ok(Json(entries))
+}
+
 /// Publishes (overwrites) the project's public view snapshot. The body is
 /// stored as opaque JSON, same trust boundary as `relayed_events` -- this
 /// server never interprets its shape, only the desktop app (which builds
@@ -451,16 +494,20 @@ fn require_admin(headers: &HeaderMap, state: &AppState) -> Result<(), (StatusCod
     }
 }
 
-async fn require_project_access(
+/// Returns the presented token's hash on success, so callers that also
+/// need to look up or update that token's own row (like the presence
+/// heartbeat) don't have to re-derive it.
+async fn authorized_access_token_hash(
     headers: &HeaderMap,
     state: &AppState,
     project_id: &str,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<String, (StatusCode, String)> {
     let token = bearer_token(headers)
         .ok_or((StatusCode::UNAUTHORIZED, "missing bearer token".to_string()))?;
+    let token_hash = auth::hash_token(token);
 
     let connection = state.db.lock().await;
-    let scoped_project = db::project_for_access_token(&connection, &auth::hash_token(token))
+    let scoped_project = db::project_for_access_token(&connection, &token_hash)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         .ok_or((StatusCode::UNAUTHORIZED, "invalid access token".to_string()))?;
 
@@ -471,5 +518,14 @@ async fn require_project_access(
         ));
     }
 
+    Ok(token_hash)
+}
+
+async fn require_project_access(
+    headers: &HeaderMap,
+    state: &AppState,
+    project_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    authorized_access_token_hash(headers, state, project_id).await?;
     Ok(())
 }

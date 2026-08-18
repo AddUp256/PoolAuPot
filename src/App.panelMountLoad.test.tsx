@@ -6,6 +6,7 @@ import {
   SeasonsPanel,
   SyncConflictsPanel,
   SyncPanel,
+  SyncPresencePanel,
   TemplatesPanel
 } from "./App";
 
@@ -74,6 +75,11 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
         detectedAt: "2026-01-01T00:00:00.000Z",
         status: "pending"
       }
+    ]),
+    sendSyncPresenceHeartbeat: vi.fn().mockResolvedValue(undefined),
+    listSyncPresence: vi.fn().mockResolvedValue([
+      { label: "Installation A", lastSeenAt: "2026-01-01T00:00:00.000Z" },
+      { label: "Installation B", lastSeenAt: null }
     ])
   };
 });
@@ -143,6 +149,19 @@ describe("SyncConflictsPanel mount load", () => {
     await waitFor(() => {
       expect(getByText("participant:participant_dragonygo")).toBeInTheDocument();
     });
+  });
+});
+
+describe("SyncPresencePanel mount load", () => {
+  it("lists installations fetched on mount, including one that never sent a heartbeat", async () => {
+    const { getByText } = render(<SyncPresencePanel />);
+
+    await waitFor(() => {
+      expect(getByText("Installation A")).toBeInTheDocument();
+    });
+
+    expect(getByText("Installation B")).toBeInTheDocument();
+    expect(getByText("Jamais connecté")).toBeInTheDocument();
   });
 });
 

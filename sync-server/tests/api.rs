@@ -459,3 +459,80 @@ async fn public_snapshot_view_serves_a_static_html_page() {
     assert!(html.contains("leaderboard-table"));
     assert!(html.contains("/public/projects/"));
 }
+
+#[tokio::test]
+async fn presence_requires_a_valid_project_access_token_for_both_read_and_write() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    create_project(&app, "p2").await;
+    let token_for_p1 = invite_and_join(&app, "p1").await;
+
+    let (status, _) = send(&app, "POST", "/projects/p1/presence", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send(&app, "GET", "/projects/p1/presence", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A token valid for a different project is rejected, not just a
+    // missing one.
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/projects/p2/presence",
+        Some(&token_for_p1),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_heartbeat_makes_an_installation_show_up_in_presence_ahead_of_one_that_never_sent_one() {
+    let app = test_app();
+    create_project(&app, "p1").await;
+    let token_a = invite_and_join(&app, "p1").await;
+
+    // A second installation joins but never sends a heartbeat.
+    let code_b = {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/admin/projects/p1/invitations",
+            Some(ADMIN_TOKEN),
+            Some(json!({ "label": "Installation B" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        body["code"].as_str().unwrap().to_string()
+    };
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/projects/p1/join",
+        None,
+        Some(json!({ "inviteCode": code_b, "label": "Installation B" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token_b = body["accessToken"].as_str().unwrap().to_string();
+
+    // Before any heartbeat, both installations are listed with no
+    // lastSeenAt rather than being absent.
+    let (status, body) = send(&app, "GET", "/projects/p1/presence", Some(&token_b), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body.as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry["lastSeenAt"].is_null()));
+
+    let (status, _) = send(&app, "POST", "/projects/p1/presence", Some(&token_a), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (_, body) = send(&app, "GET", "/projects/p1/presence", Some(&token_b), None).await;
+    let entries = body.as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    // The one that just sent a heartbeat sorts first.
+    assert_eq!(entries[0]["label"], "Installation A");
+    assert!(entries[0]["lastSeenAt"].is_string());
+    assert_eq!(entries[1]["label"], "Installation B");
+    assert!(entries[1]["lastSeenAt"].is_null());
+}

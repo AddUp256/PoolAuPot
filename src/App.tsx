@@ -159,6 +159,8 @@ import {
   listPendingSyncConflicts,
   resolveSyncConflict,
   publishPublicSnapshot,
+  sendSyncPresenceHeartbeat,
+  listSyncPresence,
   requestIdentityLink,
   resolveIdentityLinkRequest,
   pushLocalEvents,
@@ -199,6 +201,7 @@ import {
   type ProjectAutomationRulesSummary,
   type ProjectSummary,
   type ObsConnectionSummary,
+  type PresenceEntry,
   type PublicSnapshot,
   type PullRemoteEventsSummary,
   type SyncConflictSummary,
@@ -2355,6 +2358,7 @@ function SetupAssistant({
       <AssetLibraryPanel />
       <SyncPanel />
       <SyncConflictsPanel />
+      <SyncPresencePanel />
       <PublicViewPanel leaderboard={leaderboard} projectName={localProjects[0]?.name ?? "PoolAuPot"} />
       <SeasonsPanel projectId={localProjects[0]?.id ?? null} />
       <TemplatesPanel
@@ -3305,6 +3309,106 @@ export function SyncConflictsPanel() {
             )
           ) : null}
           {resolveError ? <small className="credential-test-error">{resolveError}</small> : null}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+type SyncPresenceLoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded"; entries: PresenceEntry[] }
+  | { status: "error"; message: string };
+
+const PRESENCE_REFRESH_INTERVAL_MS = 30_000;
+
+/**
+ * Shows which other installations joined to this project have recently
+ * checked in. Deliberately independent of SyncPanel's sync-mode interval:
+ * an organizer on "manual" sync should still show up as present while the
+ * app is open, so this sends its own heartbeat on a fixed cadence rather
+ * than piggybacking on push/pull.
+ */
+export function SyncPresencePanel() {
+  const [loadState, setLoadState] = useState<SyncPresenceLoadState>({ status: "idle" });
+
+  const refresh = useCallback(async () => {
+    try {
+      await sendSyncPresenceHeartbeat(SYNC_PROJECT_ID);
+      const entries = await listSyncPresence(SYNC_PROJECT_ID);
+      setLoadState({ status: "loaded", entries });
+    } catch (error) {
+      setLoadState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+
+    setLoadState({ status: "loading" });
+    void refresh();
+
+    const intervalId = window.setInterval(() => {
+      void refresh();
+    }, PRESENCE_REFRESH_INTERVAL_MS);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [refresh]);
+
+  return (
+    <div className="integration-credentials" aria-label="Présence des installations">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Présence</p>
+          <h3>Installations connectées</h3>
+        </div>
+        <Users size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Liste des installations ayant rejoint ce projet et la dernière fois qu&apos;elles se sont
+        signalées actives — indépendant du mode de synchronisation choisi.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour voir la
+          présence des autres installations.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() ? (
+        <>
+          {loadState.status === "loading" ? (
+            <p className="credentials-note">Chargement…</p>
+          ) : null}
+          {loadState.status === "error" ? (
+            <small className="credential-test-error">{loadState.message}</small>
+          ) : null}
+
+          {loadState.status === "loaded" ? (
+            <div className="local-export-list" aria-label="Liste des installations">
+              {loadState.entries.map((entry) => (
+                <div className="local-project-row" key={entry.label}>
+                  <div>
+                    <strong>{entry.label}</strong>
+                    <small>
+                      {entry.lastSeenAt
+                        ? `Vu(e) à ${new Date(entry.lastSeenAt).toLocaleTimeString()}`
+                        : "Jamais connecté"}
+                    </small>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </>
       ) : null}
     </div>

@@ -786,6 +786,33 @@ fn resolve_sync_conflict(
         .map_err(|error| error.to_string())
 }
 
+/// Signals to the sync server that this installation is currently active.
+/// Deliberately independent of `sync_mode` / push / pull — an organizer on
+/// "manual" sync should still be able to show up as present while the app
+/// is open, so this is its own command rather than piggybacking on
+/// `push_local_events` / `pull_remote_events`.
+#[tauri::command]
+async fn send_sync_presence_heartbeat(project_id: String) -> Result<(), String> {
+    let base_url = secrets::read_secret("sync", "baseUrl")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+    let access_token = secrets::read_secret("sync", "accessToken")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+
+    sync::send_presence_heartbeat(&base_url, &project_id, &access_token).await
+}
+
+/// Lists which installations joined to this project have sent a presence
+/// heartbeat, and when. See `send_sync_presence_heartbeat`.
+#[tauri::command]
+async fn list_sync_presence(project_id: String) -> Result<Vec<sync::PresenceEntry>, String> {
+    let base_url = secrets::read_secret("sync", "baseUrl")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+    let access_token = secrets::read_secret("sync", "accessToken")?
+        .ok_or_else(|| "sync server is not configured".to_string())?;
+
+    sync::list_presence(&base_url, &project_id, &access_token).await
+}
+
 /// Publishes a project's public view snapshot (Stage D — see
 /// `docs/roadmap.md`) to the configured sync server, overwriting whatever
 /// was published before. `snapshot` is passed through as opaque JSON —
@@ -906,6 +933,8 @@ pub fn run() {
             pull_remote_events,
             list_pending_sync_conflicts,
             resolve_sync_conflict,
+            send_sync_presence_heartbeat,
+            list_sync_presence,
             publish_public_snapshot
         ])
         .run(tauri::generate_context!())

@@ -1177,6 +1177,34 @@ export async function resolveSyncConflict(
   });
 }
 
+export interface PresenceEntry {
+  label: string;
+  lastSeenAt: string | null;
+}
+
+/**
+ * Signals to the sync server that this installation is currently active.
+ * Deliberately independent of sync mode / push / pull -- an organizer on
+ * "manual" sync should still be able to show up as present while the app
+ * is open. A no-op in web-preview mode.
+ */
+export async function sendSyncPresenceHeartbeat(projectId: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+
+  await invoke("send_sync_presence_heartbeat", { projectId });
+}
+
+/** Lists which installations joined to this project have sent a presence heartbeat, and when. */
+export async function listSyncPresence(projectId: string): Promise<PresenceEntry[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<PresenceEntry[]>("list_sync_presence", { projectId });
+}
+
 /** Allow-listed leaderboard row for the public view (Stage D) -- deliberately excludes participantId and anything else not needed to render a public leaderboard. */
 export interface PublicLeaderboardRow {
   displayName: string;

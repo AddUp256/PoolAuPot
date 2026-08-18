@@ -284,3 +284,41 @@ async fn a_published_public_snapshot_is_readable_by_anyone_with_no_access_token(
         .expect("view page request should complete");
     assert!(view_response.status().is_success());
 }
+
+/// End-to-end proof for presence/liveness: two installations join the same
+/// project, only one sends a heartbeat, and both installations (using
+/// either one's access token, since presence is authenticated but
+/// project-wide) see it listed ahead of the one that never checked in.
+#[tokio::test]
+async fn a_heartbeat_makes_an_installation_show_up_ahead_of_one_that_never_sent_one() {
+    let base_url = spawn_test_sync_server().await;
+    let project_id = "project_poolaupot";
+    let invite_code_a = create_project_and_invite(&base_url, project_id).await;
+    let token_a = sync::join(&base_url, project_id, &invite_code_a, "Installation A")
+        .await
+        .expect("installation A should be able to join");
+
+    let invite_code_b = create_invitation(&base_url, project_id, "Installation B invite").await;
+    let token_b = sync::join(&base_url, project_id, &invite_code_b, "Installation B")
+        .await
+        .expect("installation B should be able to join");
+
+    let before = sync::list_presence(&base_url, project_id, &token_b)
+        .await
+        .expect("listing presence before any heartbeat should succeed");
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|entry| entry.last_seen_at.is_none()));
+
+    sync::send_presence_heartbeat(&base_url, project_id, &token_a)
+        .await
+        .expect("installation A's heartbeat should succeed");
+
+    let after = sync::list_presence(&base_url, project_id, &token_b)
+        .await
+        .expect("listing presence after the heartbeat should succeed");
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].label, "Installation A");
+    assert!(after[0].last_seen_at.is_some());
+    assert_eq!(after[1].label, "Installation B");
+    assert!(after[1].last_seen_at.is_none());
+}

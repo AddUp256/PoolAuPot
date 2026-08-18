@@ -85,7 +85,29 @@ pub fn open(path: &Path) -> DbResult<Connection> {
         ",
     )?;
 
+    add_access_tokens_last_seen_column(&connection)?;
+
     Ok(connection)
+}
+
+/// `access_tokens` already existed in the wild before presence tracking
+/// was added, so this is a separate `ALTER TABLE` rather than part of the
+/// `CREATE TABLE IF NOT EXISTS` above (which only runs for a brand-new
+/// database). SQLite's `ALTER TABLE ADD COLUMN` has no `IF NOT EXISTS`
+/// form that the bundled SQLite version here accepts, so idempotency is
+/// done by hand: attempt the ALTER, and treat "duplicate column name" as
+/// success (the column is already there) while still propagating any
+/// other error.
+fn add_access_tokens_last_seen_column(connection: &Connection) -> DbResult<()> {
+    match connection.execute("ALTER TABLE access_tokens ADD COLUMN last_seen_at TEXT", []) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.contains("duplicate column name") =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn create_project(connection: &Connection, id: &str, name: &str, now: &str) -> DbResult<()> {
@@ -184,6 +206,49 @@ pub fn project_for_access_token(
             |row| row.get(0),
         )
         .optional()
+}
+
+pub fn touch_access_token_last_seen(
+    connection: &Connection,
+    token_hash: &str,
+    now: &str,
+) -> DbResult<()> {
+    connection.execute(
+        "UPDATE access_tokens SET last_seen_at = ?1 WHERE token_hash = ?2",
+        params![now, token_hash],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceEntry {
+    pub label: String,
+    pub last_seen_at: Option<String>,
+}
+
+/// Ordered most-recently-seen first. SQLite treats NULL as smaller than
+/// any other value, so `ORDER BY last_seen_at DESC` already puts
+/// installations that have never sent a heartbeat at the end without
+/// needing an explicit `NULLS LAST`.
+pub fn list_presence(connection: &Connection, project_id: &str) -> DbResult<Vec<PresenceEntry>> {
+    let mut statement = connection.prepare(
+        "SELECT label, last_seen_at FROM access_tokens
+         WHERE project_id = ?1
+         ORDER BY last_seen_at DESC, created_at ASC",
+    )?;
+    let rows = statement.query_map(params![project_id], |row| {
+        Ok(PresenceEntry {
+            label: row.get(0)?,
+            last_seen_at: row.get(1)?,
+        })
+    })?;
+
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row?);
+    }
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,4 +374,84 @@ pub fn find_public_snapshot(
             },
         )
         .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "poolaupot-sync-server-db-test-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    /// Regression test for the `ALTER TABLE ... ADD COLUMN` idempotency
+    /// hand-rolled in `add_access_tokens_last_seen_column`: opening the
+    /// same database file twice (as happens on every server restart)
+    /// must not fail the second time just because the column is already
+    /// there.
+    #[test]
+    fn opening_the_same_database_twice_does_not_fail_on_the_second_alter_table() {
+        let path = temp_db_path();
+
+        open(&path).expect("first open should create the schema");
+        open(&path).expect("second open should not fail on the already-added column");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn presence_is_updated_by_a_heartbeat_and_listed_most_recent_first() {
+        let path = temp_db_path();
+        let connection = open(&path).expect("database should open");
+
+        create_project(
+            &connection,
+            "p1",
+            "Test project",
+            "2026-08-19T10:00:00.000Z",
+        )
+        .expect("project should create");
+        create_access_token(
+            &connection,
+            "hash_a",
+            "p1",
+            "Installation A",
+            "2026-08-19T10:00:00.000Z",
+        )
+        .expect("token A should create");
+        create_access_token(
+            &connection,
+            "hash_b",
+            "p1",
+            "Installation B",
+            "2026-08-19T10:00:01.000Z",
+        )
+        .expect("token B should create");
+
+        // Before any heartbeat, both installations show up with no
+        // last_seen_at rather than being missing entirely.
+        let before = list_presence(&connection, "p1").expect("presence should list");
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|entry| entry.last_seen_at.is_none()));
+
+        touch_access_token_last_seen(&connection, "hash_b", "2026-08-19T10:05:00.000Z")
+            .expect("heartbeat should update");
+
+        let after = list_presence(&connection, "p1").expect("presence should list");
+        assert_eq!(after.len(), 2);
+        // The one with a heartbeat sorts first, even though it was
+        // created after the other.
+        assert_eq!(after[0].label, "Installation B");
+        assert_eq!(
+            after[0].last_seen_at,
+            Some("2026-08-19T10:05:00.000Z".to_string())
+        );
+        assert_eq!(after[1].label, "Installation A");
+        assert!(after[1].last_seen_at.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
