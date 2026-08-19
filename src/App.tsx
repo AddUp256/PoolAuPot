@@ -142,6 +142,7 @@ import {
   getDiagnosticsBundle,
   getProjectAssetLinks,
   banParticipant,
+  getInstallationAcquisitionMode,
   getProjectAutomationRules,
   getProjectLeaderboardSettings,
   getProjectNormalizationSettings,
@@ -153,6 +154,7 @@ import {
   updateProjectSyncMode,
   liftParticipantBan,
   listActiveProjectBanEvents,
+  listenForLocalApiCommands,
   listIdentityLinkRequests,
   listLocalExports,
   listLocalOfficialDrawAuditExports,
@@ -166,6 +168,7 @@ import {
   getProjectFeatureManifest,
   previewParticipantCsv,
   readIntegrationSecret,
+  setInstallationAcquisitionMode,
   readOfficialDrawAuditExport,
   renameParticipant,
   readDatabaseHealth,
@@ -192,6 +195,7 @@ import {
   updateProjectLeaderboardSettings,
   updateProjectNormalizationSettings,
   updateParticipantStatus,
+  type AcquisitionMode,
   type AssetLibrarySlotId,
   type AssetLinkConfig,
   type ApplyChatCommandSummary,
@@ -213,6 +217,7 @@ import {
   type ImportSummary,
   type LeaderboardSettings,
   type LeaderboardTieBreaker,
+  type LocalApiCommandEvent,
   type LocalExportSummary,
   type LocalParticipantSummary,
   type LocalQueueEntrySummary,
@@ -673,6 +678,10 @@ export function App() {
   const [projectSeasons, setProjectSeasons] = useState<SeasonSummary[]>([]);
   const [activeBanEvents, setActiveBanEvents] = useState<BanEventSummary[]>([]);
   const [banMutation, setBanMutation] = useState<string | null>(null);
+  // UX-R11: live awareness of the local HTTP API being used by an
+  // external tool (Streamer.bot, Mix It Up, a script) -- capped so it
+  // stays a glance-able strip, not a growing log.
+  const [localApiActivity, setLocalApiActivity] = useState<LocalApiCommandEvent[]>([]);
   const [identityPlatform, setIdentityPlatform] = useState<IdentityPlatform>("twitch");
   const [identityDisplayName, setIdentityDisplayName] = useState("");
   const [identityStableId, setIdentityStableId] = useState("");
@@ -999,6 +1008,23 @@ export function App() {
 
   useEffect(() => {
     void refreshPersistenceHealth();
+  }, []);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+
+    void listenForLocalApiCommands((event) => {
+      setLocalApiActivity((current) => [event, ...current].slice(0, 5));
+      // Whichever project the command targeted, a full refresh keeps the
+      // Control Room in sync with whatever the external tool just did --
+      // refreshPersistenceHealth() already falls back sensibly when no
+      // specific project id is given.
+      void refreshPersistenceHealth();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => unlisten?.();
   }, []);
 
   useEffect(() => {
@@ -2173,6 +2199,19 @@ export function App() {
             requests={identityLinkRequests}
             onResolve={handleResolveIdentityLinkRequest}
           />
+        ) : null}
+
+        {workspaceView === "control" && localApiActivity.length > 0 ? (
+          <div className="local-api-activity" aria-label="Activité de l'API locale">
+            <Wrench size={16} aria-hidden="true" />
+            <span>
+              {localApiActivity.length} commande(s) reçue(s) via l&apos;API locale :{" "}
+              {localApiActivity.map((event) => event.endpoint).join(", ")}
+            </span>
+            <button type="button" className="link-button" onClick={() => setLocalApiActivity([])}>
+              Effacer
+            </button>
+          </div>
         ) : null}
 
         {workspaceView === "control" ? (
@@ -3756,6 +3795,7 @@ function SetupAssistant({
         </div>
       ) : null}
 
+      <InstallationSettingsPanel />
       <IntegrationCredentialsPanel />
       <AssetLibraryPanel />
       <SyncPanel />
@@ -4997,6 +5037,74 @@ export function DiagnosticsPanel() {
           </span>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+const acquisitionModeLabels: Record<AcquisitionMode, string> = {
+  direct: "Direct (Twitch/YouTube intégré)",
+  streamerbot: "Streamer.bot",
+  mixitup: "Mix It Up"
+};
+
+/// UX-R11: which tool this *installation* (this machine only, never
+/// synced -- mission §21) expects to relay chat/queue commands from.
+/// Purely a label today: it doesn't yet gate which commands the local
+/// HTTP API accepts, it just tells the rest of the UI (and, later,
+/// support diagnostics) what the organizer says they're using.
+export function InstallationSettingsPanel() {
+  const [mode, setMode] = useState<AcquisitionMode | null>(null);
+  const [saveNote, setSaveNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    void getInstallationAcquisitionMode().then((value) => {
+      if (value) {
+        setMode(value);
+      }
+    });
+  }, []);
+
+  async function handleChange(nextMode: AcquisitionMode) {
+    setMode(nextMode);
+    const result = await setInstallationAcquisitionMode(nextMode);
+    setSaveNote(
+      result
+        ? `Source réglée sur ${acquisitionModeLabels[result]}`
+        : "Indisponible en prévisualisation web."
+    );
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Mon installation">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Installation</p>
+          <h3>Mon installation</h3>
+        </div>
+        <Wrench size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Quelle source cette installation utilise pour recevoir les commandes de chat et de file
+        d&apos;attente : la lecture directe intégrée, ou un outil d&apos;automatisation externe
+        (Streamer.bot, Mix It Up) qui relaie ses commandes via l&apos;API locale
+        (<code>http://127.0.0.1:4243</code>, jamais exposée au réseau). Ce réglage reste sur
+        cette machine, il n&apos;est jamais synchronisé avec les autres organisateurs.
+      </p>
+      <div className="segmented-control" aria-label="Source d'acquisition">
+        {(Object.entries(acquisitionModeLabels) as [AcquisitionMode, string][]).map(
+          ([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              className={mode === value ? "selected" : ""}
+              onClick={() => void handleChange(value)}
+            >
+              {label}
+            </button>
+          )
+        )}
+      </div>
+      {saveNote ? <small className="credential-test-success">{saveNote}</small> : null}
     </div>
   );
 }

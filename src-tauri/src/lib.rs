@@ -1,6 +1,7 @@
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+pub mod local_api;
 mod oauth;
 mod obs;
 mod secrets;
@@ -428,6 +429,21 @@ fn list_active_project_ban_events(
 ) -> Result<Vec<storage::BanEventSummary>, String> {
     let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
     storage::list_active_project_ban_events(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_installation_acquisition_mode(app: tauri::AppHandle) -> Result<String, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::get_installation_acquisition_mode(&path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_installation_acquisition_mode(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<String, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::set_installation_acquisition_mode(&path, &mode).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -976,6 +992,38 @@ pub fn run() {
                 let _ = handle.emit("oauth://deep-link", urls);
             });
 
+            // UX-R11: the local HTTP API for Streamer.bot/Mix It Up and
+            // other automation tools -- see local_api.rs for scope and
+            // the 127.0.0.1-only trust boundary. local_api.rs itself has
+            // no tauri dependency (so tests/local_api_integration.rs can
+            // exercise it as a plain HTTP service); the event-emitting
+            // glue lives here instead.
+            if let Ok(database_path) = storage::app_database_path(app.handle()) {
+                let event_handle = app.handle().clone();
+                let local_api_state = local_api::LocalApiState {
+                    database_path,
+                    on_command: Some(std::sync::Arc::new(move |endpoint: &str, payload| {
+                        let _ = event_handle.emit(
+                            "local-api://command",
+                            serde_json::json!({ "endpoint": endpoint, "payload": payload }),
+                        );
+                    })),
+                };
+
+                tauri::async_runtime::spawn(async move {
+                    let addr =
+                        std::net::SocketAddr::from(([127, 0, 0, 1], local_api::LOCAL_API_PORT));
+                    match tokio::net::TcpListener::bind(addr).await {
+                        Ok(listener) => {
+                            let _ = local_api::serve(listener, local_api_state).await;
+                        }
+                        Err(error) => {
+                            eprintln!("local API: failed to bind {addr}: {error}");
+                        }
+                    }
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1015,6 +1063,8 @@ pub fn run() {
             lift_participant_ban,
             list_participant_bans,
             list_active_project_ban_events,
+            get_installation_acquisition_mode,
+            set_installation_acquisition_mode,
             rename_participant,
             delete_or_archive_participant,
             export_project_to_app_data,

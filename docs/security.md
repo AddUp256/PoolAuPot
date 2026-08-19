@@ -87,6 +87,48 @@ documentation when their adapter is built, not guessed at.
 
 The UI may show non-sensitive chat integration state such as mock mode, disconnected live adapters and missing permission names. It must not show or persist OAuth tokens, refresh tokens, cookies or raw account secrets.
 
+## Local HTTP API (UX-R11)
+
+A minimal HTTP server (`src-tauri/src/local_api.rs`) lets external
+automation tools on the same machine (Streamer.bot, Mix It Up, a curl
+script) read project state and trigger a small set of operational
+actions without going through the Tauri IPC bridge, which only the
+desktop window itself can reach.
+
+- **Binding:** `127.0.0.1:4243` only. Never binds `0.0.0.0` or any
+  other interface, so it is unreachable from the network — the trust
+  boundary is "anything already running on this machine", the same
+  boundary every other loopback-only local tool relies on.
+- **No authentication.** Deliberate: since the server is unreachable
+  from outside the machine, adding a token would only protect against
+  other processes already running as the same OS user — who could read
+  the token from disk anyway. Revisit if a future version adds a way to
+  expose the server beyond loopback (not planned).
+- **Endpoints (first pass, deliberately minimal):**
+  `GET /api/status`, `GET /api/leaderboard`, `GET /api/current-match`,
+  `POST /api/queue/open`, `POST /api/queue/close`, `POST /api/result`.
+  `POST /api/draw` returns `501 Not Implemented` honestly — the
+  weighted-draw engine (`src/domain/drawEngine.ts`) exists only in the
+  frontend's TypeScript, so this endpoint doesn't fabricate a draw it
+  can't actually compute.
+- **No secrets exposed.** These endpoints only ever return project
+  data already visible in the desktop UI (participant names, match
+  results, leaderboard standings) — never OAuth tokens, sync access
+  tokens, or filesystem paths. `/api/leaderboard` uses a fixed,
+  simplified scoring (win/draw/loss points) rather than the frontend's
+  configurable tie-breakers, to avoid duplicating that business logic
+  in Rust for a first pass.
+- **Activity awareness, not authorization.** Every mutating call emits
+  a `local-api://command` Tauri event so the desktop window (if open)
+  shows the operator that an external tool just acted — see the
+  Control Room's activity strip in `src/App.tsx`. This is
+  informational, not a permission gate: anything on the machine that
+  can reach `127.0.0.1:4243` can already call these endpoints.
+- **Tested like `sync-server`:** real integration tests
+  (`src-tauri/tests/local_api_integration.rs`) spin up the actual axum
+  router against a real temp SQLite database and issue real HTTP
+  requests, rather than asserting against mocked responses.
+
 ## Logs and Diagnostics
 
 Diagnostic bundles should include version, platform, non-sensitive integration states and errors. They must redact tokens, OAuth refresh data, cookies, local account identifiers and private filesystem paths unless the user explicitly chooses otherwise.

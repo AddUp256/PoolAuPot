@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use unicode_normalization::UnicodeNormalization;
 
 const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
-const LATEST_SCHEMA_VERSION: i64 = 9;
+const LATEST_SCHEMA_VERSION: i64 = 10;
 
 struct Migration {
     version: i64,
@@ -328,6 +328,13 @@ CREATE TABLE IF NOT EXISTS participant_ban_events (
 
 CREATE INDEX IF NOT EXISTS participant_ban_events_participant_idx
   ON participant_ban_events(project_id, participant_id, lifted_at);
+"#,
+    },
+    Migration {
+        version: 10,
+        name: "installation_acquisition_mode",
+        sql: r#"
+ALTER TABLE installations ADD COLUMN acquisition_mode TEXT NOT NULL DEFAULT 'direct';
 "#,
     },
 ];
@@ -5697,6 +5704,143 @@ fn find_primary_season_id(
         .map_err(StorageError::from)
 }
 
+const LOCAL_INSTALLATION_ID: &str = "install_local";
+
+fn validate_acquisition_mode(mode: &str) -> StorageResult<String> {
+    match mode {
+        "direct" | "streamerbot" | "mixitup" => Ok(mode.to_string()),
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown acquisition mode {mode}"
+        ))),
+    }
+}
+
+/// Which tool this *installation* (this one machine, never synced to
+/// other organizers -- see docs/ux-corrective-roadmap.md UX-R11 and
+/// mission §21) expects to receive chat/queue commands from: PoolAuPot's
+/// own direct chat reading, or an external automation tool (Streamer.bot,
+/// Mix It Up) relaying commands through the new local HTTP API instead.
+/// Purely informational today -- it labels the source in the UI, it
+/// doesn't yet gate which commands are accepted.
+pub fn get_installation_acquisition_mode(path: &Path) -> StorageResult<String> {
+    let connection = open_initialized_connection(path)?;
+
+    connection
+        .query_row(
+            "SELECT acquisition_mode FROM installations WHERE id = ?1",
+            params![LOCAL_INSTALLATION_ID],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StorageError::from)
+        .map(|mode| mode.unwrap_or_else(|| "direct".to_string()))
+}
+
+pub fn set_installation_acquisition_mode(path: &Path, mode: &str) -> StorageResult<String> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let mode = validate_acquisition_mode(mode)?;
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at, acquisition_mode)
+         VALUES (?1, ?2, ?3, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET acquisition_mode = excluded.acquisition_mode, last_seen_at = excluded.last_seen_at",
+        params![LOCAL_INSTALLATION_ID, "Installation locale", now, mode],
+    )?;
+    transaction.commit()?;
+
+    Ok(mode)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueStateSummary {
+    pub queue_id: String,
+    pub project_id: String,
+    pub season_id: String,
+    pub state: String,
+}
+
+/// Opens (or creates, if none exists yet for the project's primary
+/// season) the participation queue -- used by the local HTTP API
+/// (UX-R11) so an external tool (Streamer.bot, Mix It Up, a curl
+/// script) has a real, persisted way to open registration independent
+/// of whatever the desktop window's own session state currently shows.
+/// See docs/ux-corrective-roadmap.md UX-R11 for why this is
+/// deliberately a separate, additive capability rather than a rewrite
+/// of the Control Room's own (still ephemeral, main-window-only)
+/// participation toggle.
+pub fn open_participation_queue(path: &Path, project_id: &str) -> StorageResult<QueueStateSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let transaction = connection.transaction()?;
+    let (queue_id, season_id) = match find_any_participation_queue(&transaction, project_id)? {
+        Some(existing) => existing,
+        None => find_or_create_open_participation_queue(&transaction, project_id, &now)?,
+    };
+    transaction.execute(
+        "UPDATE participation_queues SET state = 'open', opened_at = ?1, updated_at = ?1 WHERE id = ?2",
+        params![now, queue_id],
+    )?;
+    transaction.commit()?;
+
+    Ok(QueueStateSummary {
+        queue_id,
+        project_id: project_id.to_string(),
+        season_id,
+        state: "open".to_string(),
+    })
+}
+
+/// Closes the currently-open participation queue, if any. A no-op
+/// (returns the already-closed state of the most recent queue) when
+/// nothing is open -- there's nothing meaningful to "conflict" with
+/// here, closing twice is always safe.
+pub fn close_participation_queue(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<QueueStateSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let transaction = connection.transaction()?;
+    let open_queue = find_open_participation_queue(&transaction, project_id)?;
+
+    let (queue_id, season_id) = match open_queue {
+        Some((queue_id, season_id)) => {
+            transaction.execute(
+                "UPDATE participation_queues SET state = 'closed', closed_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, queue_id],
+            )?;
+            (queue_id, season_id)
+        }
+        None => {
+            let season_id = find_primary_season_id(&transaction, project_id)?.ok_or_else(|| {
+                StorageError::NotFound(format!("active season for project {project_id}"))
+            })?;
+            (String::new(), season_id)
+        }
+    };
+    transaction.commit()?;
+
+    Ok(QueueStateSummary {
+        queue_id,
+        project_id: project_id.to_string(),
+        season_id,
+        state: "closed".to_string(),
+    })
+}
+
 fn find_open_participation_queue(
     connection: &Connection,
     project_id: &str,
@@ -5708,6 +5852,30 @@ fn find_open_participation_queue(
             FROM participation_queues
             WHERE project_id = ?1 AND state = 'open'
             ORDER BY opened_at DESC, created_at DESC
+            LIMIT 1
+            ",
+            params![project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+/// Unlike `find_open_participation_queue`, this doesn't filter by
+/// state -- used by `open_participation_queue` (UX-R11) to *reopen* an
+/// existing (possibly closed) queue instead of creating a duplicate one
+/// every time an external tool calls the local API.
+fn find_any_participation_queue(
+    connection: &Connection,
+    project_id: &str,
+) -> StorageResult<Option<(String, String)>> {
+    connection
+        .query_row(
+            "
+            SELECT id, season_id
+            FROM participation_queues
+            WHERE project_id = ?1
+            ORDER BY created_at DESC
             LIMIT 1
             ",
             params![project_id],
@@ -12538,6 +12706,93 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, active.ban_event.id);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn opening_a_participation_queue_creates_one_when_none_exists() {
+        let path = test_database_path("open_participation_queue_creates");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let opened =
+            open_participation_queue(&path, "project_poolaupot").expect("open should pass");
+
+        assert_eq!(opened.state, "open");
+        assert_eq!(opened.season_id, "season_ygo_2026");
+        assert!(!opened.queue_id.is_empty());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn closing_then_reopening_a_participation_queue_reuses_it() {
+        let path = test_database_path("close_reopen_participation_queue");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let opened =
+            open_participation_queue(&path, "project_poolaupot").expect("open should pass");
+        let closed =
+            close_participation_queue(&path, "project_poolaupot").expect("close should pass");
+
+        assert_eq!(closed.state, "closed");
+        assert_eq!(closed.queue_id, opened.queue_id);
+
+        let reopened =
+            open_participation_queue(&path, "project_poolaupot").expect("reopen should pass");
+
+        assert_eq!(reopened.state, "open");
+        assert_eq!(reopened.queue_id, opened.queue_id);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn closing_a_participation_queue_that_was_never_open_is_a_safe_no_op() {
+        let path = test_database_path("close_participation_queue_never_open");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let closed =
+            close_participation_queue(&path, "project_poolaupot").expect("close should pass");
+
+        assert_eq!(closed.state, "closed");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn installation_acquisition_mode_defaults_to_direct() {
+        let path = test_database_path("acquisition_mode_default");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let mode = get_installation_acquisition_mode(&path).expect("read should pass");
+
+        assert_eq!(mode, "direct");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn installation_acquisition_mode_round_trips() {
+        let path = test_database_path("acquisition_mode_round_trip");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        set_installation_acquisition_mode(&path, "streamerbot").expect("set should pass");
+        let mode = get_installation_acquisition_mode(&path).expect("read should pass");
+
+        assert_eq!(mode, "streamerbot");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn installation_acquisition_mode_rejects_unknown_values() {
+        let path = test_database_path("acquisition_mode_invalid");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let result = set_installation_acquisition_mode(&path, "obs-mock-remote");
+
+        assert!(result.is_err());
 
         cleanup_database_files(&path);
     }

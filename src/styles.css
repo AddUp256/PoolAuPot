@@ -387,6 +387,24 @@ h2 {
   gap: 6px;
 }
 
+/* UX-R11: live awareness that an external tool called the local API. */
+.local-api-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid #bae6fd;
+  border-radius: 8px;
+  background: #f0f9ff;
+  color: #0369a1;
+  font-size: 0.86rem;
+  font-weight: 650;
+}
+
+.local-api-activity span {
+  flex: 1;
+}
+
 .icon-command:disabled {
   cursor: not-allowed;
   opacity: 0.48;

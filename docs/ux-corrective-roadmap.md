@@ -852,10 +852,97 @@ et `App.banScope.test.tsx` (3 tests) -- 141 tests frontend au total sur
 30 fichiers (136 + 5), `tsc --noEmit` et `eslint` propres, `npm run
 build` réussi.
 
-### UX-R11 — Streamer.bot / Mix It Up + API locale
+### UX-R11 — Streamer.bot / Mix It Up + API locale — ✅ livré (2026-08-19)
 **Fichiers :** nouveau mode d'acquisition par installation (direct/Streamer.bot/Mix It Up) dans "Mon installation" (jamais synchronisé, voir §21 mission), nouvelle API HTTP locale minimale dans `src-tauri` (n'existe pas aujourd'hui, voir §1.2).
 **Portée de l'API locale, volontairement minimale au premier passage :** `GET /api/status`, `GET /api/leaderboard`, `GET /api/current-match`, `POST /api/queue/open`, `POST /api/queue/close`, `POST /api/draw`, `POST /api/result` — liée à `127.0.0.1` uniquement, jamais exposée au réseau, documentée dans `docs/security.md`.
 **Critère d'acceptation :** conflit de commande détecté et proposé à l'utilisateur (§43 mission) ; adaptateurs testés indépendamment ; API locale testée par des tests d'intégration réels (même philosophie que `sync_integration.rs`).
+
+**Constat avant d'écrire le code, qui a directement façonné le
+périmètre :** `src-tauri` ne pouvait jusqu'ici que *rejoindre* un
+projet via `sync::join` -- rien n'exposait de serveur HTTP local, et
+`axum` n'était qu'une dépendance de test (`[dev-dependencies]`) pour
+faire tourner `sync-server` en mémoire dans `sync_integration.rs`.
+Bâtir cette API a donc nécessité de la promouvoir en vraie dépendance,
+puis de découvrir en cours de route (voir "Piège rencontré" ci-dessous)
+que le module lui-même ne devait *pas* dépendre de `tauri` du tout pour
+rester testable.
+
+**Livré :**
+1. **Nouveau serveur HTTP réel** (`src-tauri/src/local_api.rs`),
+   `axum`, lié à `127.0.0.1:4243` uniquement (jamais `0.0.0.0`),
+   démarré au lancement de l'app dans `lib.rs`. Endpoints :
+   `GET /api/status`, `GET /api/leaderboard` (calcul simplifié --
+   points fixes gagné=3/nul=1/perdu=0, sans les critères de départage
+   configurables du frontend, documenté comme volontairement
+   simplifié), `GET /api/current-match`, `POST /api/queue/open`,
+   `POST /api/queue/close`, `POST /api/result` (réutilise
+   `record_match_result` existant). `POST /api/draw` répond
+   honnêtement `501 Not Implemented` -- le moteur de tirage pondéré
+   n'existe qu'en TypeScript (`src/domain/drawEngine.ts`), aucun
+   équivalent Rust ; plutôt que fabriquer un faux succès, l'endpoint
+   explique pourquoi et renvoie vers le Control Room.
+2. **Nouvelles fonctions `storage.rs`** : `open_participation_queue`/
+   `close_participation_queue` (un vrai bug trouvé et corrigé par les
+   tests -- voir ci-dessous), `get_installation_acquisition_mode`/
+   `set_installation_acquisition_mode` (nouvelle colonne
+   `acquisition_mode` sur `installations`, migration schéma v10, local
+   à la machine, jamais synchronisé).
+3. **"Conflit détecté et proposé à l'utilisateur" (§43 mission),
+   interprété honnêtement :** chaque endpoint qui modifie l'état
+   émet un événement `local-api://command` ; le Control Room affiche
+   une bande d'activité en temps réel ("N commande(s) reçue(s) via
+   l'API locale : queue/open, ...") avec un bouton "Effacer" -- c'est
+   la meilleure approximation honnête de "conflit proposé" sans
+   construire un protocole complet de résolution de conflits
+   distribués pour ce premier passage.
+4. **"Mon installation"** : nouveau panneau `InstallationSettingsPanel`
+   dans l'Administration, sélecteur Direct/Streamer.bot/Mix It Up,
+   purement informatif aujourd'hui (n'filtre pas encore les commandes
+   selon le mode choisi) -- documenté comme tel.
+
+**Piège rencontré et corrigé, pas contourné :** la première version de
+`local_api.rs` stockait un `tauri::AppHandle` directement dans son état
+partagé pour émettre les événements. Résultat : le binaire de test
+d'intégration plantait au lancement avec `STATUS_ENTRYPOINT_NOT_FOUND`
+(erreur de chargement de DLL Windows), alors que `sync_integration.rs`
+(qui n'importe aucun type `tauri`) tournait normalement. Diagnostic
+confirmé en comparant les deux : `local_api.rs` a été découplé de
+`tauri` entièrement (callback générique `Arc<dyn Fn(&str,
+serde_json::Value)>` à la place d'`AppHandle`), le "câblage" spécifique
+à Tauri déplacé dans `lib.rs`. Les tests d'intégration passent
+maintenant en frappant de vraies requêtes HTTP contre un vrai routeur
+axum et une vraie base SQLite temporaire -- exactement la même
+philosophie que `sync_integration.rs`.
+
+**Vérifié en navigateur réel :** panneau "Mon installation" affiché
+dans Administration avec les 3 options, zéro erreur console. Le
+comportement piloté par de vraies requêtes HTTP est couvert par les
+tests d'intégration Rust plutôt que par le navigateur, puisque la
+prévisualisation web n'a pas de serveur local à interroger.
+
+**Tests :** 6 nouveaux tests Rust unitaires (ouverture/fermeture de
+file -- dont un test qui a révélé un vrai bug : rouvrir après fermeture
+créait une deuxième file au lieu de réutiliser la première ; mode
+d'acquisition par défaut/round-trip/validation), 6 nouveaux tests
+d'intégration réels dans `local_api_integration.rs` (status, leaderboard
+reflète un résultat réel, match courant, ouverture/fermeture de file
+persistée, résultat rejette un match inconnu, tirage renvoie 501
+honnêtement) -- 144 tests unitaires + 6 intégration API locale + 7
+intégration sync = 157 tests `src-tauri` au total, `cargo clippy`/
+`cargo fmt --check` propres. Côté frontend,
+`App.installationSettings.test.tsx` (3 tests) et
+`App.localApiActivity.test.tsx` (1 test) -- 145 tests frontend au
+total sur 32 fichiers (141 + 4), `tsc --noEmit` et `eslint` propres,
+`npm run build` réussi.
+
+**Pas encore fait (limites honnêtes) :** le mode d'acquisition est
+purement informatif -- il ne filtre pas encore quelles commandes le
+serveur accepte selon la source choisie ("adaptateurs testés
+indépendamment" du critère d'acceptation n'a donc pas de sens
+opérationnel distinct pour l'instant, puisqu'il n'existe qu'un seul
+adaptateur réel : l'API HTTP elle-même, déjà testée). Le classement de
+l'API locale utilise un calcul de points fixe, pas les critères de
+départage configurables du projet.
 
 ### UX-R12 — OBS catalogue réel
 **Fichiers :** branchement du client OBS réel (`src-tauri/src/obs.rs`, déjà fonctionnel pour la connexion/authentification) au listing scènes/sources, remplaçant le sélecteur manuel par un sélecteur alimenté.

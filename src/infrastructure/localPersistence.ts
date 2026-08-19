@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { AutomationRule } from "../domain/automation";
 
 type PersistenceMode = "checking" | "tauri-sqlite" | "web-preview";
@@ -958,6 +959,48 @@ export async function listActiveProjectBanEvents(projectId: string): Promise<Ban
   }
 
   return invoke<BanEventSummary[]>("list_active_project_ban_events", { projectId });
+}
+
+// UX-R11: which tool this installation expects to receive chat/queue
+// commands from -- PoolAuPot's own direct reading, or an external
+// automation tool relaying commands through the local HTTP API
+// (see src-tauri/src/local_api.rs). Local-only, never synced.
+export type AcquisitionMode = "direct" | "streamerbot" | "mixitup";
+
+export async function getInstallationAcquisitionMode(): Promise<AcquisitionMode | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<AcquisitionMode>("get_installation_acquisition_mode");
+}
+
+export async function setInstallationAcquisitionMode(
+  mode: AcquisitionMode
+): Promise<AcquisitionMode | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<AcquisitionMode>("set_installation_acquisition_mode", { mode });
+}
+
+export interface LocalApiCommandEvent {
+  endpoint: string;
+  payload: unknown;
+}
+
+/** Subscribes to the local HTTP API's activity notifications (UX-R11) --
+ * a live signal that an external tool just called in, shown in the
+ * Control Room. Returns an unsubscribe function; a no-op outside Tauri. */
+export async function listenForLocalApiCommands(
+  callback: (event: LocalApiCommandEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+
+  return listen<LocalApiCommandEvent>("local-api://command", (event) => callback(event.payload));
 }
 
 export async function renameParticipant(

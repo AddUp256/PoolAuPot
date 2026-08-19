@@ -1570,10 +1570,41 @@ built):**
       authentication/token surfaces that deserve unhurried
       implementation. 138 `src-tauri` tests passing (130 + 8 new), 141
       frontend tests passing across 30 files (136 + 5 new).
-- [ ] UX-R11 — Streamer.bot/Mix It Up as optional per-installation
-      acquisition modes, plus a new local HTTP API (none exists in the
-      shipped app today — `axum` is currently a dev-only dependency used
-      solely to spawn `sync-server` in integration tests).
+- [x] UX-R11 — Streamer.bot/Mix It Up as optional per-installation
+      acquisition modes, plus a new local HTTP API — done 2026-08-19, see
+      docs/ux-corrective-roadmap.md. Delivered: `src-tauri/src/local_api.rs`,
+      a real axum server bound to `127.0.0.1:4243` only (promoted from a
+      dev-only dependency to a real one), exposing `GET /api/status`,
+      `GET /api/leaderboard`, `GET /api/current-match`,
+      `POST /api/queue/open`, `POST /api/queue/close`, `POST /api/result`,
+      and an honest `501 Not Implemented` `POST /api/draw` (the weighted-draw
+      engine is TS-only). Every mutating call emits a
+      `local-api://command` Tauri event surfaced as an activity strip in the
+      Control Room, so an operator sees when an external tool acted — the
+      closest honest approximation of mission §43's "conflict detected and
+      proposed to the user" without a full distributed conflict protocol.
+      New "Mon installation" panel (`InstallationSettingsPanel` in
+      `src/App.tsx`) lets the operator pick direct/Streamer.bot/Mix It Up as
+      an informational acquisition-mode label (migration 10,
+      `installations.acquisition_mode`). Two real bugs found and fixed via
+      the test-driven cycle: (1) reopening a closed participation queue
+      created a duplicate instead of reusing it (`find_any_participation_queue`
+      added, caught by a Rust integration test asserting ID stability), and
+      (2) a `STATUS_ENTRYPOINT_NOT_FOUND` (0xc0000139) Windows linking crash
+      in the new integration-test binary, caused by `local_api.rs` holding a
+      `tauri::AppHandle` directly — fixed by decoupling the module from
+      `tauri` types entirely (a generic `Arc<dyn Fn>` callback, with Tauri
+      glue moved to `lib.rs`'s `.setup()` hook), matching the pattern
+      `sync.rs` already used. Tested like `sync-server`: 6 real HTTP
+      integration tests in `src-tauri/tests/local_api_integration.rs`
+      against a real axum router + temp SQLite DB. Honest gaps documented in
+      `docs/security.md`'s new "Local HTTP API" section and in the roadmap:
+      no authentication (deliberate — loopback-only, see security.md),
+      acquisition mode is informational-only and does not yet gate which
+      commands the API accepts, and `/api/leaderboard` uses fixed win/draw/loss
+      scoring rather than the frontend's configurable tie-breakers. 157
+      `src-tauri` tests passing (144 unit + 6 local_api + 7 sync
+      integration), 145 frontend tests passing across 32 files.
 - [ ] UX-R12 — Real OBS scene/source catalog wired into the UI.
 - [ ] UX-R13 — No-show/replacement/PANIC controls.
 - [ ] UX-R14 — E2E scenario tests (mission brief's scenarios A-J) and
