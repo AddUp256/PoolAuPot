@@ -405,6 +405,13 @@ export interface RecordMatchResultInput {
   forfeitParticipantId?: string | null;
 }
 
+export interface ReplaceMatchParticipantSummary {
+  matchSummary: MatchSummary;
+  absentParticipantId: string;
+  replacementParticipantId: string;
+  eventId: string;
+}
+
 export type SecretNamespace = "twitch" | "youtube" | "obs" | "streamerbot" | "mixitup" | "sync";
 
 /** Named UI surfaces the opt-in Local Asset Library can fill with a local file. See docs/assets-inventory.md. */
@@ -629,6 +636,31 @@ export async function undoMatchResult(
   return invoke<RecordMatchResultSummary>("undo_match_result", {
     projectId,
     matchId
+  });
+}
+
+/**
+ * UX-R13: swaps a no-show out of a still-pending match for a substitute
+ * without touching the other participant or re-running the draw. See
+ * storage::replace_match_participant for the validation (pending match
+ * only, replacement must be an active participant not already on either
+ * side) and the audit trail this writes.
+ */
+export async function replaceMatchParticipant(
+  projectId: string,
+  matchId: string,
+  absentParticipantId: string,
+  replacementParticipantId: string
+): Promise<ReplaceMatchParticipantSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ReplaceMatchParticipantSummary>("replace_match_participant", {
+    projectId,
+    matchId,
+    absentParticipantId,
+    replacementParticipantId
   });
 }
 
@@ -1002,6 +1034,39 @@ export async function listenForLocalApiCommands(
   }
 
   return listen<LocalApiCommandEvent>("local-api://command", (event) => callback(event.payload));
+}
+
+/**
+ * UX-R13 PANIC control: toggles the flag the local HTTP API checks on
+ * every mutating request (queue open/close, results) -- external tools get
+ * an honest 503 while paused, but read-only endpoints keep working and the
+ * desktop app itself is completely unaffected. Purely in-memory on the
+ * Rust side, so there's nothing to lose: "Reprendre" just flips it back.
+ */
+export async function activatePanicMode(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+
+  await invoke("activate_panic_mode");
+  return true;
+}
+
+export async function deactivatePanicMode(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+
+  await invoke("deactivate_panic_mode");
+  return true;
+}
+
+export async function getPanicMode(): Promise<boolean | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<boolean>("get_panic_mode");
 }
 
 export async function renameParticipant(

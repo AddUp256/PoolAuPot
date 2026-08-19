@@ -405,6 +405,41 @@ h2 {
   flex: 1;
 }
 
+.panic-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.panic-control.active {
+  padding: 10px 12px;
+  border: 1px solid #fecdca;
+  border-radius: 8px;
+  background: #fff4f2;
+  color: var(--red);
+  font-weight: 650;
+}
+
+.panic-control.active span {
+  flex: 1;
+  font-size: 0.86rem;
+}
+
+.panic-note {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.compact-command.danger {
+  border-color: var(--red);
+  background: var(--red);
+  color: #ffffff;
+}
+
+.compact-command.danger:hover {
+  background: #96190f;
+}
+
 .icon-command:disabled {
   cursor: not-allowed;
   opacity: 0.48;
@@ -1824,6 +1859,25 @@ th {
   justify-content: flex-end;
   gap: 6px;
   max-width: 326px;
+}
+
+.match-no-show {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.match-no-show label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.8rem;
+  font-weight: 650;
+  color: var(--muted);
 }
 
 .match-status {

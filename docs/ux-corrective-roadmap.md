@@ -1046,6 +1046,114 @@ passants sur 33 fichiers (145 + 3 nouveaux), `npm run build` réussi.
 **Fichiers :** nouveaux statuts de présence sur `matches`/participation, action "remplacer" ciblée (ne relance pas tout le tirage), bouton PANIC suspendant les automatisations externes de façon réversible.
 **Critère d'acceptation :** remplacer un joueur absent conserve l'autre joueur du match (test direct) ; PANIC suspend sans perte de données puis "Reprendre" restaure l'état (test round-trip).
 
+#### ✅ livré (2026-08-19)
+
+**Constat avant implémentation :** l'engine avait déjà un mécanisme de
+forfait (`record_match_result` avec `resultType: "forfeit"`) mais celui-ci
+*termine* le match — il ne remplace pas un participant dans un match encore
+`pending`. Il n'existait aucun moyen de dire "ce joueur ne s'est pas
+présenté, remplace-le par quelqu'un d'autre sans clôturer le match ni
+relancer le tirage". Côté "automatisations externes", la seule surface
+externe réelle de l'app est l'API HTTP locale (UX-R11) — il n'existe pas
+d'autre canal d'automatisation déclenché sans clic humain (le chat est
+mock-only, les règles automation s'arment manuellement) — donc PANIC a été
+scopé précisément sur cette surface plutôt que sur un concept vague
+d'"automatisations".
+
+**Livré — remplacement ciblé :**
+- `src-tauri/src/storage.rs` : nouvelle fonction
+  `replace_match_participant(path, project_id, match_id,
+  absent_participant_id, replacement_participant_id)`. Valide que le match
+  est encore `pending` (un match terminé se corrige via
+  `record_match_result`/`undo_match_result`, pas via un remplacement), que
+  le participant absent fait bien partie du match, que le remplaçant est un
+  participant actif du même projet distinct des deux côtés du match, puis
+  met à jour uniquement le côté concerné (`participant_a_id` OU
+  `participant_b_id`) — l'autre participant n'est jamais touché. Écrit un
+  événement d'audit `match.participant_replaced` (mêmes garanties que le
+  reste de l'event sourcing : `actor_id`, `installation_id`,
+  `occurred_at`). Exposé comme commande Tauri `replace_match_participant`
+  et wrapper `replaceMatchParticipant()`.
+- `src/App.tsx` : nouveau composant `MatchNoShowControl` sous chaque match
+  `pending` dans le panneau Matchs — deux `<select>` ("Absent" / "Remplaçant",
+  ce dernier limité aux participants actifs qui ne sont pas déjà dans ce
+  match) et un bouton "Remplacer". Ne s'affiche pas s'il n'existe aucun
+  remplaçant éligible (liste vide), plutôt que d'afficher un contrôle qui ne
+  peut jamais réussir.
+
+**Livré — PANIC :**
+- `src-tauri/src/local_api.rs` : `LocalApiState` porte désormais
+  `paused: Arc<AtomicBool>`, vérifié par un nouveau garde
+  `ensure_not_paused` en tête de chaque endpoint mutant
+  (`/api/queue/open`, `/api/queue/close`, `/api/result`) — retourne un
+  `503 Service Unavailable` honnête avec un message explicite quand actif.
+  Les endpoints de lecture (`/api/status`, `/api/leaderboard`,
+  `/api/current-match`) restent fonctionnels pendant la pause : PANIC
+  bloque les écritures externes, il n'éteint pas l'API.
+- `src-tauri/src/lib.rs` : le même `Arc<AtomicBool>` est géré comme état
+  Tauri (`app.manage`) et partagé avec le serveur local API déjà en cours
+  d'exécution — pas de redémarrage nécessaire. Trois nouvelles commandes
+  Tauri : `activate_panic_mode`, `deactivate_panic_mode`, `get_panic_mode`.
+  Purement en mémoire (aucune écriture SQLite) : rien à perdre, "Reprendre"
+  se contente de repositionner le drapeau.
+- `src/App.tsx` : bannière PANIC en haut du Control Room (sous
+  `ControlRoomStateBanner`) — bouton rouge "PANIC" à l'état inactif ; à
+  l'état actif, bannière explicite ("Automatisations externes suspendues —
+  les commandes venues de l'API locale ... sont refusées") avec un bouton
+  "Reprendre". L'état courant est chargé au montage via `getPanicMode()`
+  plutôt que de toujours redémarrer à "inactif" (un rafraîchissement de
+  page ne doit pas faire perdre l'état PANIC affiché — même si le vrai
+  drapeau réside côté Rust et survit déjà au rafraîchissement, l'UI doit le
+  refléter).
+
+**Tests :**
+- `src-tauri/src/storage.rs` : 5 nouveaux tests
+  (`replace_match_participant_swaps_the_absent_side_and_keeps_the_other`,
+  `..._rejects_a_participant_not_in_the_match`,
+  `..._rejects_the_other_side_as_the_replacement`,
+  `..._rejects_a_banned_replacement`,
+  `..._rejects_once_the_match_is_completed`), utilisant le projet seedé
+  (match_002 Mistral vs Iris, participant_vega banni, participant_nova
+  comme remplaçant valide).
+- `src-tauri/tests/local_api_integration.rs` : nouveau test
+  `panic_mode_rejects_mutating_requests_but_keeps_reads_working`, vrai
+  serveur HTTP réel — active la pause, vérifie le 503 sur
+  `/api/queue/open`, vérifie que `/api/status` répond toujours, désactive
+  la pause, vérifie que l'écriture repasse.
+- `src/App.noShowAndPanic.test.tsx` (4 tests) : remplacement effectif en
+  conservant l'autre participant (assertion directe sur l'appel et sur le
+  message affiché) ; absence de contrôle quand aucun remplaçant n'est
+  éligible ; cycle complet PANIC → Reprendre sans perte de données ;
+  chargement de l'état PANIC courant au montage.
+
+**Vérification navigateur réelle :** projet démo ouvert dans
+`poolaupot-dev`, bouton PANIC visible et cliqué — note honnête
+"Indisponible en prévisualisation web" affichée (pas de faux succès, cohérent
+avec chaque contrôle Tauri-dépendant testé ce cycle), zéro erreur console
+côté application. Le contrôle de remplacement ne peut pas être exercé dans
+ce même environnement (aucun match SQLite réel sans backend Tauri) — couvert
+à la place par les 2 tests unitaires avec données de match simulées.
+
+Vérification complète : `cargo build`/`cargo test`/
+`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check` propres
+(144 tests `src-tauri` unitaires + 7 intégration local_api + 7 intégration
+sync = 158 tests total) ; `npx tsc --noEmit`/`npx eslint .` propres,
+`npm test -- --run` : 152 tests passants sur 34 fichiers (148 + 4
+nouveaux), `npm run build` réussi.
+
+**Pas encore fait (documenté, pas contourné) :** PANIC ne bloque que l'API
+HTTP locale (UX-R11) — c'est la seule surface externe réelle de l'app
+aujourd'hui, donc le scope est complet par rapport à ce qui existe
+réellement, mais si un futur canal d'automatisation externe apparaît
+(webhook sortant, intégration tierce directe), il devra explicitement
+vérifier le même drapeau. Le remplacement ne vérifie pas qu'un remplaçant
+n'est pas déjà engagé dans un autre match `pending` du même tour — ce
+n'est pas un problème de cohérence des données (aucune contrainte
+n'empêche un participant de jouer deux matchs), mais une garde-fou
+supplémentaire qu'une organisation avec des tours stricts pourrait vouloir ;
+non ajoutée ici pour rester au plus près du besoin exprimé par le critère
+d'acceptation.
+
 ### UX-R14 — Tests E2E et scénarios réels
 Scénarios A-J de la mission (§80), automatisés autant que possible (Vitest + Testing Library pour les parcours UI, tests Rust pour la logique), plus vérification responsive aux largeurs listées au §79 de la mission. Un scénario nécessitant un vrai stream Twitch/YouTube reste manuel et documenté (pas automatisable sans les comptes bloquants déjà identifiés dans `docs/audit-2026-08-19.md`).
 

@@ -26,10 +26,12 @@ import {
   Settings,
   ShieldOff,
   Shuffle,
+  Siren,
   Trash2,
   Trophy,
   Undo2,
   Upload,
+  UserCog,
   UserPlus,
   Users,
   Wifi,
@@ -125,12 +127,14 @@ import { sampleAutomationCatalog, sampleAutomationRules } from "./data/sampleAut
 import { buildMockChatMessage, mockChatScenarios } from "./infrastructure/mockChatAdapter";
 import { buildMockObsCatalogSnapshot } from "./infrastructure/mockObsAdapter";
 import {
+  activatePanicMode,
   allowAssetFolder,
   applyChatCommand,
   checkObsConnection,
   checkingPersistenceHealth,
   createManualParticipant,
   createProject,
+  deactivatePanicMode,
   deleteIntegrationSecret,
   deleteOrArchiveParticipant,
   exportDiagnosticsBundle,
@@ -141,6 +145,7 @@ import {
   importLocalProjectTemplate,
   listLocalProjectTemplates,
   getDiagnosticsBundle,
+  getPanicMode,
   getProjectAssetLinks,
   banParticipant,
   getInstallationAcquisitionMode,
@@ -175,6 +180,7 @@ import {
   readDatabaseHealth,
   recordMatchResult,
   recordOfficialDraw,
+  replaceMatchParticipant,
   pullRemoteEvents,
   listPendingSyncConflicts,
   resolveSyncConflict,
@@ -234,6 +240,7 @@ import {
   type PublicSnapshot,
   type PullRemoteEventsSummary,
   type RegistrationFeatures,
+  type ReplaceMatchParticipantSummary,
   type SyncConflictSummary,
   type SyncMode,
   type PushLocalEventsSummary,
@@ -683,6 +690,12 @@ export function App() {
   // external tool (Streamer.bot, Mix It Up, a script) -- capped so it
   // stays a glance-able strip, not a growing log.
   const [localApiActivity, setLocalApiActivity] = useState<LocalApiCommandEvent[]>([]);
+  // UX-R13 PANIC control: reversibly suspends the local HTTP API's mutating
+  // endpoints (see local_api.rs's ensure_not_paused) so an operator can stop
+  // Streamer.bot/Mix It Up/any external tool from changing anything without
+  // closing the app or losing any data -- "Reprendre" just flips it back.
+  const [panicActive, setPanicActive] = useState(false);
+  const [panicMutation, setPanicMutation] = useState<string | null>(null);
   const [identityPlatform, setIdentityPlatform] = useState<IdentityPlatform>("twitch");
   const [identityDisplayName, setIdentityDisplayName] = useState("");
   const [identityStableId, setIdentityStableId] = useState("");
@@ -1026,6 +1039,14 @@ export function App() {
     });
 
     return () => unlisten?.();
+  }, []);
+
+  useEffect(() => {
+    void getPanicMode().then((active) => {
+      if (active !== null) {
+        setPanicActive(active);
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -1641,6 +1662,70 @@ export function App() {
     await refreshPersistenceHealth();
   }
 
+  // UX-R13: swaps a no-show out of a still-pending match for a substitute
+  // without touching the other participant or re-running the draw --
+  // storage::replace_match_participant enforces the invariants (pending
+  // match only, active replacement not already on either side).
+  async function handleReplaceMatchParticipant(
+    matchId: string,
+    absentParticipantId: string,
+    replacementParticipantId: string
+  ) {
+    const project = activeProject;
+
+    if (!project) {
+      return;
+    }
+
+    try {
+      const result: ReplaceMatchParticipantSummary | null = await replaceMatchParticipant(
+        project.id,
+        matchId,
+        absentParticipantId,
+        replacementParticipantId
+      );
+
+      if (result) {
+        setMatchMutation(
+          `Remplacement effectué - ${result.matchSummary.participantADisplayName} vs ${result.matchSummary.participantBDisplayName}`
+        );
+      } else {
+        setMatchMutation("Remplacement indisponible en prévisualisation web");
+      }
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      const { summary } = humanizeStorageError(rawMessage);
+      setMatchMutation(`Remplacement impossible : ${summary}`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  // UX-R13 PANIC control: purely in-memory on the Rust side (see
+  // local_api.rs's paused AtomicBool), so activating/deactivating never
+  // touches the database -- there is nothing to lose or roll back.
+  async function handleActivatePanicMode() {
+    const applied = await activatePanicMode();
+
+    if (applied) {
+      setPanicActive(true);
+      setPanicMutation("Automatisations externes suspendues");
+    } else {
+      setPanicMutation("Indisponible en prévisualisation web");
+    }
+  }
+
+  async function handleDeactivatePanicMode() {
+    const applied = await deactivatePanicMode();
+
+    if (applied) {
+      setPanicActive(false);
+      setPanicMutation("Automatisations externes reprises");
+    } else {
+      setPanicMutation("Indisponible en prévisualisation web");
+    }
+  }
+
   function handleUseMockChatScenario(index: number) {
     const scenario = mockChatScenarios[index];
 
@@ -2218,6 +2303,42 @@ export function App() {
           />
         ) : null}
 
+        {workspaceView === "control" ? (
+          <div className={`panic-control ${panicActive ? "active" : ""}`}>
+            {panicActive ? (
+              <>
+                <Siren size={18} aria-hidden="true" />
+                <span>
+                  Automatisations externes suspendues — les commandes venues de l&apos;API locale
+                  (Streamer.bot, Mix It Up, scripts) sont refusées.
+                </span>
+                <button
+                  type="button"
+                  className="compact-command primary-soft"
+                  onClick={() => void handleDeactivatePanicMode()}
+                  title="Reprendre les automatisations externes"
+                  aria-label="Reprendre les automatisations externes"
+                >
+                  <Play size={16} />
+                  Reprendre
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="compact-command danger"
+                onClick={() => void handleActivatePanicMode()}
+                title="PANIC — suspendre les automatisations externes"
+                aria-label="PANIC — suspendre les automatisations externes"
+              >
+                <Siren size={16} />
+                PANIC
+              </button>
+            )}
+            {panicMutation ? <span className="panic-note">{panicMutation}</span> : null}
+          </div>
+        ) : null}
+
         {workspaceView === "control" && identityLinkRequests.length > 0 ? (
           <IdentityAlertBanner
             requests={identityLinkRequests}
@@ -2422,8 +2543,10 @@ export function App() {
             matches={localMatches}
             localProject={activeProject}
             matchMutation={matchMutation}
+            eligibleParticipants={localParticipants}
             onRecordMatchResult={handleRecordMatchResult}
             onUndoMatchResult={handleUndoMatchResult}
+            onReplaceMatchParticipant={handleReplaceMatchParticipant}
           />
           {chatEnabled ? (
             <ChatCommandPanel
@@ -6783,6 +6906,7 @@ interface MatchPanelProps {
   matches: MatchSummary[];
   localProject?: ProjectSummary;
   matchMutation: string | null;
+  eligibleParticipants: LocalParticipantSummary[];
   onRecordMatchResult(
     matchId: string,
     resultType: MatchResultType,
@@ -6790,14 +6914,21 @@ interface MatchPanelProps {
     forfeitParticipantId?: string | null
   ): void;
   onUndoMatchResult(matchId: string): void;
+  onReplaceMatchParticipant(
+    matchId: string,
+    absentParticipantId: string,
+    replacementParticipantId: string
+  ): void;
 }
 
 function MatchPanel({
   matches,
   localProject,
   matchMutation,
+  eligibleParticipants,
   onRecordMatchResult,
-  onUndoMatchResult
+  onUndoMatchResult,
+  onReplaceMatchParticipant
 }: MatchPanelProps) {
   return (
     <article className="panel match-panel" id="matches">
@@ -6946,6 +7077,13 @@ function MatchPanel({
                   <RefreshCw size={16} />
                 </button>
               </div>
+              {match.status === "pending" ? (
+                <MatchNoShowControl
+                  match={match}
+                  eligibleParticipants={eligibleParticipants}
+                  onReplace={onReplaceMatchParticipant}
+                />
+              ) : null}
             </li>
           ))}
         </ul>
@@ -6955,6 +7093,77 @@ function MatchPanel({
         </div>
       )}
     </article>
+  );
+}
+
+interface MatchNoShowControlProps {
+  match: MatchSummary;
+  eligibleParticipants: LocalParticipantSummary[];
+  onReplace(matchId: string, absentParticipantId: string, replacementParticipantId: string): void;
+}
+
+// UX-R13: replaces a no-show in a pending match without touching the other
+// participant or re-running the draw -- storage::replace_match_participant
+// does the actual validation, this just picks who's absent and who's in.
+function MatchNoShowControl({ match, eligibleParticipants, onReplace }: MatchNoShowControlProps) {
+  const [absentParticipantId, setAbsentParticipantId] = useState(match.participantAId);
+  const replacements = eligibleParticipants.filter(
+    (participant) =>
+      participant.status === "active" &&
+      participant.id !== match.participantAId &&
+      participant.id !== match.participantBId
+  );
+  const [replacementParticipantId, setReplacementParticipantId] = useState(replacements[0]?.id ?? "");
+
+  if (replacements.length === 0) {
+    return null;
+  }
+
+  const currentReplacement = replacements.some(
+    (participant) => participant.id === replacementParticipantId
+  )
+    ? replacementParticipantId
+    : replacements[0].id;
+
+  return (
+    <div
+      className="match-no-show"
+      aria-label={`Remplacer un participant absent - ${match.participantADisplayName} vs ${match.participantBDisplayName}`}
+    >
+      <label>
+        Absent
+        <select
+          value={absentParticipantId}
+          onChange={(event) => setAbsentParticipantId(event.target.value)}
+        >
+          <option value={match.participantAId}>{match.participantADisplayName}</option>
+          <option value={match.participantBId}>{match.participantBDisplayName}</option>
+        </select>
+      </label>
+      <label>
+        Remplaçant
+        <select
+          value={currentReplacement}
+          onChange={(event) => setReplacementParticipantId(event.target.value)}
+        >
+          {replacements.map((participant) => (
+            <option key={participant.id} value={participant.id}>
+              {participant.displayName}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="button"
+        className="compact-command"
+        onClick={() => onReplace(match.id, absentParticipantId, currentReplacement)}
+        title="Remplacer le participant absent"
+        aria-label="Remplacer le participant absent"
+      >
+        <UserCog size={16} />
+        Remplacer
+      </button>
+    </div>
   );
 }
 

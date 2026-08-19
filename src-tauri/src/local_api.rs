@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::storage::{self, StorageError};
@@ -50,6 +51,15 @@ pub type CommandCallback = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub struct LocalApiState {
     pub database_path: PathBuf,
     pub on_command: Option<CommandCallback>,
+    /// UX-R13 PANIC control: when true, every mutating endpoint refuses the
+    /// request with 503 instead of touching the database. Read endpoints
+    /// (status/leaderboard/current-match) keep working while paused, since
+    /// PANIC's purpose is "stop external tools from changing anything",
+    /// not "go dark". Shared (not cloned-and-forgotten) with lib.rs's
+    /// `activate_panic_mode`/`deactivate_panic_mode` Tauri commands via the
+    /// same `Arc<AtomicBool>`, so toggling it from the desktop UI takes
+    /// effect on the already-running server immediately.
+    pub paused: Arc<AtomicBool>,
 }
 
 struct ApiError(StatusCode, String);
@@ -112,6 +122,19 @@ fn emit_command_event(state: &LocalApiState, endpoint: &str, payload: serde_json
     if let Some(callback) = &state.on_command {
         callback(endpoint, payload);
     }
+}
+
+/// UX-R13 PANIC gate for mutating endpoints. Checked first (before any
+/// database access) so a paused server never partially applies a write.
+fn ensure_not_paused(state: &LocalApiState) -> Result<(), ApiError> {
+    if state.paused.load(Ordering::SeqCst) {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "external automations are paused (PANIC mode) -- resume from the desktop app's Control Room".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -245,6 +268,7 @@ async fn post_queue_open(
     State(state): State<LocalApiState>,
     body: Option<Json<QueueActionBody>>,
 ) -> Result<Json<storage::QueueStateSummary>, ApiError> {
+    ensure_not_paused(&state)?;
     let requested = body.as_ref().and_then(|b| b.project_id.as_deref());
     let project_id = resolve_project_id(&state.database_path, requested)?;
     let result = storage::open_participation_queue(&state.database_path, &project_id)?;
@@ -256,6 +280,7 @@ async fn post_queue_close(
     State(state): State<LocalApiState>,
     body: Option<Json<QueueActionBody>>,
 ) -> Result<Json<storage::QueueStateSummary>, ApiError> {
+    ensure_not_paused(&state)?;
     let requested = body.as_ref().and_then(|b| b.project_id.as_deref());
     let project_id = resolve_project_id(&state.database_path, requested)?;
     let result = storage::close_participation_queue(&state.database_path, &project_id)?;
@@ -281,6 +306,7 @@ async fn post_result(
     State(state): State<LocalApiState>,
     Json(body): Json<ResultBody>,
 ) -> Result<Json<storage::RecordMatchResultSummary>, ApiError> {
+    ensure_not_paused(&state)?;
     let project_id = resolve_project_id(&state.database_path, body.project_id.as_deref())?;
     let result = storage::record_match_result(
         &state.database_path,

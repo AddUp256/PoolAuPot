@@ -7,15 +7,19 @@
 
 use poolaupot_lib::local_api::LocalApiState;
 use poolaupot_lib::storage;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
-async fn spawn_test_api() -> (String, std::path::PathBuf) {
+async fn spawn_test_api() -> (String, std::path::PathBuf, Arc<AtomicBool>) {
     let dir = tempfile::tempdir().expect("temp dir should be creatable");
     let db_path = dir.keep().join("local_api_test.sqlite3");
     storage::seed_sample_project(&db_path).expect("sample project should seed");
 
+    let paused = Arc::new(AtomicBool::new(false));
     let state = LocalApiState {
         database_path: db_path.clone(),
         on_command: None,
+        paused: paused.clone(),
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -31,12 +35,12 @@ async fn spawn_test_api() -> (String, std::path::PathBuf) {
             .expect("test local API server should run");
     });
 
-    (format!("http://{addr}"), db_path)
+    (format!("http://{addr}"), db_path, paused)
 }
 
 #[tokio::test]
 async fn status_reports_the_seeded_project() {
-    let (base_url, _db_path) = spawn_test_api().await;
+    let (base_url, _db_path, _paused) = spawn_test_api().await;
 
     let response = reqwest::get(format!("{base_url}/api/status"))
         .await
@@ -50,7 +54,7 @@ async fn status_reports_the_seeded_project() {
 
 #[tokio::test]
 async fn leaderboard_reflects_a_completed_match_result() {
-    let (base_url, db_path) = spawn_test_api().await;
+    let (base_url, db_path, _paused) = spawn_test_api().await;
 
     // match_002 (Mistral vs. Iris) is the seeded project's one pending
     // match -- record a real result for it through the same storage
@@ -82,7 +86,7 @@ async fn leaderboard_reflects_a_completed_match_result() {
 
 #[tokio::test]
 async fn current_match_returns_the_first_pending_match() {
-    let (base_url, _db_path) = spawn_test_api().await;
+    let (base_url, _db_path, _paused) = spawn_test_api().await;
 
     let response = reqwest::get(format!("{base_url}/api/current-match"))
         .await
@@ -95,7 +99,7 @@ async fn current_match_returns_the_first_pending_match() {
 
 #[tokio::test]
 async fn opening_and_closing_the_queue_persists_real_state() {
-    let (base_url, _db_path) = spawn_test_api().await;
+    let (base_url, _db_path, _paused) = spawn_test_api().await;
     let client = reqwest::Client::new();
 
     let opened = client
@@ -122,7 +126,7 @@ async fn opening_and_closing_the_queue_persists_real_state() {
 
 #[tokio::test]
 async fn result_endpoint_rejects_an_unknown_match_id() {
-    let (base_url, _db_path) = spawn_test_api().await;
+    let (base_url, _db_path, _paused) = spawn_test_api().await;
 
     let response = reqwest::Client::new()
         .post(format!("{base_url}/api/result"))
@@ -136,7 +140,7 @@ async fn result_endpoint_rejects_an_unknown_match_id() {
 
 #[tokio::test]
 async fn draw_endpoint_honestly_reports_it_is_not_implemented_server_side() {
-    let (base_url, _db_path) = spawn_test_api().await;
+    let (base_url, _db_path, _paused) = spawn_test_api().await;
 
     let response = reqwest::Client::new()
         .post(format!("{base_url}/api/draw"))
@@ -145,4 +149,40 @@ async fn draw_endpoint_honestly_reports_it_is_not_implemented_server_side() {
         .expect("draw request should complete");
 
     assert_eq!(response.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn panic_mode_rejects_mutating_requests_but_keeps_reads_working() {
+    let (base_url, _db_path, paused) = spawn_test_api().await;
+    let client = reqwest::Client::new();
+
+    paused.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let open_attempt = client
+        .post(format!("{base_url}/api/queue/open"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("open request should complete");
+    assert_eq!(
+        open_attempt.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Reads still work while paused -- PANIC stops external tools from
+    // changing anything, it doesn't take the whole API down.
+    let status = reqwest::get(format!("{base_url}/api/status"))
+        .await
+        .expect("status request should complete");
+    assert!(status.status().is_success());
+
+    paused.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let open_after_resume = client
+        .post(format!("{base_url}/api/queue/open"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("open request should complete");
+    assert!(open_after_resume.status().is_success());
 }

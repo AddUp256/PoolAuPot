@@ -592,6 +592,15 @@ pub struct MatchSummary {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReplaceMatchParticipantSummary {
+    pub match_summary: MatchSummary,
+    pub absent_participant_id: String,
+    pub replacement_participant_id: String,
+    pub event_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecordMatchResultSummary {
     pub status: String,
     pub match_summary: MatchSummary,
@@ -1635,6 +1644,136 @@ fn apply_match_result_change(
         previous_forfeit_participant_id,
         undo_of_event_id,
         event_id: Some(event_id),
+    })
+}
+
+/// UX-R13: swaps a no-show out of a still-pending match for a substitute
+/// without touching the other participant or re-running the draw that
+/// produced this match. Restricted to matches still "pending" -- once a
+/// result exists there's a result to correct (record_match_result /
+/// undo_match_result), not a participant slot to swap.
+pub fn replace_match_participant(
+    path: &Path,
+    project_id: &str,
+    match_id: &str,
+    absent_participant_id: &str,
+    replacement_participant_id: &str,
+) -> StorageResult<ReplaceMatchParticipantSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let match_summary = find_match_summary_by_id(&connection, match_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("match {match_id}")))?;
+
+    if match_summary.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "match does not belong to project".to_string(),
+        ));
+    }
+
+    if match_summary.status != "pending" {
+        return Err(StorageError::InvalidInput(
+            "only a pending match's participant can be replaced".to_string(),
+        ));
+    }
+
+    let replaces_participant_a = if match_summary.participant_a_id == absent_participant_id {
+        true
+    } else if match_summary.participant_b_id == absent_participant_id {
+        false
+    } else {
+        return Err(StorageError::InvalidInput(
+            "absent participant is not part of this match".to_string(),
+        ));
+    };
+    let remaining_participant_id = if replaces_participant_a {
+        match_summary.participant_b_id.clone()
+    } else {
+        match_summary.participant_a_id.clone()
+    };
+
+    if replacement_participant_id == remaining_participant_id {
+        return Err(StorageError::InvalidInput(
+            "replacement participant is already the other side of this match".to_string(),
+        ));
+    }
+
+    if replacement_participant_id == absent_participant_id {
+        return Err(StorageError::InvalidInput(
+            "replacement participant must be different from the absent participant".to_string(),
+        ));
+    }
+
+    let replacement =
+        find_participant_by_id(&connection, replacement_participant_id)?.ok_or_else(|| {
+            StorageError::NotFound(format!("participant {replacement_participant_id}"))
+        })?;
+
+    if replacement.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "replacement participant does not belong to project".to_string(),
+        ));
+    }
+
+    if replacement.status != "active" {
+        return Err(StorageError::InvalidInput(
+            "replacement participant must be active".to_string(),
+        ));
+    }
+
+    let now = current_timestamp(&connection)?;
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    upsert_local_installation(&transaction, &now)?;
+
+    if replaces_participant_a {
+        transaction.execute(
+            "UPDATE matches SET participant_a_id = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
+            params![replacement_participant_id, now, match_id, project_id],
+        )?;
+    } else {
+        transaction.execute(
+            "UPDATE matches SET participant_b_id = ?1, updated_at = ?2 WHERE id = ?3 AND project_id = ?4",
+            params![replacement_participant_id, now, match_id, project_id],
+        )?;
+    }
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'match.participant_replaced', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            project_id,
+            match_summary.season_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "matchId": match_id,
+                "absentParticipantId": absent_participant_id,
+                "replacementParticipantId": replacement_participant_id,
+                "remainingParticipantId": remaining_participant_id
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    let updated = find_match_summary_by_id(&connection, match_id)?.ok_or_else(|| {
+        StorageError::NotFound(format!("match {match_id} after participant replacement"))
+    })?;
+
+    Ok(ReplaceMatchParticipantSummary {
+        match_summary: updated,
+        absent_participant_id: absent_participant_id.to_string(),
+        replacement_participant_id: replacement_participant_id.to_string(),
+        event_id,
     })
 }
 
@@ -10070,6 +10209,118 @@ mod tests {
             .to_string()
             .contains("forfeit participant must be one of match participants"));
         assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn replace_match_participant_swaps_the_absent_side_and_keeps_the_other() {
+        let path = test_database_path("replace_match_participant_swaps_the_absent_side");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let replaced = replace_match_participant(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            "participant_iris",
+            "participant_nova",
+        )
+        .expect("replacement should succeed");
+        let health = database_health(&path).expect("health should pass");
+
+        assert_eq!(
+            replaced.match_summary.participant_a_id,
+            "participant_mistral"
+        );
+        assert_eq!(replaced.match_summary.participant_b_id, "participant_nova");
+        assert_eq!(replaced.match_summary.status, "pending");
+        assert_eq!(replaced.absent_participant_id, "participant_iris");
+        assert_eq!(replaced.replacement_participant_id, "participant_nova");
+        assert_eq!(health.event_count, 3);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn replace_match_participant_rejects_a_participant_not_in_the_match() {
+        let path = test_database_path("replace_match_participant_rejects_outsider");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = replace_match_participant(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            "participant_dragonygo",
+            "participant_nova",
+        )
+        .expect_err("absent participant outside the match should fail");
+
+        assert!(error
+            .to_string()
+            .contains("absent participant is not part of this match"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn replace_match_participant_rejects_the_other_side_as_the_replacement() {
+        let path = test_database_path("replace_match_participant_rejects_the_other_side");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = replace_match_participant(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            "participant_iris",
+            "participant_mistral",
+        )
+        .expect_err("replacing with the match's other participant should fail");
+
+        assert!(error
+            .to_string()
+            .contains("replacement participant is already the other side of this match"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn replace_match_participant_rejects_a_banned_replacement() {
+        let path = test_database_path("replace_match_participant_rejects_banned_replacement");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = replace_match_participant(
+            &path,
+            "project_poolaupot",
+            "match_002",
+            "participant_iris",
+            "participant_vega",
+        )
+        .expect_err("banned replacement should fail");
+
+        assert!(error
+            .to_string()
+            .contains("replacement participant must be active"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn replace_match_participant_rejects_once_the_match_is_completed() {
+        let path = test_database_path("replace_match_participant_rejects_completed_match");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = replace_match_participant(
+            &path,
+            "project_poolaupot",
+            "match_001",
+            "participant_rook",
+            "participant_nova",
+        )
+        .expect_err("completed match should reject a replacement");
+
+        assert!(error
+            .to_string()
+            .contains("only a pending match's participant can be replaced"));
 
         cleanup_database_files(&path);
     }

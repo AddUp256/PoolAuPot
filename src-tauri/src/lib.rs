@@ -148,6 +148,28 @@ fn undo_match_result(
     storage::undo_match_result(&path, &project_id, &match_id).map_err(|error| error.to_string())
 }
 
+/// UX-R13: swaps a no-show out of a pending match for a substitute without
+/// touching the other participant or re-running the draw. See
+/// `storage::replace_match_participant` for the validation and audit trail.
+#[tauri::command]
+fn replace_match_participant(
+    app: tauri::AppHandle,
+    project_id: String,
+    match_id: String,
+    absent_participant_id: String,
+    replacement_participant_id: String,
+) -> Result<storage::ReplaceMatchParticipantSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::replace_match_participant(
+        &path,
+        &project_id,
+        &match_id,
+        &absent_participant_id,
+        &replacement_participant_id,
+    )
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn record_official_draw(
     app: tauri::AppHandle,
@@ -993,6 +1015,26 @@ fn delete_integration_secret(namespace: String, key: String) -> Result<(), Strin
     secrets::delete_secret(&namespace, &key)
 }
 
+/// UX-R13 PANIC control. Toggles the same `Arc<AtomicBool>` the local HTTP
+/// API's `ensure_not_paused` reads on every mutating request -- flipping it
+/// here takes effect on the already-running server immediately, no restart
+/// needed. Purely in-memory (no database write), so there's nothing to lose
+/// or roll back: "Reprendre" just flips it back.
+#[tauri::command]
+fn activate_panic_mode(panic_flag: tauri::State<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    panic_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn deactivate_panic_mode(panic_flag: tauri::State<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+    panic_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn get_panic_mode(panic_flag: tauri::State<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    panic_flag.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1010,6 +1052,14 @@ pub fn run() {
                 let _ = handle.emit("oauth://deep-link", urls);
             });
 
+            // UX-R13 PANIC control: a single flag shared between the local
+            // API server task (checked on every mutating request, see
+            // local_api::ensure_not_paused) and the activate/deactivate
+            // Tauri commands below (managed as app state so the commands
+            // can reach the same flag the already-running server reads).
+            let panic_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            app.manage(panic_flag.clone());
+
             // UX-R11: the local HTTP API for Streamer.bot/Mix It Up and
             // other automation tools -- see local_api.rs for scope and
             // the 127.0.0.1-only trust boundary. local_api.rs itself has
@@ -1026,6 +1076,7 @@ pub fn run() {
                             serde_json::json!({ "endpoint": endpoint, "payload": payload }),
                         );
                     })),
+                    paused: panic_flag,
                 };
 
                 tauri::async_runtime::spawn(async move {
@@ -1058,6 +1109,10 @@ pub fn run() {
             duplicate_season,
             record_match_result,
             undo_match_result,
+            replace_match_participant,
+            activate_panic_mode,
+            deactivate_panic_mode,
+            get_panic_mode,
             record_official_draw,
             list_official_draw_audits,
             get_project_normalization_settings,

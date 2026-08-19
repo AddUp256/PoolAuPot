@@ -1628,7 +1628,27 @@ built):**
       (an actual OBS Studio instance) is not exercisable in CI or this
       sandbox — documented as an accepted gap, closest honest equivalent is
       the protocol-accurate fake-server tests above.
-- [ ] UX-R13 — No-show/replacement/PANIC controls.
+- [x] UX-R13 — No-show/replacement/PANIC controls — done 2026-08-19, see
+      docs/ux-corrective-roadmap.md. Delivered: `storage::replace_match_participant`
+      swaps a no-show out of a still-`pending` match for an active
+      substitute without touching the other side or re-running the draw
+      (rejects completed matches, banned/duplicate replacements), audited
+      as `match.participant_replaced`; a new `MatchNoShowControl` in the
+      Matches panel exposes it per pending match, hidden when no eligible
+      substitute exists. PANIC scoped to the one real external-automation
+      surface that exists (the UX-R11 local HTTP API): `local_api.rs`
+      gained a shared `Arc<AtomicBool>` checked by every mutating endpoint
+      (queue open/close, result), returning an honest 503 while paused —
+      reads keep working. Purely in-memory (no database write), toggled via
+      new `activate_panic_mode`/`deactivate_panic_mode`/`get_panic_mode`
+      Tauri commands and a Control Room banner with a "Reprendre" button;
+      current state loads on mount rather than always starting inactive.
+      158 src-tauri tests passing (144 unit + 7 local_api + 7 sync
+      integration), 152 frontend tests passing across 34 files. Honest gap:
+      PANIC covers only the local HTTP API since it's the app's sole
+      external-automation channel today; a future outbound-webhook or
+      direct third-party integration would need to check the same flag
+      explicitly.
 - [ ] UX-R14 — E2E scenario tests (mission brief's scenarios A-J) and
       responsive verification at named breakpoints.
 - [ ] UX-R15 — Existing-project migration, final documentation pass,
