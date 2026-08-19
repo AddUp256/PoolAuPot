@@ -1552,8 +1552,24 @@ built):**
       with an "Afficher le diagnostic" reveal for the 3 draw-audit
       sites. 136 frontend tests passing across 28 files (132 + 4 new),
       verified in a real browser, zero console errors.
-- [ ] UX-R10 — Identity decisions, configurable ban scope, granular
-      permissions, link-based invitations.
+- [~] UX-R10 — Identity decisions, configurable ban scope, granular
+      permissions, link-based invitations — partially done 2026-08-19,
+      see `docs/ux-corrective-roadmap.md`. Delivered: an identity-decision
+      alert banner above the fold in the Control Room (reuses the
+      existing resolve_identity_link_request), and a real
+      season/project ban scope (new SQLite migration -- schema v9,
+      `participant_ban_events` table -- plus 4 new storage functions, 3
+      new Tauri commands, and UI in ParticipantPanel). Honest gap:
+      season-scoped bans are recorded and displayed but don't yet
+      affect draw eligibility, since the draw engine has no "current
+      season" concept to check against. Not delivered: granular custom
+      permissions and link-based invitations, both of which need a new
+      Tauri↔sync-server HTTP channel (creating invitations,
+      listing/revoking access tokens) that doesn't exist at all today
+      -- deferred rather than rushed, since this touches
+      authentication/token surfaces that deserve unhurried
+      implementation. 138 `src-tauri` tests passing (130 + 8 new), 141
+      frontend tests passing across 30 files (136 + 5 new).
 - [ ] UX-R11 — Streamer.bot/Mix It Up as optional per-installation
       acquisition modes, plus a new local HTTP API (none exists in the
       shipped app today — `axum` is currently a dev-only dependency used

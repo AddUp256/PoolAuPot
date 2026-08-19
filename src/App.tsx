@@ -24,6 +24,7 @@ import {
   RefreshCw,
   Save,
   Settings,
+  ShieldOff,
   Shuffle,
   Trash2,
   Trophy,
@@ -140,6 +141,7 @@ import {
   listLocalProjectTemplates,
   getDiagnosticsBundle,
   getProjectAssetLinks,
+  banParticipant,
   getProjectAutomationRules,
   getProjectLeaderboardSettings,
   getProjectNormalizationSettings,
@@ -149,6 +151,8 @@ import {
   joinSyncServer,
   getProjectSyncMode,
   updateProjectSyncMode,
+  liftParticipantBan,
+  listActiveProjectBanEvents,
   listIdentityLinkRequests,
   listLocalExports,
   listLocalOfficialDrawAuditExports,
@@ -191,6 +195,8 @@ import {
   type AssetLibrarySlotId,
   type AssetLinkConfig,
   type ApplyChatCommandSummary,
+  type BanEventSummary,
+  type BanScope,
   type CsvParticipantPreviewRow,
   type CsvParticipantPreviewSummary,
   type DiagnosticsBundle,
@@ -661,6 +667,12 @@ export function App() {
   const [openedAuditExport, setOpenedAuditExport] =
     useState<ReadOfficialDrawAuditExportSummary | null>(null);
   const [identityLinkRequests, setIdentityLinkRequests] = useState<IdentityLinkRequestSummary[]>([]);
+  // UX-R10: season-scoped bans need a season list to pick from, and a
+  // bulk fetch of currently-active bans so ParticipantPanel can show a
+  // badge per participant without an N+1 fetch.
+  const [projectSeasons, setProjectSeasons] = useState<SeasonSummary[]>([]);
+  const [activeBanEvents, setActiveBanEvents] = useState<BanEventSummary[]>([]);
+  const [banMutation, setBanMutation] = useState<string | null>(null);
   const [identityPlatform, setIdentityPlatform] = useState<IdentityPlatform>("twitch");
   const [identityDisplayName, setIdentityDisplayName] = useState("");
   const [identityStableId, setIdentityStableId] = useState("");
@@ -1029,6 +1041,8 @@ export function App() {
     let projectLeaderboardSettings: LeaderboardSettings | null = defaultLeaderboardSettings;
     let projectAutomationRulesSummary: ProjectAutomationRulesSummary | null = null;
     let projectFeatureManifest: ProjectFeatureManifest | null = null;
+    let seasons: SeasonSummary[] = [];
+    let banEvents: BanEventSummary[] = [];
 
     if (targetProject) {
       [
@@ -1040,7 +1054,9 @@ export function App() {
         projectLeaderboardSettings,
         projectOfficialDrawAudits,
         projectAutomationRulesSummary,
-        projectFeatureManifest
+        projectFeatureManifest,
+        seasons,
+        banEvents
       ] = await Promise.all([
         listProjectParticipants(targetProject.id),
         listProjectQueueEntries(targetProject.id),
@@ -1050,11 +1066,15 @@ export function App() {
         getProjectLeaderboardSettings(targetProject.id),
         listOfficialDrawAudits(targetProject.id, 8),
         getProjectAutomationRules(targetProject.id),
-        getProjectFeatureManifest(targetProject.id)
+        getProjectFeatureManifest(targetProject.id),
+        listProjectSeasons(targetProject.id),
+        listActiveProjectBanEvents(targetProject.id)
       ]);
       setActiveProjectId(targetProject.id);
     }
     setFeatureManifest(projectFeatureManifest);
+    setProjectSeasons(seasons);
+    setActiveBanEvents(banEvents);
 
     setPersistenceHealth(health);
     setLocalProjects(projects);
@@ -1395,6 +1415,53 @@ export function App() {
       setParticipantMutation(
         `${result.participant.displayName} : ${participantStatusLabels[result.participant.status]}`
       );
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleBanParticipant(
+    participantId: string,
+    scope: BanScope,
+    seasonId: string | null
+  ) {
+    const project = activeProject;
+
+    if (!project) {
+      return;
+    }
+
+    try {
+      const result = await banParticipant(project.id, participantId, scope, seasonId, null);
+
+      if (result) {
+        const scopeLabel = scope === "project" ? "projet entier" : "cette saison";
+        setBanMutation(`${result.participant.displayName} banni pour ${scopeLabel}`);
+      }
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      setBanMutation(`Bannissement impossible : ${humanizeStorageError(rawMessage).summary}`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  async function handleLiftParticipantBan(banEventId: string) {
+    const project = activeProject;
+
+    if (!project) {
+      return;
+    }
+
+    try {
+      const result = await liftParticipantBan(project.id, banEventId);
+
+      if (result) {
+        setBanMutation(`${result.participant.displayName} : bannissement levé`);
+      }
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      setBanMutation(`Levée du bannissement impossible : ${humanizeStorageError(rawMessage).summary}`);
     }
 
     await refreshPersistenceHealth();
@@ -2101,6 +2168,13 @@ export function App() {
           />
         ) : null}
 
+        {workspaceView === "control" && identityLinkRequests.length > 0 ? (
+          <IdentityAlertBanner
+            requests={identityLinkRequests}
+            onResolve={handleResolveIdentityLinkRequest}
+          />
+        ) : null}
+
         {workspaceView === "control" ? (
         <section className="dock" id="dock" aria-label="Dock stream">
           <div className="dock-metric">
@@ -2273,6 +2347,13 @@ export function App() {
             onUpdateParticipantStatus={handleUpdateParticipantStatus}
             onRenameParticipant={handleRenameParticipant}
             onDeleteOrArchiveParticipant={handleDeleteOrArchiveParticipant}
+            projectSeasons={projectSeasons}
+            activeBanEvents={activeBanEvents}
+            banMutation={banMutation}
+            onBanParticipant={(participantId, scope, seasonId) =>
+              void handleBanParticipant(participantId, scope, seasonId)
+            }
+            onLiftParticipantBan={(banEventId) => void handleLiftParticipantBan(banEventId)}
           />
           <MatchPanel
             matches={localMatches}
@@ -2374,6 +2455,60 @@ function ControlRoomStateBanner({ derivation, onPrimaryAction }: ControlRoomStat
       >
         {derivation.primaryActionLabel}
       </button>
+    </section>
+  );
+}
+
+interface IdentityAlertBannerProps {
+  requests: IdentityLinkRequestSummary[];
+  onResolve(requestId: string, decision: "approve" | "reject"): void;
+}
+
+// UX-R10: identity-link decisions already existed one click away
+// (ParticipantPanel's inline approve/reject), but nothing surfaced them
+// above the fold in the Control Room -- an organizer running a live
+// session had to remember to scroll down to Participants to notice a
+// pending request. This puts the same one-click actions where the
+// operator is actually looking.
+function IdentityAlertBanner({ requests, onResolve }: IdentityAlertBannerProps) {
+  return (
+    <section className="identity-alert-banner" aria-label="Décisions d'identité en attente">
+      <div className="identity-alert-heading">
+        <AlertTriangle size={18} aria-hidden="true" />
+        <span>
+          {requests.length} décision{requests.length > 1 ? "s" : ""} d'identité en attente
+        </span>
+      </div>
+      <ul>
+        {requests.map((request) => (
+          <li key={request.id}>
+            <span>
+              <strong>{request.displayName}</strong> ({identityPlatformLabels[request.platform]}) →{" "}
+              {request.participantDisplayName}
+            </span>
+            <div className="identity-alert-actions">
+              <button
+                type="button"
+                className="icon-only-command approve"
+                onClick={() => onResolve(request.id, "approve")}
+                title={`Valider ${request.displayName}`}
+                aria-label={`Valider ${request.displayName}`}
+              >
+                <CheckCircle2 size={16} />
+              </button>
+              <button
+                type="button"
+                className="icon-only-command danger"
+                onClick={() => onResolve(request.id, "reject")}
+                title={`Rejeter ${request.displayName}`}
+                aria-label={`Rejeter ${request.displayName}`}
+              >
+                <XCircle size={16} />
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }
@@ -5914,6 +6049,12 @@ interface ParticipantPanelProps {
   ): void;
   onRenameParticipant(participantId: string): void;
   onDeleteOrArchiveParticipant(participantId: string): void;
+  // UX-R10
+  projectSeasons: SeasonSummary[];
+  activeBanEvents: BanEventSummary[];
+  banMutation: string | null;
+  onBanParticipant(participantId: string, scope: BanScope, seasonId: string | null): void;
+  onLiftParticipantBan(banEventId: string): void;
 }
 
 function ParticipantPanel({
@@ -5949,8 +6090,14 @@ function ParticipantPanel({
   onResolveIdentityLinkRequest,
   onUpdateParticipantStatus,
   onRenameParticipant,
-  onDeleteOrArchiveParticipant
+  onDeleteOrArchiveParticipant,
+  projectSeasons,
+  activeBanEvents,
+  banMutation,
+  onBanParticipant,
+  onLiftParticipantBan
 }: ParticipantPanelProps) {
+  const [banScopeSeasonId, setBanScopeSeasonId] = useState<string>(projectSeasons[0]?.id ?? "");
   const rows =
     localParticipants.length > 0
       ? localParticipants.map((participant) => ({
@@ -6233,6 +6380,7 @@ function ParticipantPanel({
         </ul>
       ) : null}
       {participantMutation ? <div className="participant-note">{participantMutation}</div> : null}
+      {banMutation ? <div className="participant-note">{banMutation}</div> : null}
       <div className="table-wrap">
         <table>
           <thead>
@@ -6308,6 +6456,50 @@ function ParticipantPanel({
                       >
                         <Trash2 size={16} />
                       </button>
+                      {projectSeasons.length > 0 ? (
+                        <div className="participant-ban-scope">
+                          <select
+                            aria-label={`Saison à bannir pour ${participant.displayName}`}
+                            value={banScopeSeasonId}
+                            onChange={(event) => setBanScopeSeasonId(event.target.value)}
+                          >
+                            {projectSeasons.map((season) => (
+                              <option key={season.id} value={season.id}>
+                                {season.name}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            className="icon-only-command danger"
+                            onClick={() =>
+                              onBanParticipant(participant.id, "season", banScopeSeasonId)
+                            }
+                            title={`Bannir ${participant.displayName} pour cette saison`}
+                            aria-label={`Bannir ${participant.displayName} pour cette saison`}
+                          >
+                            <ShieldOff size={16} />
+                          </button>
+                        </div>
+                      ) : null}
+                      {activeBanEvents
+                        .filter((event) => event.participantId === participant.id)
+                        .map((event) => (
+                          <div className="participant-ban-badge" key={event.id}>
+                            <span>
+                              {event.scope === "project"
+                                ? "Banni · projet"
+                                : `Banni · ${projectSeasons.find((season) => season.id === event.seasonId)?.name ?? "saison"}`}
+                            </span>
+                            <button
+                              type="button"
+                              className="link-button"
+                              onClick={() => onLiftParticipantBan(event.id)}
+                            >
+                              Lever
+                            </button>
+                          </div>
+                        ))}
                     </div>
                   ) : (
                     <span className="read-only-cell">Démo</span>

@@ -876,6 +876,90 @@ export async function updateParticipantStatus(
   });
 }
 
+export type BanScope = "project" | "season";
+
+/** UX-R10: a single ban record -- "project" mirrors the existing global
+ * `participants.status = 'banned'`; "season" is scoped to one season only
+ * and does not touch the global status. See docs/ux-corrective-roadmap.md
+ * UX-R10 for why season-scope bans don't yet affect draw eligibility. */
+export interface BanEventSummary {
+  id: string;
+  projectId: string;
+  participantId: string;
+  seasonId: string | null;
+  scope: BanScope;
+  reason: string | null;
+  createdAt: string;
+  actorId: string;
+  installationId: string;
+  liftedAt: string | null;
+}
+
+export interface BanParticipantSummary {
+  status: "banned";
+  participant: LocalParticipantSummary;
+  banEvent: BanEventSummary;
+}
+
+export interface LiftParticipantBanSummary {
+  status: "lifted";
+  participant: LocalParticipantSummary;
+  banEvent: BanEventSummary;
+}
+
+export async function banParticipant(
+  projectId: string,
+  participantId: string,
+  scope: BanScope,
+  seasonId: string | null,
+  reason: string | null
+): Promise<BanParticipantSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<BanParticipantSummary>("ban_participant", {
+    projectId,
+    participantId,
+    scope,
+    seasonId,
+    reason
+  });
+}
+
+export async function liftParticipantBan(
+  projectId: string,
+  banEventId: string
+): Promise<LiftParticipantBanSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<LiftParticipantBanSummary>("lift_participant_ban", {
+    projectId,
+    banEventId
+  });
+}
+
+export async function listParticipantBans(
+  projectId: string,
+  participantId: string
+): Promise<BanEventSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<BanEventSummary[]>("list_participant_bans", { projectId, participantId });
+}
+
+export async function listActiveProjectBanEvents(projectId: string): Promise<BanEventSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<BanEventSummary[]>("list_active_project_ban_events", { projectId });
+}
+
 export async function renameParticipant(
   projectId: string,
   participantId: string,

@@ -343,6 +343,50 @@ h2 {
   background: #0c5f59;
 }
 
+/* UX-R10: identity-link decision alert, surfaced above the fold in the
+   Control Room instead of only inside Participants. */
+.identity-alert-banner {
+  padding: 12px 16px;
+  border: 1px solid #fbbf24;
+  border-radius: 8px;
+  background: #fffbeb;
+}
+
+.identity-alert-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  color: #92400e;
+  font-weight: 750;
+}
+
+.identity-alert-banner ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.identity-alert-banner li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid var(--line);
+}
+
+.identity-alert-actions {
+  display: grid;
+  grid-auto-flow: column;
+  gap: 6px;
+}
+
 .icon-command:disabled {
   cursor: not-allowed;
   opacity: 0.48;
@@ -1579,10 +1623,49 @@ th {
 }
 
 .participant-actions {
-  display: grid;
-  grid-template-columns: minmax(120px, 1fr) 34px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   min-width: 166px;
+}
+
+.participant-actions .status-select {
+  flex: 1 1 120px;
+  min-width: 120px;
+}
+
+/* UX-R10: season-scope ban control + active-ban badges, appended to the
+   existing status/remove controls in each participant row. */
+.participant-ban-scope {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.participant-ban-scope select {
+  min-width: 90px;
+  max-width: 140px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 0.78rem;
+}
+
+.participant-ban-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #fff1f2;
+  color: #9f1239;
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.participant-ban-badge .link-button {
+  color: #9f1239;
 }
 
 .rename-cell {

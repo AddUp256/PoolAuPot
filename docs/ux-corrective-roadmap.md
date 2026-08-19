@@ -756,10 +756,101 @@ d'intégration déclenchant une vraie erreur Tauri (nécessiterait un
 mock lourd pour un composant de 6 lignes à risque très faible) --
 couvert indirectement par les tests de la fonction pure sous-jacente.
 
-### UX-R10 — Identité, bannissement, permissions
+### UX-R10 — Identité, bannissement, permissions — 🟡 partiellement livré (2026-08-19)
 **Fichiers :** UI de décision d'identité (réutilise `resolve_identity_link_request`, existant), nouvelle portée de bannissement (extension de schéma minimale, voir ci-dessous), modèle de permissions personnalisées (extension du modèle de rôle déjà construit côté `sync-server`, voir `docs/roadmap.md` Stage C), invitation par lien.
 **Écart assumé documenté :** la portée session/saison du bannissement n'existe pas aujourd'hui (seul `status` global au projet). Cette phase ajoute une portée configurable en étendant `participants.status` avec une table d'événements de bannissement scopée (`ban_scope`, `season_id` nullable), pas une réécriture du modèle de statut existant.
 **Critère d'acceptation :** décision d'identité en un clic depuis l'alerte ; bannissement projet fonctionne immédiatement (réutilise l'existant) ; bannissement session/saison fonctionne selon le nouveau scope ; lien d'invitation copiable sans exposer de token brut à l'utilisateur.
+
+**Périmètre réel arrêté après inspection, avant d'écrire le code :**
+cette phase couvre quatre sous-livrables de taille très inégale. Deux
+sont livrés intégralement et réellement testés (alerte de décision
+d'identité, bannissement scopé saison/projet). Les deux autres
+(permissions personnalisées, lien d'invitation) exigeraient un nouveau
+canal Rust↔`sync-server` (créer une invitation, lister/révoquer des
+jetons d'accès) qui n'existe pas du tout côté `src-tauri` aujourd'hui
+-- seule la *redemption* d'un code d'invitation existe
+(`sync::join`/`join_sync_server`), jamais sa *création* depuis
+l'application. Plutôt que de construire à la hâte une surface
+touchant à l'authentification et aux jetons d'accès sans le temps
+nécessaire pour bien la valider, ces deux sous-livrables sont
+explicitement différés -- documentés ci-dessous, pas silencieusement
+abandonnés.
+
+**1. Alerte de décision d'identité — ✅ livré.** Le clic unique
+existait déjà (`ParticipantPanel`, liste inline
+approuver/rejeter) mais rien ne le signalait au-dessus de la ligne de
+flottaison du Control Room -- un organisateur en direct devait penser
+à faire défiler jusqu'à Participants. Nouveau composant
+`IdentityAlertBanner`, affiché juste sous la bannière d'état du
+Control Room (UX-R6) quand `identityLinkRequests.length > 0`,
+réutilisant exactement le même handler
+`handleResolveIdentityLinkRequest` -- aucune nouvelle commande Rust.
+
+**2. Bannissement scopé saison/projet — ✅ livré, intégration
+tirage explicitement différée.** Nouvelle migration SQLite (version 9,
+`participant_ban_events` : `id, project_id, participant_id, season_id
+NULL, scope, reason, created_at, actor_id, installation_id,
+lifted_at`). Nouvelles fonctions `storage.rs` :
+`ban_participant` (scope "project" met à jour le `status` global
+existant comme avant, en plus d'enregistrer l'événement ; scope
+"season" enregistre uniquement l'événement, sans toucher au statut
+global), `lift_participant_ban`, `list_participant_bans`,
+`list_active_project_ban_events` (liste groupée par projet, évite un
+fetch par participant côté frontend). 3 nouvelles commandes Tauri.
+Côté UI, `ParticipantPanel` gagne un sélecteur de saison + bouton
+"Bannir" par ligne (visible seulement si le projet a des saisons),
+plus un badge par bannissement actif avec action "Lever" en un clic.
+Le sélecteur de statut existant (bannissement global via `status`)
+reste inchangé, non touché, toujours fonctionnel.
+
+**Écart honnête réaffirmé :** le moteur de tirage
+(`src/domain/drawEngine.ts`) ne connaît aucune notion de "saison
+active" -- `previewDraw()` ne reçoit même pas de `seasonId`. Un
+bannissement scopé saison est donc **enregistré et affiché
+correctement**, mais **ne retire pas encore le participant du pool de
+tirage** pour cette saison précisément (seul le bannissement scope
+"projet", qui passe par le `status` global déjà lu par le moteur de
+tirage, a un effet immédiat sur l'éligibilité). Corriger cela
+demanderait de faire exister un concept de "saison courante" dans tout
+le Control Room -- un chantier distinct, plus large que cette phase,
+qui n'a pas de solution de contournement honnête à proposer ici.
+
+**3. Permissions personnalisées — ⏸️ différé.** Le modèle de rôles
+existant (`sync-server/src/db.rs`, `viewer | organizer | owner`,
+hiérarchie fixe) fonctionne et est testé côté serveur, mais rien côté
+`src-tauri`/frontend n'expose la liste ou la révocation de jetons
+d'accès -- zéro UI existe. "Permissions personnalisées" au sens de la
+mission (granulaire, au-delà des 3 rôles fixes) exigerait en plus une
+extension de schéma côté serveur qui n'existe pas. Différé en bloc.
+
+**4. Lien d'invitation copiable — ⏸️ différé.** `sync-server` a déjà
+un concept d'invitation à usage unique distinct des jetons bruts
+(`create_invitation`/`find_invitation`, testé dans
+`sync_integration.rs`), mais aucune commande Tauri ne l'expose --
+`src-tauri` ne sait que *rejoindre* via un code, jamais en *créer* un.
+Différé en bloc, avec le même raisonnement que le point 3 : chantier
+d'authentification à traiter avec le temps qu'il mérite, pas à la
+va-vite en fin de phase.
+
+**Vérifié en navigateur réel :** état par défaut (aucune requête
+d'identité en attente, aucune saison chargée en mode prévisualisation
+web) confirmé non perturbé -- ni bannière ni contrôle de bannissement
+saison ne s'affichent, zéro erreur console. Le comportement
+piloté par de vraies données Tauri est couvert par les tests
+d'intégration jsdom ci-dessous plutôt que par le navigateur, puisque
+la prévisualisation web n'a pas de backend Tauri à interroger.
+
+**Tests :** 8 nouveaux tests Rust directs sur `ban_participant`/
+`lift_participant_ban`/`list_participant_bans`/
+`list_active_project_ban_events` (portée projet, portée saison, saison
+d'un autre projet rejetée, levée restaure le statut actif, levée
+saison ne touche pas le statut global, double levée rejetée, historique
+trié du plus récent, liste groupée exclut les bannissements levés) --
+138 tests `src-tauri` au total (130 + 8), `cargo clippy`/`cargo fmt
+--check` propres. Côté frontend, `App.identityAlert.test.tsx` (2 tests)
+et `App.banScope.test.tsx` (3 tests) -- 141 tests frontend au total sur
+30 fichiers (136 + 5), `tsc --noEmit` et `eslint` propres, `npm run
+build` réussi.
 
 ### UX-R11 — Streamer.bot / Mix It Up + API locale
 **Fichiers :** nouveau mode d'acquisition par installation (direct/Streamer.bot/Mix It Up) dans "Mon installation" (jamais synchronisé, voir §21 mission), nouvelle API HTTP locale minimale dans `src-tauri` (n'existe pas aujourd'hui, voir §1.2).

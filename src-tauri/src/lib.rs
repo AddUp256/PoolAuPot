@@ -379,6 +379,58 @@ fn update_participant_status(
 }
 
 #[tauri::command]
+fn ban_participant(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_id: String,
+    scope: String,
+    season_id: Option<String>,
+    reason: Option<String>,
+) -> Result<storage::BanParticipantSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::ban_participant(
+        &path,
+        &project_id,
+        &participant_id,
+        &scope,
+        season_id.as_deref(),
+        reason.as_deref(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn lift_participant_ban(
+    app: tauri::AppHandle,
+    project_id: String,
+    ban_event_id: String,
+) -> Result<storage::LiftParticipantBanSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::lift_participant_ban(&path, &project_id, &ban_event_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_participant_bans(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_id: String,
+) -> Result<Vec<storage::BanEventSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_participant_bans(&path, &project_id, &participant_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_active_project_ban_events(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::BanEventSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_active_project_ban_events(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn rename_participant(
     app: tauri::AppHandle,
     project_id: String,
@@ -959,6 +1011,10 @@ pub fn run() {
             resolve_identity_link_request,
             apply_chat_command,
             update_participant_status,
+            ban_participant,
+            lift_participant_ban,
+            list_participant_bans,
+            list_active_project_ban_events,
             rename_participant,
             delete_or_archive_participant,
             export_project_to_app_data,

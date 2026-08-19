@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use unicode_normalization::UnicodeNormalization;
 
 const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
-const LATEST_SCHEMA_VERSION: i64 = 8;
+const LATEST_SCHEMA_VERSION: i64 = 9;
 
 struct Migration {
     version: i64,
@@ -304,6 +304,30 @@ CREATE TABLE IF NOT EXISTS sync_conflicts (
 
 CREATE INDEX IF NOT EXISTS sync_conflicts_project_status_idx
   ON sync_conflicts(project_id, status);
+"#,
+    },
+    Migration {
+        version: 9,
+        name: "participant_ban_events",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS participant_ban_events (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  participant_id TEXT NOT NULL,
+  season_id TEXT,
+  scope TEXT NOT NULL,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  lifted_at TEXT,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (participant_id) REFERENCES participants(id) ON DELETE CASCADE,
+  FOREIGN KEY (season_id) REFERENCES seasons(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS participant_ban_events_participant_idx
+  ON participant_ban_events(project_id, participant_id, lifted_at);
 "#,
     },
 ];
@@ -3567,6 +3591,363 @@ pub fn update_participant_status(
         previous_status,
         event_id: Some(event_id),
     })
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BanEventSummary {
+    pub id: String,
+    pub project_id: String,
+    pub participant_id: String,
+    pub season_id: Option<String>,
+    pub scope: String,
+    pub reason: Option<String>,
+    pub created_at: String,
+    pub actor_id: String,
+    pub installation_id: String,
+    pub lifted_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BanParticipantSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub ban_event: BanEventSummary,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiftParticipantBanSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub ban_event: BanEventSummary,
+}
+
+fn validate_ban_scope(scope: &str) -> StorageResult<String> {
+    match scope {
+        "project" | "season" => Ok(scope.to_string()),
+        _ => Err(StorageError::InvalidInput(format!(
+            "unknown ban scope {scope}"
+        ))),
+    }
+}
+
+fn ban_event_summary_from_row(row: &rusqlite::Row) -> rusqlite::Result<BanEventSummary> {
+    Ok(BanEventSummary {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        participant_id: row.get(2)?,
+        season_id: row.get(3)?,
+        scope: row.get(4)?,
+        reason: row.get(5)?,
+        created_at: row.get(6)?,
+        actor_id: row.get(7)?,
+        installation_id: row.get(8)?,
+        lifted_at: row.get(9)?,
+    })
+}
+
+const BAN_EVENT_COLUMNS: &str = "id, project_id, participant_id, season_id, scope, reason, created_at, actor_id, installation_id, lifted_at";
+
+fn find_ban_event_by_id(
+    connection: &Connection,
+    ban_event_id: &str,
+) -> StorageResult<Option<BanEventSummary>> {
+    connection
+        .query_row(
+            &format!("SELECT {BAN_EVENT_COLUMNS} FROM participant_ban_events WHERE id = ?1"),
+            params![ban_event_id],
+            ban_event_summary_from_row,
+        )
+        .optional()
+        .map_err(StorageError::from)
+}
+
+/// Bans a participant at either "project" scope (mirrors the existing
+/// global `participants.status = 'banned'`, reusing that same column so
+/// every other query that already filters on status keeps working) or
+/// "season" scope (records the ban as an event only -- the global
+/// status is left untouched). See docs/ux-corrective-roadmap.md UX-R10
+/// for why season-scope bans don't yet feed back into draw eligibility:
+/// the draw engine has no "current season" concept to check against.
+pub fn ban_participant(
+    path: &Path,
+    project_id: &str,
+    participant_id: &str,
+    scope: &str,
+    season_id: Option<&str>,
+    reason: Option<&str>,
+) -> StorageResult<BanParticipantSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let scope = validate_ban_scope(scope)?;
+
+    let participant = find_participant_by_id(&connection, participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_id}")))?;
+
+    if participant.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "participant does not belong to project".to_string(),
+        ));
+    }
+
+    let season_id = match (scope.as_str(), season_id) {
+        ("season", Some(season_id)) => {
+            let belongs: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM seasons WHERE id = ?1 AND project_id = ?2)",
+                params![season_id, project_id],
+                |row| row.get(0),
+            )?;
+            if !belongs {
+                return Err(StorageError::InvalidInput(
+                    "season does not belong to project".to_string(),
+                ));
+            }
+            Some(season_id.to_string())
+        }
+        ("season", None) => {
+            return Err(StorageError::InvalidInput(
+                "season scope requires a season id".to_string(),
+            ));
+        }
+        ("project", None) => None,
+        ("project", Some(_)) => {
+            return Err(StorageError::InvalidInput(
+                "project scope does not take a season id".to_string(),
+            ));
+        }
+        _ => unreachable!("validate_ban_scope already rejected any other scope"),
+    };
+
+    let ban_event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    if scope == "project" && participant.status != "banned" {
+        transaction.execute(
+            "UPDATE participants SET status = 'banned', updated_at = ?1 WHERE id = ?2 AND project_id = ?3",
+            params![now, participant_id, project_id],
+        )?;
+    }
+
+    transaction.execute(
+        "INSERT INTO participant_ban_events
+          (id, project_id, participant_id, season_id, scope, reason, created_at, actor_id, installation_id, lifted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+        params![
+            ban_event_id,
+            project_id,
+            participant_id,
+            season_id,
+            scope,
+            reason,
+            now,
+            actor_id,
+            installation_id
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.banned', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            format!("event_{}", uuid::Uuid::new_v4()),
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "displayName": participant.display_name,
+                "scope": scope,
+                "seasonId": season_id,
+                "reason": reason,
+                "banEventId": ban_event_id
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    let updated_participant = find_participant_by_id(&connection, participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_id} after ban")))?;
+    let ban_event = find_ban_event_by_id(&connection, &ban_event_id)?.ok_or_else(|| {
+        StorageError::NotFound(format!("ban event {ban_event_id} after creation"))
+    })?;
+
+    Ok(BanParticipantSummary {
+        status: "banned".to_string(),
+        participant: updated_participant,
+        ban_event,
+    })
+}
+
+/// Lifts a previously recorded ban event. For a "project" scope event
+/// this also restores the participant's global status to "active" --
+/// unless another, still-active project-scope ban event exists for the
+/// same participant (defensive; the UI never creates more than one).
+pub fn lift_participant_ban(
+    path: &Path,
+    project_id: &str,
+    ban_event_id: &str,
+) -> StorageResult<LiftParticipantBanSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    let ban_event = find_ban_event_by_id(&connection, ban_event_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("ban event {ban_event_id}")))?;
+
+    if ban_event.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "ban event does not belong to project".to_string(),
+        ));
+    }
+
+    if ban_event.lifted_at.is_some() {
+        return Err(StorageError::InvalidInput(
+            "ban event already lifted".to_string(),
+        ));
+    }
+
+    let participant =
+        find_participant_by_id(&connection, &ban_event.participant_id)?.ok_or_else(|| {
+            StorageError::NotFound(format!("participant {}", ban_event.participant_id))
+        })?;
+
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE participant_ban_events SET lifted_at = ?1 WHERE id = ?2",
+        params![now, ban_event_id],
+    )?;
+
+    if ban_event.scope == "project" && participant.status == "banned" {
+        let other_active_project_ban: bool = transaction.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM participant_ban_events
+               WHERE participant_id = ?1 AND scope = 'project' AND lifted_at IS NULL AND id != ?2
+             )",
+            params![ban_event.participant_id, ban_event_id],
+            |row| row.get(0),
+        )?;
+
+        if !other_active_project_ban {
+            transaction.execute(
+                "UPDATE participants SET status = 'active', updated_at = ?1 WHERE id = ?2 AND project_id = ?3",
+                params![now, ban_event.participant_id, project_id],
+            )?;
+        }
+    }
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.ban_lifted', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            format!("event_{}", uuid::Uuid::new_v4()),
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": ban_event.participant_id,
+                "banEventId": ban_event_id,
+                "scope": ban_event.scope
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    let updated_participant = find_participant_by_id(&connection, &ban_event.participant_id)?
+        .ok_or_else(|| {
+            StorageError::NotFound(format!(
+                "participant {} after lifting ban",
+                ban_event.participant_id
+            ))
+        })?;
+    let updated_ban_event = find_ban_event_by_id(&connection, ban_event_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("ban event {ban_event_id} after lifting")))?;
+
+    Ok(LiftParticipantBanSummary {
+        status: "lifted".to_string(),
+        participant: updated_participant,
+        ban_event: updated_ban_event,
+    })
+}
+
+pub fn list_participant_bans(
+    path: &Path,
+    project_id: &str,
+    participant_id: &str,
+) -> StorageResult<Vec<BanEventSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let mut statement = connection.prepare(&format!(
+        "SELECT {BAN_EVENT_COLUMNS} FROM participant_ban_events
+         WHERE project_id = ?1 AND participant_id = ?2
+         ORDER BY created_at DESC"
+    ))?;
+    let rows = statement.query_map(
+        params![project_id, participant_id],
+        ban_event_summary_from_row,
+    )?;
+    collect_mapped_rows(rows)
+}
+
+/// All currently-active (not lifted) ban events for the whole project, in
+/// one query -- lets the frontend show ban badges across the participant
+/// list without an N+1 fetch per participant.
+pub fn list_active_project_ban_events(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<BanEventSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let mut statement = connection.prepare(&format!(
+        "SELECT {BAN_EVENT_COLUMNS} FROM participant_ban_events
+         WHERE project_id = ?1 AND lifted_at IS NULL
+         ORDER BY created_at DESC"
+    ))?;
+    let rows = statement.query_map(params![project_id], ban_event_summary_from_row)?;
+    collect_mapped_rows(rows)
 }
 
 pub fn rename_participant(
@@ -11926,6 +12307,237 @@ mod tests {
         assert_eq!(unchanged.status, "unchanged");
         assert!(unchanged.event_id.is_none());
         assert_eq!(health.event_count, 2);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn project_scope_ban_sets_global_status_and_records_an_event() {
+        let path = test_database_path("project_scope_ban");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let banned = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "project",
+            None,
+            Some("triste comportement"),
+        )
+        .expect("project-scope ban should pass");
+
+        assert_eq!(banned.status, "banned");
+        assert_eq!(banned.participant.status, "banned");
+        assert_eq!(banned.ban_event.scope, "project");
+        assert!(banned.ban_event.season_id.is_none());
+        assert_eq!(
+            banned.ban_event.reason.as_deref(),
+            Some("triste comportement")
+        );
+        assert!(banned.ban_event.lifted_at.is_none());
+
+        let participant =
+            find_participant_by_id(&database_connection(&path), "participant_dragonygo")
+                .expect("participant lookup should pass")
+                .expect("participant should exist");
+        assert_eq!(participant.status, "banned");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn season_scope_ban_records_an_event_without_touching_global_status() {
+        let path = test_database_path("season_scope_ban");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let banned = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "season",
+            Some("season_ygo_2026"),
+            None,
+        )
+        .expect("season-scope ban should pass");
+
+        assert_eq!(banned.ban_event.scope, "season");
+        assert_eq!(
+            banned.ban_event.season_id.as_deref(),
+            Some("season_ygo_2026")
+        );
+        // The whole point of season scope: the participant's global
+        // status is left untouched, unlike project scope.
+        assert_eq!(banned.participant.status, "active");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn season_scope_ban_rejects_a_season_from_another_project() {
+        let path = test_database_path("season_scope_ban_wrong_project");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let result = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "season",
+            Some("season_from_nowhere"),
+            None,
+        );
+
+        assert!(result.is_err());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn lifting_a_project_scope_ban_restores_active_status() {
+        let path = test_database_path("lift_project_scope_ban");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let banned = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "project",
+            None,
+            None,
+        )
+        .expect("ban should pass");
+
+        let lifted = lift_participant_ban(&path, "project_poolaupot", &banned.ban_event.id)
+            .expect("lift should pass");
+
+        assert_eq!(lifted.status, "lifted");
+        assert_eq!(lifted.participant.status, "active");
+        assert!(lifted.ban_event.lifted_at.is_some());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn lifting_a_season_scope_ban_does_not_touch_global_status() {
+        let path = test_database_path("lift_season_scope_ban");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let banned = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "season",
+            Some("season_ygo_2026"),
+            None,
+        )
+        .expect("ban should pass");
+
+        let lifted = lift_participant_ban(&path, "project_poolaupot", &banned.ban_event.id)
+            .expect("lift should pass");
+
+        assert_eq!(lifted.participant.status, "active");
+        assert!(lifted.ban_event.lifted_at.is_some());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn lifting_an_already_lifted_ban_is_rejected() {
+        let path = test_database_path("lift_already_lifted_ban");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let banned = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "project",
+            None,
+            None,
+        )
+        .expect("ban should pass");
+        lift_participant_ban(&path, "project_poolaupot", &banned.ban_event.id)
+            .expect("first lift should pass");
+
+        let second_lift = lift_participant_ban(&path, "project_poolaupot", &banned.ban_event.id);
+
+        assert!(second_lift.is_err());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn list_participant_bans_returns_newest_first() {
+        let path = test_database_path("list_participant_bans");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "season",
+            Some("season_ygo_2026"),
+            None,
+        )
+        .expect("first ban should pass");
+        lift_participant_ban(
+            &path,
+            "project_poolaupot",
+            &list_participant_bans(&path, "project_poolaupot", "participant_dragonygo")
+                .expect("list should pass")[0]
+                .id,
+        )
+        .expect("lift should pass");
+        let second = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "project",
+            None,
+            None,
+        )
+        .expect("second ban should pass");
+
+        let history = list_participant_bans(&path, "project_poolaupot", "participant_dragonygo")
+            .expect("list should pass");
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].id, second.ban_event.id);
+        assert!(history[0].lifted_at.is_none());
+        assert!(history[1].lifted_at.is_some());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn list_active_project_ban_events_excludes_lifted_bans() {
+        let path = test_database_path("list_active_project_ban_events");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let lifted = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "season",
+            Some("season_ygo_2026"),
+            None,
+        )
+        .expect("first ban should pass");
+        lift_participant_ban(&path, "project_poolaupot", &lifted.ban_event.id)
+            .expect("lift should pass");
+        let active = ban_participant(
+            &path,
+            "project_poolaupot",
+            "participant_dragonygo",
+            "project",
+            None,
+            None,
+        )
+        .expect("second ban should pass");
+
+        let events =
+            list_active_project_ban_events(&path, "project_poolaupot").expect("list should pass");
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, active.ban_event.id);
 
         cleanup_database_files(&path);
     }
