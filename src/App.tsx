@@ -14,7 +14,9 @@ import {
   Eye,
   GitBranch,
   Image as ImageIcon,
+  Info,
   KeyRound,
+  LayoutGrid,
   Link2,
   LogIn,
   MessageSquare,
@@ -301,6 +303,29 @@ const registrationFeatureLabels: Record<keyof RegistrationFeatures, string> = {
 const externalAutomationFeatureLabels: Record<keyof ExternalAutomationFeatures, string> = {
   streamerBot: "Streamer.bot",
   mixItUp: "Mix It Up"
+};
+
+// Requested after launch: each Control Room panel can be viewed on its
+// own, hiding the others, instead of only ever seeing the whole
+// multi-column dashboard at once.
+type ControlRoomPanelId =
+  | "draw"
+  | "participants"
+  | "matches"
+  | "chat"
+  | "automation"
+  | "leaderboard"
+  | "audit";
+type ControlRoomFocus = "overview" | ControlRoomPanelId;
+
+const controlRoomPanelLabels: Record<ControlRoomPanelId, string> = {
+  draw: "Tirages",
+  participants: "Participants",
+  matches: "Matchs",
+  chat: "Chat",
+  automation: "Automation",
+  leaderboard: "Classement",
+  audit: "Audit"
 };
 
 const setupLabels: Record<SetupType, string> = {
@@ -653,6 +678,12 @@ export function App() {
   // Defaults to "control" so opening a project always lands on the space
   // needed for day-to-day running, never on configuration.
   const [workspaceView, setWorkspaceView] = useState<"control" | "admin" | "tools">("control");
+  // Requested after launch: sidebar links used to only scroll to a section
+  // inside one long page showing every panel at once. "overview" keeps
+  // that default (existing tests assert several panels visible together
+  // with no navigation), but a specific panel id hides every other panel
+  // so the operator can look at just Audit, or just Classement, etc.
+  const [controlRoomFocus, setControlRoomFocus] = useState<ControlRoomFocus>("overview");
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   // Set by ProjectHub's "Rejoindre un projet" action -- there's no
   // routing, so dismissing the Hub and scrolling to the existing Sync
@@ -2335,30 +2366,91 @@ export function App() {
           </button>
         ) : null}
         {workspaceView === "control" ? (
-          <nav className="sidebar-nav">
-            <a href="#dock" aria-label="Dock">
+          <nav className="sidebar-nav" aria-label="Panneaux du Control Room">
+            <button
+              type="button"
+              className={controlRoomFocus === "overview" ? "selected" : ""}
+              aria-label="Vue d'ensemble"
+              aria-current={controlRoomFocus === "overview"}
+              title="Vue d'ensemble -- tous les panneaux"
+              onClick={() => setControlRoomFocus("overview")}
+            >
+              <LayoutGrid size={20} />
+            </button>
+            <button
+              type="button"
+              className={controlRoomFocus === "overview" ? "selected" : ""}
+              aria-label="Dock"
+              title="Dock -- toujours visible en haut du Control Room"
+              onClick={() => setControlRoomFocus("overview")}
+            >
               <Activity size={20} />
-            </a>
-            <a href="#participants" aria-label="Participants">
+            </button>
+            <button
+              type="button"
+              className={controlRoomFocus === "participants" ? "selected" : ""}
+              aria-label="Participants"
+              aria-current={controlRoomFocus === "participants"}
+              onClick={() => setControlRoomFocus("participants")}
+            >
               <Users size={20} />
-            </a>
-            <a href="#draw" aria-label="Tirages">
+            </button>
+            <button
+              type="button"
+              className={controlRoomFocus === "draw" ? "selected" : ""}
+              aria-label="Tirages"
+              aria-current={controlRoomFocus === "draw"}
+              onClick={() => setControlRoomFocus("draw")}
+            >
               <Shuffle size={20} />
-            </a>
-            <a href="#matches" aria-label="Matchs">
+            </button>
+            <button
+              type="button"
+              className={controlRoomFocus === "matches" ? "selected" : ""}
+              aria-label="Matchs"
+              aria-current={controlRoomFocus === "matches"}
+              onClick={() => setControlRoomFocus("matches")}
+            >
               <ClipboardList size={20} />
-            </a>
+            </button>
             {chatEnabled ? (
-              <a href="#chat" aria-label="Chat">
+              <button
+                type="button"
+                className={controlRoomFocus === "chat" ? "selected" : ""}
+                aria-label="Chat"
+                aria-current={controlRoomFocus === "chat"}
+                onClick={() => setControlRoomFocus("chat")}
+              >
                 <MessageSquare size={20} />
-              </a>
+              </button>
             ) : null}
-            <a href="#automation" aria-label="Automation">
+            <button
+              type="button"
+              className={controlRoomFocus === "automation" ? "selected" : ""}
+              aria-label="Automation"
+              aria-current={controlRoomFocus === "automation"}
+              onClick={() => setControlRoomFocus("automation")}
+            >
               <Settings size={20} />
-            </a>
-            <a href="#leaderboard" aria-label="Classement">
+            </button>
+            <button
+              type="button"
+              className={controlRoomFocus === "leaderboard" ? "selected" : ""}
+              aria-label="Classement"
+              aria-current={controlRoomFocus === "leaderboard"}
+              onClick={() => setControlRoomFocus("leaderboard")}
+            >
               <Trophy size={20} />
-            </a>
+            </button>
+            <button
+              type="button"
+              className={controlRoomFocus === "audit" ? "selected" : ""}
+              aria-label="Audit"
+              aria-current={controlRoomFocus === "audit"}
+              onClick={() => setControlRoomFocus("audit")}
+            >
+              <Eye size={20} />
+            </button>
           </nav>
         ) : null}
       </aside>
@@ -2569,8 +2661,23 @@ export function App() {
         </section>
         ) : null}
 
+        {workspaceView === "control" && controlRoomFocus !== "overview" ? (
+          <div className="control-room-focus-bar">
+            <span>Vue focalisée : {controlRoomPanelLabels[controlRoomFocus]}</span>
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => setControlRoomFocus("overview")}
+            >
+              <LayoutGrid size={14} aria-hidden="true" />
+              Vue d&apos;ensemble
+            </button>
+          </div>
+        ) : null}
+
         {workspaceView === "control" ? (
-        <section className="dashboard-grid">
+        <section className={`dashboard-grid ${controlRoomFocus !== "overview" ? "single-panel" : ""}`}>
+          {controlRoomFocus === "overview" || controlRoomFocus === "draw" ? (
           <DrawWorkbench
             preview={preview}
             drawConfig={drawConfig}
@@ -2606,6 +2713,8 @@ export function App() {
             canRecordOfficialDraw={Boolean(activeProject)}
             diceEnabled={diceEnabled}
           />
+          ) : null}
+          {controlRoomFocus === "overview" || controlRoomFocus === "participants" ? (
           <ParticipantPanel
             participants={participants}
             localParticipants={localParticipants}
@@ -2654,6 +2763,8 @@ export function App() {
             }
             onLiftParticipantBan={(banEventId) => void handleLiftParticipantBan(banEventId)}
           />
+          ) : null}
+          {controlRoomFocus === "overview" || controlRoomFocus === "matches" ? (
           <MatchPanel
             matches={localMatches}
             localProject={activeProject}
@@ -2663,7 +2774,8 @@ export function App() {
             onUndoMatchResult={handleUndoMatchResult}
             onReplaceMatchParticipant={handleReplaceMatchParticipant}
           />
-          {chatEnabled ? (
+          ) : null}
+          {chatEnabled && (controlRoomFocus === "overview" || controlRoomFocus === "chat") ? (
             <ChatCommandPanel
               platform={chatPlatform}
               authorDisplayName={chatAuthorDisplayName}
@@ -2682,6 +2794,7 @@ export function App() {
               onParseMessage={handleParseChatMessage}
             />
           ) : null}
+          {controlRoomFocus === "overview" || controlRoomFocus === "automation" ? (
           <AutomationPanel
             rules={automationRules}
             rulesSummary={automationRulesSummary}
@@ -2714,6 +2827,8 @@ export function App() {
             onStepDecision={handleAutomationRunStepDecision}
             obsEnabled={obsEnabled}
           />
+          ) : null}
+          {controlRoomFocus === "overview" || controlRoomFocus === "leaderboard" ? (
           <LeaderboardPanel
             rows={leaderboard}
             settings={leaderboardSettings}
@@ -2723,7 +2838,10 @@ export function App() {
             onTieBreakerChange={handleUpdateLeaderboardTieBreaker}
             onVariantChange={setLeaderboardVariant}
           />
+          ) : null}
+          {controlRoomFocus === "overview" || controlRoomFocus === "audit" ? (
           <ActivityPanel events={events} />
+          ) : null}
         </section>
         ) : null}
       </section>
@@ -3260,6 +3378,69 @@ const drawSystemOptions: { key: keyof DrawFeatures; label: string; implemented: 
   { key: "draft", label: "Draft", implemented: false }
 ];
 
+// Requested after launch: hovering the info icon next to each draw system
+// shows what it actually means, not just its name -- most of these have
+// no real engine yet (see drawSystemOptions' implemented flag), so a
+// concrete example matters even more for the ones that aren't buildable
+// yet, to set the right expectation.
+const drawSystemDetails: Record<keyof DrawFeatures, { description: string; example: string }> = {
+  weighted: {
+    description:
+      "Tire aléatoirement des participants dans la file, en pondérant les chances selon des règles (ancienneté, cooldown, anti-répétition).",
+    example: "Ex. : tirer 4 gagnants parmi 20 participants en file, sans reprendre les 3 derniers vainqueurs."
+  },
+  weightedStructured: {
+    description:
+      "Variante du tirage pondéré organisée en blocs successifs (principal, remplaçant, bonus...), chaque bloc ayant ses propres règles.",
+    example: "Ex. : un bloc « Principal » de 3 places puis un bloc « Remplaçant » de 1 place, tirés séparément."
+  },
+  bracket: {
+    description: "Élimination directe organisée en arbre : chaque défaite élimine le participant jusqu'à la finale.",
+    example: "Ex. : 16 participants, 4 tours, un seul finaliste."
+  },
+  swiss: {
+    description:
+      "Chaque tour associe des participants au score proche, sans élimination, sur un nombre fixe de rondes.",
+    example: "Ex. : 5 rondes, les meilleurs scores s'affrontent à chaque tour."
+  },
+  roundRobin: {
+    description: "Chaque participant affronte tous les autres une seule fois.",
+    example: "Ex. : 6 participants, 15 matchs au total."
+  },
+  doubleRoundRobin: {
+    description: "Chaque participant affronte tous les autres deux fois (aller-retour).",
+    example: "Ex. : 6 participants, 30 matchs au total."
+  },
+  singleElimination: {
+    description: "Une défaite élimine directement le participant de la compétition.",
+    example: "Ex. : 8 participants, 3 tours jusqu'à la finale."
+  },
+  doubleElimination: {
+    description:
+      "Chaque participant doit perdre deux fois pour être éliminé (bracket gagnants + bracket perdants).",
+    example: "Ex. : 8 participants, un repêchage possible après une première défaite."
+  },
+  pools: {
+    description:
+      "Les participants sont répartis en poules, chacun affrontant les autres membres de sa poule avant une phase finale.",
+    example: "Ex. : 16 participants en 4 poules de 4, les 2 premiers de chaque poule qualifiés."
+  },
+  seeding: {
+    description:
+      "Classement initial (têtes de série) utilisé pour organiser les tours suivants et éviter des rencontres précoces entre favoris.",
+    example: "Ex. : les 4 meilleurs participants sont répartis dans des quarts de bracket différents."
+  },
+  teams: {
+    description:
+      "Les participants sont regroupés en équipes ; les tirages et résultats s'appliquent aux équipes plutôt qu'aux individus.",
+    example: "Ex. : 4 équipes de 3 joueurs, un tirage désigne les équipes qui s'affrontent."
+  },
+  draft: {
+    description: "Sélection successive de participants par les organisateurs ou capitaines, tour par tour.",
+    example: "Ex. : chaque capitaine choisit un joueur à tour de rôle jusqu'à ce que toutes les équipes soient formées."
+  }
+};
+
 function wizardVisibleSteps(answers: WizardAnswers): WizardStepId[] {
   const steps: WizardStepId[] = ["usage", "identity", "registration"];
   if (answers.registration.twitch || answers.registration.youtube) {
@@ -3675,19 +3856,34 @@ function WizardDrawsStep({
         tant qu&apos;ils ne seront pas construits.
       </p>
       <div className="source-grid" aria-label="Systèmes de tirage">
-        {drawSystemOptions.map((option) => (
-          <label key={option.key} className="toggle-row">
-            <input
-              type="checkbox"
-              checked={answers.draw[option.key]}
-              onChange={(event) =>
-                onChange({ draw: { ...answers.draw, [option.key]: event.target.checked } })
-              }
-            />
-            {option.label}
-            {option.implemented ? null : <small> · Bientôt disponible</small>}
-          </label>
-        ))}
+        {drawSystemOptions.map((option) => {
+          const details = drawSystemDetails[option.key];
+
+          return (
+            <label key={option.key} className="toggle-row draw-system-option">
+              <input
+                type="checkbox"
+                checked={answers.draw[option.key]}
+                onChange={(event) =>
+                  onChange({ draw: { ...answers.draw, [option.key]: event.target.checked } })
+                }
+              />
+              {option.label}
+              {option.implemented ? null : <small> · Bientôt disponible</small>}
+              <span
+                className="info-icon"
+                tabIndex={0}
+                title={`${details.description} ${details.example}`}
+              >
+                <Info size={14} aria-hidden="true" />
+                <span className="info-tooltip" role="tooltip" aria-hidden="true">
+                  <strong>{details.description}</strong>
+                  <span>{details.example}</span>
+                </span>
+              </span>
+            </label>
+          );
+        })}
       </div>
       <label className="toggle-row">
         <input

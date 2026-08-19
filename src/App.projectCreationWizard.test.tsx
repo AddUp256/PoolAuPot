@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ProjectCreationWizard } from "./App";
 import {
@@ -91,6 +91,25 @@ describe("ProjectCreationWizard", () => {
     // The two implemented systems must NOT carry the label.
     const weightedRow = screen.getByText("Tirage pondéré").closest("label");
     expect(weightedRow?.textContent).not.toContain("Bientôt disponible");
+  });
+
+  it("gives each draw system its own hover description and example, not just a name", () => {
+    render(<ProjectCreationWizard onCancel={vi.fn()} onProjectCreated={vi.fn()} />);
+    goToStep("Étape : Systèmes de tirage");
+
+    const bracketRow = screen.getByText("Bracket").closest("label") as HTMLElement;
+    expect(
+      within(bracketRow).getByText(/Élimination directe organisée en arbre/)
+    ).toBeInTheDocument();
+    expect(within(bracketRow).getByText(/Ex\. :/)).toBeInTheDocument();
+
+    const weightedRow = screen.getByText("Tirage pondéré").closest("label") as HTMLElement;
+    expect(
+      within(weightedRow).getByText(/Tire aléatoirement des participants dans la file/)
+    ).toBeInTheDocument();
+
+    // Every option gets its own tooltip, not a single shared one.
+    expect(screen.getAllByRole("tooltip", { hidden: true }).length).toBe(12);
   });
 
   it("applying the 'Championnat ouvert' preset matches the Yu-Gi-Oh! use case from the brief", () => {

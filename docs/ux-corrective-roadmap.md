@@ -1390,3 +1390,80 @@ le détail de chaque item dans la section UX-R15 ci-dessus) :
 - ✅ Aucun secret n'est synchronisé ou exporté (déjà vrai aujourd'hui, préservé).
 - ✅ Les projets existants continuent de fonctionner après migration (UX-R15).
 - ✅ Les 240 tests de la baseline (§0) continuent de passer, plus les nouveaux tests de chaque phase (158 tests `src-tauri` + 160 tests frontend = 318 au total).
+
+---
+
+## 9. Retours post-lancement (après UX-R15)
+
+Une fois l'installateur reconstruit et l'application réellement lancée (Tauri,
+pas la prévisualisation web), deux retours concrets ont été formulés en
+testant le vrai produit. Traités comme une extension légère de la refonte,
+pas une nouvelle mission séparée.
+
+### Info-bulles sur les systèmes de tirage (assistant de création)
+
+**Constat :** l'étape "Systèmes de tirage" de l'assistant listait des noms
+("Bracket", "Système suisse"...) sans expliquer ce qu'ils signifient
+concrètement, ni donner d'exemple — particulièrement important pour les dix
+systèmes marqués "Bientôt disponible", où le nom seul ne suffit pas à juger
+si la fonctionnalité correspond au besoin.
+
+**Livré :** `drawSystemDetails` (`src/App.tsx`) associe à chacun des 12
+systèmes une description réelle et un exemple concret. Une icône
+d'information (survolable et focusable au clavier) affiche une bulle CSS
+au survol/focus ; le contenu est aussi porté par l'attribut `title` natif
+(lu par les lecteurs d'écran comme description de l'élément, sans dupliquer
+le texte visible dans l'arbre d'accessibilité).
+
+**Tests :** `App.projectCreationWizard.test.tsx` (+1 test) vérifie que
+chaque système a sa propre description/exemple associée à sa ligne (pas un
+texte partagé), et que les 12 bulles existent indépendamment.
+
+### Vue focalisée par bloc (Control Room)
+
+**Constat :** les liens de la barre latérale (Participants, Tirages,
+Matchs...) ne faisaient que défiler vers une section d'une page unique
+affichant tous les panneaux du Control Room simultanément — impossible de
+n'afficher, par exemple, que le Classement ou que l'Audit sans que les
+autres blocs restent visibles autour.
+
+**Livré :** nouvel état `controlRoomFocus` (`"overview"` par défaut, ou
+l'id d'un panneau précis). Les liens de la barre latérale sont devenus de
+vrais boutons de bascule (au lieu d'ancres `<a href="#...">`) : cliquer sur
+un panneau masque tous les autres et affiche une barre "Vue focalisée : X"
+avec un bouton de retour explicite. Le Dock (métriques + actions rapides)
+reste toujours visible quel que soit le mode, puisque ce n'est pas un
+"bloc" de contenu à consulter mais la barre d'action permanente ; cliquer
+sur son icône ramène d'ailleurs à la vue d'ensemble, comme le bouton dédié
+"Vue d'ensemble" ajouté en tête de la barre latérale. Un lien "Audit"
+(absent jusqu'ici de la navigation) a été ajouté pour rendre le journal
+d'activité atteignable au même titre que les autres blocs. Le défaut reste
+la vue d'ensemble (tous les panneaux, comportement historique) pour ne
+rien casser des usages existants — la vue focalisée est une capacité
+ajoutée, pas un remplacement forcé.
+
+**Tests :** `src/App.controlRoomFocus.test.tsx` (3 tests) : tous les
+panneaux visibles par défaut ; focaliser sur Classement masque les autres
+avec un retour possible ; focaliser sur Audit n'affiche que le journal,
+et cliquer sur Dock revient à la vue d'ensemble.
+
+**Vérification navigateur réelle :** les deux fonctionnalités ont été
+testées dans `poolaupot-dev`. La vue focalisée par bloc a été confirmée
+fonctionnelle de bout en bout via l'arbre d'accessibilité (bascule
+Classement → Audit → retour Vue d'ensemble, contenu réel affiché à chaque
+étape, zéro erreur console). Les info-bulles ont été vérifiées présentes
+et distinctes pour chacun des 12 systèmes via le même arbre d'accessibilité
+(le `title` de chaque icône porte un texte différent) ; la capture d'écran
+pixel du survol CSS n'a pas pu être obtenue dans cette session (le panneau
+de prévisualisation refusait de composer des images ce cycle-ci — limite
+d'outil déjà rencontrée plus tôt dans la session pour d'autres
+vérifications visuelles), mais la règle CSS a été vérifiée directement :
+sa spécificité (`.info-icon:hover .info-tooltip`, 3 sélecteurs de classe)
+l'emporte sans ambiguïté sur la règle de base (1 sélecteur), et
+`element.matches(':hover')`/`tooltip.matches(selector)` confirment tous
+deux que la règle s'applique bien à l'élément survolé — seule la lecture
+`getComputedStyle` post-survol n'a pas pu être confirmée visuellement.
+
+**Tests complets :** 39 fichiers frontend, 164 tests passants (+4 vs fin
+UX-R15) ; `tsc --noEmit`/`eslint .`/`npm run build` propres ; aucun
+changement backend, 158 tests `src-tauri` inchangés.
