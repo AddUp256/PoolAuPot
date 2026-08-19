@@ -1649,8 +1649,31 @@ built):**
       external-automation channel today; a future outbound-webhook or
       direct third-party integration would need to check the same flag
       explicitly.
-- [ ] UX-R14 — E2E scenario tests (mission brief's scenarios A-J) and
-      responsive verification at named breakpoints.
+- [~] UX-R14 — E2E scenario tests and responsive verification — partially
+      done 2026-08-19, see docs/ux-corrective-roadmap.md. Honest scope
+      note: the mission brief's literal scenarios A-J (§80) and named
+      breakpoints (§79) only ever existed in the session's initiating chat
+      message, not in a repo file, and are no longer recoverable verbatim
+      after this session's several context compactions — delivered instead
+      is the closest honest reconstruction: `src/App.e2eJourney.test.tsx`
+      chains 5 real operator actions (record result, undo, ban, UX-R13
+      no-show replacement, PANIC/resume) through one continuous render
+      session against a stateful fake backend, proving refreshPersistenceHealth()
+      actually propagates mutations across panels within a session, not
+      just per-feature in isolation. Sync/conflict scenarios stay covered
+      by the existing real sync_integration.rs tests, not duplicated here.
+      Real-browser responsive audit at 375/600/700/821/900/1000/1180/1280px
+      against the app's actual two breakpoints (1180px, 820px) found and
+      fixed two real horizontal-overflow bugs: dense inline-grid forms
+      (`.normalization-box`, `.identity-review-box`) not stacking until the
+      panel was already narrow, and a CSS Grid min-width blowout letting
+      the horizontal mobile sidebar (620px of icons) push the whole page
+      wider than a 600px viewport — fixed via `minmax(0, 1fr)` on
+      `.app-shell` and `overflow-x: auto` on `.sidebar-nav`, mirroring the
+      participants table's existing scroll-contained pattern. 153 frontend
+      tests passing across 35 files (no backend changes this phase). If
+      the original mission brief is available, a follow-up pass can verify
+      strictly against the literal scenario list.
 - [ ] UX-R15 — Existing-project migration, final documentation pass,
       Definition-of-Done verification.
 

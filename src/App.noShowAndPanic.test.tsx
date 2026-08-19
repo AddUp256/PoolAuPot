@@ -5,7 +5,6 @@ import {
   activatePanicMode,
   deactivatePanicMode,
   getPanicMode,
-  listLocalProjects,
   listProjectMatches,
   listProjectParticipants,
   replaceMatchParticipant

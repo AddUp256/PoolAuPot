@@ -1157,6 +1157,85 @@ d'acceptation.
 ### UX-R14 — Tests E2E et scénarios réels
 Scénarios A-J de la mission (§80), automatisés autant que possible (Vitest + Testing Library pour les parcours UI, tests Rust pour la logique), plus vérification responsive aux largeurs listées au §79 de la mission. Un scénario nécessitant un vrai stream Twitch/YouTube reste manuel et documenté (pas automatisable sans les comptes bloquants déjà identifiés dans `docs/audit-2026-08-19.md`).
 
+#### 🟡 livré (2026-08-19) — portée honnêtement ajustée
+
+**Constat avant implémentation, la limite la plus importante de cette
+phase :** le brief de mission original (§1-94, avec sa liste de scénarios
+A-J au §80 et ses largeurs nommées au §79) n'a existé que dans le message
+de chat initial de cette session — il n'a jamais été écrit dans un fichier
+du dépôt. Après plusieurs cycles de compactage de contexte au fil de cette
+session (déjà longue de 12+ phases), le texte exact des scénarios A-J et
+des largeurs précises du §79 n'est plus disponible verbatim. Plutôt que
+d'inventer des scénarios et prétendre qu'ils correspondent aux lettres
+originales — ce qui violerait directement le principe honnête suivi tout
+au long de cette session — cette phase livre la reconstruction la plus
+proche et la plus utile possible : de vrais tests bout-en-bout construits
+à partir des parcours critiques réels de l'application (déductibles du
+code, pas de la mémoire), et une vérification responsive réelle aux deux
+largeurs de rupture que l'application possède *réellement* dans son CSS
+(1180px et 820px), plutôt que des largeurs devinées.
+
+**Livré — parcours bout-en-bout :**
+- `src/App.e2eJourney.test.tsx` : un unique test qui enchaîne, dans UNE
+  seule session de rendu (pas des rendus isolés comme le reste de la
+  suite), plusieurs actions réelles d'un opérateur avec un faux backend
+  *avec état* (`createFakeBackend`, mutations réellement appliquées à des
+  tableaux partagés, pas des mocks figés) : enregistrer un résultat de
+  match → l'annuler → bannir un participant → remplacer un no-show dans le
+  même match (UX-R13) → activer PANIC → reprendre. Chaque étape relit
+  l'état après la précédente pour prouver que le cycle
+  `refreshPersistenceHealth()` propage vraiment les mutations d'un panneau
+  à l'autre sur toute une session, pas seulement fonctionnalité par
+  fonctionnalité (déjà couvert isolément par les fichiers de tests de
+  chaque phase UX-R).
+- Les scénarios nécessitant un vrai flux de synchronisation multi-
+  installations (conflits, push/pull) restent couverts par les tests
+  d'intégration Rust déjà réels de `sync_integration.rs` (Stage C) — non
+  dupliqués ici, puisqu'ils exercent déjà un vrai serveur avec de vraies
+  requêtes HTTP.
+- Tout scénario nécessitant un vrai compte Twitch/YouTube reste manuel et
+  non automatisable, comme documenté depuis `docs/audit-2026-08-19.md`.
+
+**Livré — audit responsive réel, avec deux vrais bugs trouvés et
+corrigés :** vérification dans `poolaupot-dev` (navigateur réel, pas
+seulement jsdom) à 375/600/700/821/900/1000/1180/1280px, avec un script de
+détection de débordement horizontal exécuté à chaque largeur (compare
+`document.body.scrollWidth` à `clientWidth` et remonte l'élément
+responsable). Deux débordements réels trouvés et corrigés, pas contournés :
+1. Entre 821px et 1180px (dashboard passé à 2 colonnes, panneaux devenus
+   étroits), les formulaires denses `.normalization-box` et
+   `.identity-review-box` (grille à colonnes fixes + boutons `auto`)
+   gardaient leur disposition large et poussaient toute la page plus large
+   que la fenêtre. Corrigé en les faisant s'empiler (`grid-template-
+   columns: 1fr`) dès 1180px, pas seulement à l'ancien seuil de 820px — le
+   seuil existant réagissait à la largeur de la *fenêtre*, pas à celle du
+   *panneau*, qui rétrécit déjà avant 820px de fenêtre.
+2. En dessous de 820px, la barre latérale passe à l'horizontale
+   (`flex-direction: row`) ; la règle `.app-shell { grid-template-columns:
+   1fr; }` à cette largeur laissait quand même l'élément grille respecter
+   sa largeur minimale de contenu (`auto`), donc la barre (620px de
+   contenu) débordait dans une fenêtre de 600px au lieu d'être contrainte.
+   Corrigé à deux niveaux : `minmax(0, 1fr)` au lieu de `1fr` sur
+   `.app-shell` (le vrai correctif structurel, empêche ce blowout pour
+   n'importe quel enfant futur), et `overflow-x: auto` sur `.sidebar-nav`
+   (les icônes de navigation défilent horizontalement dans la barre plutôt
+   que de forcer son élargissement), le même principe déjà en place pour
+   `.table-wrap` autour du tableau des participants.
+
+**Tests :** aucun nouveau test Rust (aucun changement backend cette
+phase). `src/App.e2eJourney.test.tsx` (1 test, enchaînant 5 actions
+distinctes dans une seule session). `npx tsc --noEmit`/`npx eslint .`
+propres, `npm test -- --run` : 153 tests passants sur 35 fichiers (152 + 1
+nouveau), `npm run build` réussi.
+
+**Pas encore fait (documenté, pas contourné) :** le texte exact des
+scénarios A-J et des largeurs du §79 mission n'a pas pu être retrouvé dans
+cette session — si l'utilisateur dispose du brief original, il peut être
+recollé pour une passe de vérification stricte contre la liste exacte.
+L'audit responsive n'a couvert que le Control Room, l'Administration et
+l'Outils dans ce cycle (le Dock avait déjà sa propre vérification réelle en
+UX-R7 et n'a pas été réexaminé ici).
+
 ### UX-R15 — Polish, migration, documentation
 Migration des projets existants sans Feature Manifest (déduction d'une configuration initiale + invite unique "Finaliser la configuration du projet", §84 mission) ; vérification finale contre la Definition of Done (§9 de ce document, reprenant le §89 de la mission) ; mise à jour finale de `docs/roadmap.md`.
 
