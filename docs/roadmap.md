@@ -1528,7 +1528,15 @@ built):**
       in a real browser at 320/380/450/600px. 128 frontend tests
       passing across 25 files (115 + 13 new), Rust config validated via
       `cargo build`/`clippy`/`fmt` (130 tests unaffected).
-- [ ] UX-R8 — Leaderboard admin/live/compact/public views.
+- [x] UX-R8 — Leaderboard admin/live/compact/public views — 2026-08-19,
+      see `docs/ux-corrective-roadmap.md`. `LeaderboardPanel` gained the
+      full 8-column stat set (was rank/name/points only) plus an
+      admin/live toggle (tie-breaker config visible vs. hidden, same
+      columns either way); the Dock's compact 2-column view (UX-R7) and
+      PublicViewPanel's publish flow already covered the other two
+      variants. 132 frontend tests passing across 26 files (128 + 4
+      new), verified in a real browser with real seeded data, zero
+      console errors.
 - [ ] UX-R9 — Simulation/Diagnostics/Tools relocation.
 - [ ] UX-R10 — Identity decisions, configurable ban scope, granular
       permissions, link-based invitations.

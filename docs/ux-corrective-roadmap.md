@@ -627,9 +627,58 @@ inter-fenêtres qui n'existe pas encore. Le "timer" listé dans la
 mission n'est pas livré, faute d'un événement fiable à chronométrer
 sans cette même synchronisation.
 
-### UX-R8 — Leaderboard responsive
+### UX-R8 — Leaderboard responsive — ✅ livré (2026-08-19)
 **Fichiers :** `LeaderboardPanel` décliné en variantes admin/live/compact/publique, réutilisant `computeLeaderboard` (`src/domain/leaderboard.ts`, inchangé).
 **Critère d'acceptation :** la vue compacte réduit les colonnes avant la taille de police (test snapshot des colonnes affichées à largeur dock).
+
+**Constat avant d'écrire le code :** trois des quatre variantes
+existaient déjà, éparpillées sans qu'on les pense comme un ensemble
+cohérent -- `LeaderboardPanel` (Control Room, mais réduit à 3 colonnes
+seulement : rang/nom/points, aucune vraie vue "complète"),
+`PublicViewPanel` (publication vers le serveur de sync auto-hébergé,
+déjà fonctionnelle), et le classement compact du Dock (UX-R7, 2
+colonnes). Il manquait une vraie distinction admin/live et un contenu
+"admin" réellement plus riche que ce qui existait -- sans quoi
+"compact réduit les colonnes" n'aurait rien de significatif à réduire.
+
+**Livré :** `LeaderboardPanel` étoffé avec les colonnes complètes
+(rang, nom, joués, victoires, nuls, défaites, taux, points -- 8
+colonnes, réutilisant les mêmes libellés que `leaderboardTieBreakerLabels`
+déjà utilisés dans les sélecteurs de critère). Nouveau prop `variant :
+"admin" | "live"` : **admin** affiche les sélecteurs de critère de
+départage (configuration organisateur) en plus des 8 colonnes ;
+**live** affiche les mêmes 8 colonnes sans les contrôles de
+configuration, pour un affichage propre destiné au public/stream.
+Bascule via deux onglets dans l'en-tête du panneau (`role="tablist"`),
+état géré par un nouvel `leaderboardVariant` dans `App()`. **compact**
+reste le classement du Dock (UX-R7, 2 colonnes : nom + points) --
+inchangé, vraie réduction désormais mesurable contre les 8 colonnes du
+bureau. **public** reste `PublicViewPanel`, inchangé.
+
+**Vérifié en navigateur réel :** projet démo, colonnes NOM/J/V/N/D/TAUX/PTS
+affichées avec les vraies données ("DragonYGO 1 1 0 0 100% 3 pts") ;
+clic sur "Live" -- les sélecteurs de critère disparaissent, les 8
+colonnes restent identiques ; onglet "Live" correctement marqué
+sélectionné. Zéro erreur console.
+
+**Tests :** nouveau `App.leaderboardVariants.test.tsx` (4 tests :
+en-tête à 8 colonnes + contrôles visibles par défaut (admin) ;
+contrôles masqués en "Live" sans changement du nombre de colonnes ;
+retour à "Admin" restaure les contrôles ; les 8 colonnes du bureau sont
+un vrai balisage, pas un artifice de police réduite -- vérifié via
+`getComputedStyle`). 132 tests frontend au total sur 26 fichiers (128 +
+4 nouveaux), `tsc --noEmit` et `eslint` propres, `npm run build`
+réussi. Aucun changement Rust ce tour-ci.
+
+**Pas encore fait (limite honnête) :** pas de test de snapshot au sens
+strict (capture figée des colonnes) -- remplacé par une assertion
+directe sur `children.length` du DOM réel, jugée équivalente et plus
+robuste aux changements de mise en forme. La vue "publique" telle que
+servie par `sync-server` (page HTML lisible par un humain, par
+opposition au JSON brut du snapshot) n'a pas été inspectée dans cette
+phase -- son contenu de données est déjà complet (tous les champs de
+`LeaderboardRow`), seule sa présentation éventuelle reste hors du
+périmètre de cette refonte frontend.
 
 ### UX-R9 — Simulation/Diagnostics/Outils
 **Fichiers :** relocalisation de `DiagnosticsPanel`, du simulateur chat, du bouton seed, des exports techniques sous un espace "Outils" ; remplacement des messages techniques bruts par des messages humains + "Afficher le diagnostic".

@@ -2668,7 +2668,6 @@ th {
   list-style: none;
 }
 
-.leaderboard-list li,
 .activity-list li {
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr) auto;
@@ -2678,6 +2677,65 @@ th {
   padding: 8px 10px;
   border-radius: 8px;
   background: #fbfcfe;
+}
+
+/* UX-R8: the "admin"/"live" desktop view shows the full stat set (rank,
+   name, played/wins/draws/losses, win rate, points) -- a real, wider
+   column set that the Dock's compact leaderboard (DockView.tsx) reduces
+   from, rather than shrinking font size to fit everything. */
+.leaderboard-list-header,
+.leaderboard-list li {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) repeat(4, 32px) 48px 56px;
+  align-items: center;
+  gap: 8px;
+}
+
+.leaderboard-list-header {
+  padding: 0 10px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.leaderboard-list li {
+  min-height: 42px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fbfcfe;
+}
+
+.leaderboard-list li span {
+  text-align: center;
+}
+
+.leaderboard-list li span:nth-child(2) {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.leaderboard-variant-switch {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.leaderboard-variant-switch button {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #ffffff;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.leaderboard-variant-switch button.selected {
+  border-color: #0f766e;
+  background: #0f766e;
+  color: #ffffff;
 }
 
 .rank {

@@ -664,6 +664,9 @@ export function App() {
   const [leaderboardSettings, setLeaderboardSettings] =
     useState<LeaderboardSettings>(defaultLeaderboardSettings);
   const [leaderboardMutation, setLeaderboardMutation] = useState<string | null>(null);
+  // UX-R8: "admin" (tie-breaker controls visible) vs "live" (clean,
+  // audience-safe display) -- see the LeaderboardPanel variant note above.
+  const [leaderboardVariant, setLeaderboardVariant] = useState<"admin" | "live">("admin");
   const [manualParticipantName, setManualParticipantName] = useState("");
   const [participantCsvText, setParticipantCsvText] = useState("");
   const [participantCsvPreview, setParticipantCsvPreview] =
@@ -2296,7 +2299,9 @@ export function App() {
             settings={leaderboardSettings}
             localProject={activeProject}
             leaderboardMutation={leaderboardMutation}
+            variant={leaderboardVariant}
             onTieBreakerChange={handleUpdateLeaderboardTieBreaker}
+            onVariantChange={setLeaderboardVariant}
           />
           <ActivityPanel events={events} />
         </section>
@@ -7264,12 +7269,22 @@ function AutomationPanel({
   );
 }
 
+// UX-R8: "admin" exposes the tie-breaker configuration controls (organizer
+// only); "live" hides them for a clean, audience-safe display -- both show
+// the same full stat columns. The Dock's own leaderboard (DockView.tsx,
+// UX-R7) is the genuinely reduced "compact" variant (name + points only);
+// PublicViewPanel already covers "public" (publishes a snapshot to the
+// self-hosted sync server). See docs/ux-corrective-roadmap.md UX-R8.
+type LeaderboardPanelVariant = "admin" | "live";
+
 interface LeaderboardPanelProps {
   rows: ReturnType<typeof computeLeaderboard>;
   settings: LeaderboardSettings;
   localProject?: ProjectSummary;
   leaderboardMutation: string | null;
+  variant: LeaderboardPanelVariant;
   onTieBreakerChange(index: number, tieBreaker: LeaderboardTieBreaker): void;
+  onVariantChange(variant: LeaderboardPanelVariant): void;
 }
 
 function LeaderboardPanel({
@@ -7277,7 +7292,9 @@ function LeaderboardPanel({
   settings,
   localProject,
   leaderboardMutation,
-  onTieBreakerChange
+  variant,
+  onTieBreakerChange,
+  onVariantChange
 }: LeaderboardPanelProps) {
   const visibleTieBreakers = normalizeTieBreakers(settings.tieBreakers).slice(0, 4);
 
@@ -7288,35 +7305,72 @@ function LeaderboardPanel({
           <p className="eyebrow">Leaderboard</p>
           <h2>Classement</h2>
         </div>
+        <div className="leaderboard-variant-switch" role="tablist" aria-label="Vue du classement">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={variant === "admin"}
+            className={variant === "admin" ? "selected" : ""}
+            onClick={() => onVariantChange("admin")}
+          >
+            Admin
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={variant === "live"}
+            className={variant === "live" ? "selected" : ""}
+            onClick={() => onVariantChange("live")}
+          >
+            Live
+          </button>
+        </div>
         <Trophy size={22} aria-hidden="true" />
       </div>
-      <div className="leaderboard-controls">
-        {visibleTieBreakers.map((tieBreaker, index) => (
-          <label key={`${tieBreaker}-${index}`}>
-            <span>{index + 1}</span>
-            <select
-              value={tieBreaker}
-              onChange={(event) =>
-                onTieBreakerChange(index, event.target.value as LeaderboardTieBreaker)
-              }
-              disabled={!localProject}
-              aria-label={`Critère classement ${index + 1}`}
-            >
-              {leaderboardTieBreakerOptions.map((option) => (
-                <option key={option} value={option}>
-                  {leaderboardTieBreakerLabels[option]}
-                </option>
-              ))}
-            </select>
-          </label>
-        ))}
-      </div>
+      {variant === "admin" ? (
+        <div className="leaderboard-controls">
+          {visibleTieBreakers.map((tieBreaker, index) => (
+            <label key={`${tieBreaker}-${index}`}>
+              <span>{index + 1}</span>
+              <select
+                value={tieBreaker}
+                onChange={(event) =>
+                  onTieBreakerChange(index, event.target.value as LeaderboardTieBreaker)
+                }
+                disabled={!localProject}
+                aria-label={`Critère classement ${index + 1}`}
+              >
+                {leaderboardTieBreakerOptions.map((option) => (
+                  <option key={option} value={option}>
+                    {leaderboardTieBreakerLabels[option]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      ) : null}
       {leaderboardMutation ? <div className="leaderboard-note">{leaderboardMutation}</div> : null}
+      <div className="leaderboard-list-header" aria-hidden="true">
+        <span className="rank" />
+        <span>Nom</span>
+        <span>J</span>
+        <span>V</span>
+        <span>N</span>
+        <span>D</span>
+        <span>Taux</span>
+        <span>Pts</span>
+      </div>
       <ol className="leaderboard-list">
         {rows.slice(0, 6).map((row, index) => (
           <li key={row.participantId}>
             <span className="rank">{index + 1}</span>
             <span>{row.displayName}</span>
+            <span>{row.played}</span>
+            <span>{row.wins}</span>
+            <span>{row.draws}</span>
+            <span>{row.losses}</span>
+            <span>{Math.round(row.winRate * 100)}%</span>
             <strong>{row.points} pts</strong>
           </li>
         ))}
