@@ -942,10 +942,41 @@ h2 {
 }
 
 .draw-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   margin-top: 10px;
   padding: 8px 10px;
   border-radius: 8px;
   font-weight: 750;
+}
+
+/* UX-R9: the "Afficher le diagnostic" reveal for humanized errors. */
+.diagnostic-detail-toggle {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.link-button {
+  border: none;
+  background: none;
+  padding: 0;
+  color: inherit;
+  text-decoration: underline;
+  font-weight: 700;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.diagnostic-detail-toggle code {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.08);
+  font-size: 0.78rem;
+  font-weight: 600;
 }
 
 .draw-note.info {

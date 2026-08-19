@@ -33,6 +33,7 @@ import {
   Users,
   Wifi,
   WifiOff,
+  Wrench,
   XCircle
 } from "lucide-react";
 import { buildSampleProject } from "./data/sampleProject";
@@ -118,6 +119,7 @@ import {
   type ControlRoomPrimaryAction,
   type ControlRoomStateDerivation
 } from "./domain/controlRoomState";
+import { humanizeStorageError } from "./domain/errorMessages";
 import { sampleAutomationCatalog, sampleAutomationRules } from "./data/sampleAutomations";
 import { buildMockChatMessage, mockChatScenarios } from "./infrastructure/mockChatAdapter";
 import { buildMockObsCatalogSnapshot } from "./infrastructure/mockObsAdapter";
@@ -239,6 +241,10 @@ type DrawNoteTone = "info" | "success" | "warning" | "danger";
 interface DrawPersistenceNote {
   tone: DrawNoteTone;
   message: string;
+  // UX-R9: the raw technical error text (see src/domain/errorMessages.ts),
+  // kept only for an optional "Afficher le diagnostic" reveal -- never
+  // shown by default.
+  detail?: string;
 }
 
 interface StructuredDrawBlockView {
@@ -614,7 +620,7 @@ export function App() {
   // long scrolling page -- see docs/ux-corrective-roadmap.md UX-R5.
   // Defaults to "control" so opening a project always lands on the space
   // needed for day-to-day running, never on configuration.
-  const [workspaceView, setWorkspaceView] = useState<"control" | "admin">("control");
+  const [workspaceView, setWorkspaceView] = useState<"control" | "admin" | "tools">("control");
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   // Set by ProjectHub's "Rejoindre un projet" action -- there's no
   // routing, so dismissing the Hub and scrolling to the existing Sync
@@ -1115,8 +1121,10 @@ export function App() {
 
       await refreshPersistenceHealth();
     } catch (error) {
-      const message = error instanceof Error ? error.message : "erreur inconnue";
-      setAutomationRulesMutation(`Sauvegarde automation impossible : ${message}`);
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      setAutomationRulesMutation(
+        `Sauvegarde automation impossible : ${humanizeStorageError(rawMessage).summary}`
+      );
     }
   }
 
@@ -1142,8 +1150,10 @@ export function App() {
 
       await refreshPersistenceHealth();
     } catch (error) {
-      const message = error instanceof Error ? error.message : "erreur inconnue";
-      setAutomationRulesMutation(`Reset automation impossible : ${message}`);
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      setAutomationRulesMutation(
+        `Reset automation impossible : ${humanizeStorageError(rawMessage).summary}`
+      );
     }
   }
 
@@ -1590,8 +1600,10 @@ export function App() {
           await refreshPersistenceHealth();
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : "erreur inconnue";
-        setChatMutation(`Commande chat non appliquée : ${message}`);
+        const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+        setChatMutation(
+          `Commande chat non appliquée : ${humanizeStorageError(rawMessage).summary}`
+        );
         return;
       }
     }
@@ -1703,10 +1715,12 @@ export function App() {
         });
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : "erreur inconnue";
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      const { summary, detail } = humanizeStorageError(rawMessage);
       setDrawPersistenceNote({
         tone: "danger",
-        message: `Audit officiel non enregistré localement : ${message}`
+        message: `Audit officiel non enregistré localement : ${summary}`,
+        detail: detail ?? undefined
       });
     }
   }
@@ -1790,10 +1804,12 @@ export function App() {
         });
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : "erreur inconnue";
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      const { summary, detail } = humanizeStorageError(rawMessage);
       setDrawPersistenceNote({
         tone: "danger",
-        message: `Export d'audit impossible : ${message}`
+        message: `Export d'audit impossible : ${summary}`,
+        detail: detail ?? undefined
       });
     }
   }
@@ -1816,10 +1832,12 @@ export function App() {
         });
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : "erreur inconnue";
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      const { summary, detail } = humanizeStorageError(rawMessage);
       setDrawPersistenceNote({
         tone: "danger",
-        message: `Ouverture d'audit impossible : ${message}`
+        message: `Ouverture d'audit impossible : ${summary}`,
+        detail: detail ?? undefined
       });
     }
   }
@@ -1899,10 +1917,12 @@ export function App() {
         ...current
       ]);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "erreur inconnue";
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      const { summary, detail } = humanizeStorageError(rawMessage);
       setDrawPersistenceNote({
         tone: "danger",
-        message: `Expression de dés invalide : ${message}`
+        message: `Expression de dés invalide : ${summary}`,
+        detail: detail ?? undefined
       });
     }
   }
@@ -2005,6 +2025,18 @@ export function App() {
           >
             <Settings size={18} />
             <span className="sr-only">Administration</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceView === "tools"}
+            className={workspaceView === "tools" ? "selected" : ""}
+            title="Outils"
+            aria-label="Outils"
+            onClick={() => setWorkspaceView("tools")}
+          >
+            <Wrench size={18} />
+            <span className="sr-only">Outils</span>
           </button>
         </div>
         {workspaceView === "control" ? (
@@ -2155,6 +2187,12 @@ export function App() {
             onImportLocalExport={handleImportLocalExport}
             onProjectCreatedFromTemplate={(projectId) => void refreshPersistenceHealth(projectId)}
           />
+        </section>
+        ) : null}
+
+        {workspaceView === "tools" ? (
+        <section className="dashboard-grid admin-grid">
+          <DiagnosticsPanel />
         </section>
         ) : null}
 
@@ -3595,7 +3633,6 @@ function SetupAssistant({
         projectName={activeProject?.name ?? "PoolAuPot"}
         onProjectCreated={onProjectCreatedFromTemplate}
       />
-      <DiagnosticsPanel />
     </article>
   );
 }
@@ -5329,6 +5366,22 @@ interface DrawWorkbenchProps {
   diceEnabled: boolean;
 }
 
+// UX-R9: humanized errors keep the raw technical string available on
+// demand instead of discarding it -- an organizer chasing a real bug
+// still needs the exact detail for a support report.
+function DiagnosticDetailToggle({ detail }: { detail: string }) {
+  const [revealed, setRevealed] = useState(false);
+
+  return (
+    <span className="diagnostic-detail-toggle">
+      <button type="button" className="link-button" onClick={() => setRevealed((value) => !value)}>
+        {revealed ? "Masquer le diagnostic" : "Afficher le diagnostic"}
+      </button>
+      {revealed ? <code>{detail}</code> : null}
+    </span>
+  );
+}
+
 function DrawWorkbench({
   preview,
   drawConfig,
@@ -5559,7 +5612,12 @@ function DrawWorkbench({
       ) : null}
 
       {drawPersistenceNote ? (
-        <div className={`draw-note ${drawPersistenceNote.tone}`}>{drawPersistenceNote.message}</div>
+        <div className={`draw-note ${drawPersistenceNote.tone}`}>
+          <span>{drawPersistenceNote.message}</span>
+          {drawPersistenceNote.detail ? (
+            <DiagnosticDetailToggle detail={drawPersistenceNote.detail} />
+          ) : null}
+        </div>
       ) : null}
 
       {structuredDrawBlocks.length > 0 ? (
@@ -6618,7 +6676,7 @@ function ChatCommandPanel({
       <div className="panel-heading">
         <div>
           <p className="eyebrow">Chat</p>
-          <h2>Commandes mockées</h2>
+          <h2>Commandes chat</h2>
         </div>
         <MessageSquare size={22} aria-hidden="true" />
       </div>

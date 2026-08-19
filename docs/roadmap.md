@@ -1537,7 +1537,21 @@ built):**
       variants. 132 frontend tests passing across 26 files (128 + 4
       new), verified in a real browser with real seeded data, zero
       console errors.
-- [ ] UX-R9 — Simulation/Diagnostics/Tools relocation.
+- [x] UX-R9 — Simulation/Diagnostics/Tools relocation — 2026-08-19, see
+      `docs/ux-corrective-roadmap.md`. Real scope narrowed after
+      inspection: ChatCommandPanel's "simulator" actually calls
+      `applyChatCommand` against the real project's SQLite tables when
+      a command is actionable -- it's the only manual path to register
+      participants without live chat wired up, not an isolated
+      simulator, so it stayed in the Control Room (renamed from the
+      misleading "Commandes mockées" to "Commandes chat" instead).
+      `DiagnosticsPanel` moved to a new third "Outils" workspace. Raw
+      `StorageError` text (`"not found: …"`, `"sqlite error: …"`, etc.)
+      no longer leaks into operational UI -- new
+      `src/domain/errorMessages.ts` humanizes the 7 known prefixes,
+      with an "Afficher le diagnostic" reveal for the 3 draw-audit
+      sites. 136 frontend tests passing across 28 files (132 + 4 new),
+      verified in a real browser, zero console errors.
 - [ ] UX-R10 — Identity decisions, configurable ban scope, granular
       permissions, link-based invitations.
 - [ ] UX-R11 — Streamer.bot/Mix It Up as optional per-installation

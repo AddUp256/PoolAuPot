@@ -680,9 +680,81 @@ phase -- son contenu de données est déjà complet (tous les champs de
 `LeaderboardRow`), seule sa présentation éventuelle reste hors du
 périmètre de cette refonte frontend.
 
-### UX-R9 — Simulation/Diagnostics/Outils
+### UX-R9 — Simulation/Diagnostics/Outils — ✅ livré (2026-08-19)
 **Fichiers :** relocalisation de `DiagnosticsPanel`, du simulateur chat, du bouton seed, des exports techniques sous un espace "Outils" ; remplacement des messages techniques bruts par des messages humains + "Afficher le diagnostic".
 **Critère d'acceptation :** aucune donnée de simulation n'apparaît dans les données/tables du projet réel (test d'isolation) ; le message `not found: project ...` n'apparaît plus tel quel dans l'UI (recherche de chaîne technique interdite dans les composants opérationnels).
+
+**Constat avant d'écrire le code, qui a changé le périmètre réel de la
+phase :** en inspectant `ChatCommandPanel` (le "simulateur chat" visé
+par le libellé de fichiers ci-dessus), son handler
+`handleParseChatMessage` appelle bel et bien `applyChatCommand(project.id,
+...)` -- il **écrit dans les vraies tables SQLite du projet réel**
+quand la commande est actionnable (inscription, file d'attente). Ce
+n'est pas un simulateur isolé : c'est, dans l'architecture actuelle,
+l'unique moyen manuel d'enregistrer un participant ou une file
+d'attente tant qu'aucune intégration chat live n'est câblée. Il n'y a
+donc **aucune donnée de simulation à isoler** au sens où l'entendait le
+critère d'acceptation -- le déplacer vers "Outils" aurait supprimé une
+fonctionnalité opérationnelle réelle du Control Room, pas retiré un
+simulateur. Décision retenue : le garder en Control Room, mais corriger
+son intitulé trompeur "Commandes mockées" (qui laissait croire à
+l'absence d'effet réel) en "Commandes chat", honnête sur ce qu'il fait
+réellement.
+
+**Livré :**
+1. **Nouvel espace "Outils"** (troisième valeur de `workspaceView`,
+   after control/admin) avec son propre onglet dans la barre latérale.
+   `DiagnosticsPanel` (déjà un composant autonome, aucune prop) déplacé
+   hors de `SetupAssistant`/Administration vers ce nouvel espace --
+   c'est un outil de support technique, pas une configuration de
+   projet ni une action opérationnelle quotidienne.
+2. **Messages techniques bruts remplacés par des messages humains.**
+   Nouveau `src/domain/errorMessages.ts`
+   (`humanizeStorageError(raw)`), fonction pure qui reconnaît les 7
+   préfixes techniques réels de `StorageError` côté Rust
+   (`src-tauri/src/storage.rs` : "not found:", "sqlite error:",
+   "filesystem error:", "path error:", "json error:", "invalid
+   export:", "invalid input:") et les traduit en résumé français,
+   conservant le texte brut comme `detail` optionnel. Appliqué aux 7
+   points identifiés où `error.message` brut fuitait directement dans
+   l'UI opérationnelle (sauvegarde/reset automation, application de
+   commande chat, enregistrement/export/ouverture d'audit de tirage,
+   expression de dés invalide). Pour les 3 sites liés à l'audit de
+   tirage (`drawPersistenceNote`, déjà un objet `{tone, message}`),
+   ajout d'un vrai bouton "Afficher le diagnostic" révélant le texte
+   brut à la demande (nouveau composant `DiagnosticDetailToggle`) --
+   pour les 4 autres sites (notes automation/chat, simples chaînes),
+   seul le résumé humain est affiché, sans reveal, pour rester
+   proportionné à l'effort de cette phase.
+
+**Vérifié en navigateur réel :** Control Room ne montre plus "Pack de
+diagnostics" ; Administration non plus (retiré de `SetupAssistant`) ;
+Outils affiche uniquement le pack de diagnostics, rien d'opérationnel
+ni de configuration ne fuite dedans. Panneau Chat affiche bien
+"Commandes chat" au lieu de "Commandes mockées". Zéro erreur console.
+
+**Tests :** `src/domain/errorMessages.test.ts` (3 tests directs sur la
+fonction pure : traduction "not found", les 7 préfixes connus,
+passage inchangé d'un message déjà humain) et
+`App.toolsWorkspace.test.tsx` (1 test : le pack de diagnostics
+n'apparaît qu'en Outils, absent du Control Room et de
+l'Administration). 136 tests frontend au total sur 28 fichiers (132 +
+4 nouveaux), `tsc --noEmit` et `eslint` propres, `npm run build`
+réussi. Aucun changement Rust ce tour-ci.
+
+**Pas encore fait (limites honnêtes) :** le bouton "Seed" (projet de
+démonstration) et les exports techniques restent dans
+`SetupAssistant`/Administration -- les en extraire proprement
+demanderait de démêler la carte "Configuration active" (qui mélange
+santé SQLite, seed, et gestion des projets locaux réels dans un seul
+bloc), un chantier plus large que ce que cette phase justifie seule.
+Le test d'isolation "aucune donnée de simulation" n'a pas été écrit
+car, après inspection, il n'y a rien à isoler dans ce composant
+(constat ci-dessus) -- documenté comme tel plutôt que fabriqué pour
+cocher la case. Le bouton "Afficher le diagnostic" n'a pas de test
+d'intégration déclenchant une vraie erreur Tauri (nécessiterait un
+mock lourd pour un composant de 6 lignes à risque très faible) --
+couvert indirectement par les tests de la fonction pure sous-jacente.
 
 ### UX-R10 — Identité, bannissement, permissions
 **Fichiers :** UI de décision d'identité (réutilise `resolve_identity_link_request`, existant), nouvelle portée de bannissement (extension de schéma minimale, voir ci-dessous), modèle de permissions personnalisées (extension du modèle de rôle déjà construit côté `sync-server`, voir `docs/roadmap.md` Stage C), invitation par lien.

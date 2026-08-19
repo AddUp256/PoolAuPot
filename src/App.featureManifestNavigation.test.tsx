@@ -97,7 +97,7 @@ describe("Feature-Manifest-driven navigation (UX-R4)", () => {
     });
     expect(screen.queryByLabelText("Lancer de dés")).toBeNull();
     expect(screen.queryByText("Catalogue OBS")).toBeNull();
-    expect(screen.queryByText("Commandes mockées")).toBeNull();
+    expect(screen.queryByText("Commandes chat")).toBeNull();
     expect(screen.queryByLabelText("Chat")).toBeNull();
   });
 
@@ -119,7 +119,7 @@ describe("Feature-Manifest-driven navigation (UX-R4)", () => {
     // Two legitimate matches when OBS is on: the catalog card's own label
     // and the automation readiness checklist entry for it.
     expect(screen.getAllByText("Catalogue OBS").length).toBe(2);
-    expect(screen.getByText("Commandes mockées")).toBeInTheDocument();
+    expect(screen.getByText("Commandes chat")).toBeInTheDocument();
     expect(screen.getByLabelText("Chat")).toBeInTheDocument();
   });
 });
