@@ -137,6 +137,7 @@ import {
   exportLocalProject,
   exportOfficialDrawAudit,
   exportProjectTemplate,
+  fetchObsSceneCatalog,
   importLocalProjectTemplate,
   listLocalProjectTemplates,
   getDiagnosticsBundle,
@@ -1955,18 +1956,41 @@ export function App() {
     setAutomationRunNote("Aucune règle active pour ce déclencheur");
   }
 
-  function handleSyncMockObsCatalog() {
-    const snapshot = buildMockObsCatalogSnapshot();
+  // UX-R12: obs.rs already had a working connect/authenticate handshake
+  // (check_obs_connection); this reuses it to also list real scenes/sources
+  // (fetch_obs_scene_catalog) instead of only checking connectivity. Falls
+  // back to the mock catalog only in web-preview (no Tauri backend exists to
+  // reach OBS through there at all) or when OBS itself rejects the
+  // connection -- an honest "OBS déconnecté" state, not a silent mock swap.
+  async function handleSyncObsCatalog() {
+    setObsCatalogNote("Connexion à OBS…");
 
-    setObsCatalogSnapshot(snapshot);
-    setObsCatalogConnection({
-      mode: "mock",
-      connected: true,
-      lastError: null
-    });
-    setObsCatalogNote(
-      `${snapshot.scenes.length} scène(s) OBS mock synchronisée(s)`
-    );
+    try {
+      const entries = await fetchObsSceneCatalog();
+
+      if (!entries) {
+        const snapshot = buildMockObsCatalogSnapshot();
+        setObsCatalogSnapshot(snapshot);
+        setObsCatalogConnection({ mode: "mock", connected: true, lastError: null });
+        setObsCatalogNote(
+          `Indisponible en prévisualisation web · ${snapshot.scenes.length} scène(s) mock synchronisée(s)`
+        );
+        return;
+      }
+
+      const snapshot: ObsCatalogSnapshot = {
+        mode: "live",
+        fetchedAt: new Date().toISOString(),
+        scenes: entries
+      };
+      setObsCatalogSnapshot(snapshot);
+      setObsCatalogConnection({ mode: "live", connected: true, lastError: null });
+      setObsCatalogNote(`${snapshot.scenes.length} scène(s) OBS synchronisée(s) en direct`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setObsCatalogConnection((current) => ({ ...current, mode: "live", connected: false, lastError: message }));
+      setObsCatalogNote(`Connexion OBS impossible : ${message}`);
+    }
   }
 
   function handleAutomationRunStepDecision(stepId: string, decision: AutomationRunDecision) {
@@ -2446,7 +2470,7 @@ export function App() {
             onResetRules={handleResetAutomationRules}
             onRuleEnabledChange={handleAutomationRuleEnabledChange}
             onRuleTriggerChange={handleAutomationRuleTriggerChange}
-            onSyncObsCatalog={handleSyncMockObsCatalog}
+            onSyncObsCatalog={handleSyncObsCatalog}
             onArmExecutionPlan={handleArmAutomationExecutionPlan}
             onCreateDispatchBatch={handleCreateAutomationDispatchBatch}
             onStepDecision={handleAutomationRunStepDecision}
@@ -7304,8 +7328,8 @@ function AutomationPanel({
             type="button"
             className="compact-command"
             onClick={onSyncObsCatalog}
-            title="Synchroniser le catalogue OBS mock"
-            aria-label="Synchroniser le catalogue OBS mock"
+            title="Synchroniser le catalogue de scènes OBS"
+            aria-label="Synchroniser le catalogue de scènes OBS"
           >
             <RefreshCw size={16} />
             Sync

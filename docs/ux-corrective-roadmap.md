@@ -948,6 +948,100 @@ départage configurables du projet.
 **Fichiers :** branchement du client OBS réel (`src-tauri/src/obs.rs`, déjà fonctionnel pour la connexion/authentification) au listing scènes/sources, remplaçant le sélecteur manuel par un sélecteur alimenté.
 **Critère d'acceptation :** avec un vrai OBS accessible (test manuel documenté, pas automatisable sans instance OBS), le sélecteur liste les scènes réelles ; sans OBS actif dans le manifeste, aucun panneau OBS ne s'affiche.
 
+#### ✅ livré (2026-08-19)
+
+**Constat avant implémentation :** `obs.rs` avait déjà un handshake
+Hello/Identify/Identified complet avec authentification (obs-websocket v5,
+utilisé par `check_obs_connection`), mais rien après — la connexion était
+fermée immédiatement, sans jamais lister quoi que ce soit. Le catalogue OBS
+côté frontend (`src/domain/obsCatalog.ts`, `ObsCatalogSnapshot`/`mode:
+"live"|"mock"`) avait déjà toute la structure pour un mode "live", mais
+`handleSyncMockObsCatalog` ne l'alimentait jamais qu'avec
+`buildMockObsCatalogSnapshot()` — un catalogue statique à 4 scènes
+inventées.
+
+**Livré :**
+- `src-tauri/src/obs.rs` : le handshake est factorisé dans
+  `connect_and_identify` (partagé désormais par `check_connection` et le
+  nouveau code), et une nouvelle fonction `fetch_scene_catalog` envoie une
+  requête `GetSceneList` puis, pour chaque scène, une requête
+  `GetSceneItemList` (protocole obs-websocket v5, opcodes 6/7 — Request/
+  RequestResponse), via un nouvel helper générique `send_request`
+  (requestId en UUID, timeout, gestion de `requestStatus.result: false`
+  avec le message d'erreur OBS remonté tel quel).
+- Nouvelle commande Tauri `fetch_obs_scene_catalog`, réutilisant les mêmes
+  secrets `obs`/host/port/password que `check_obs_connection`.
+- `src/infrastructure/localPersistence.ts` : nouveau wrapper
+  `fetchObsSceneCatalog()`, retournant `null` en prévisualisation web (pas
+  de backend Tauri à interroger) plutôt qu'un catalogue inventé.
+- `src/App.tsx` : `handleSyncObsCatalog` (remplace
+  `handleSyncMockObsCatalog`) tente la connexion réelle en premier ; si
+  elle réussit, le catalogue passe en mode `"live"` avec les vraies scènes/
+  sources ; si `fetchObsSceneCatalog()` renvoie `null` (prévisualisation
+  web), elle retombe explicitement sur le catalogue mock avec une note
+  honnête ("Indisponible en prévisualisation web · N scène(s) mock
+  synchronisée(s)") plutôt que de simuler une réussite ; si OBS rejette la
+  connexion (non lancé, mauvais port, mot de passe incorrect), l'erreur est
+  affichée telle quelle ("Connexion OBS impossible : ...") et le dernier
+  catalogue connu (mock ou live) reste actif — `obsCatalogHealth` avait déjà
+  cette logique d'état `"error"` conservant le dernier catalogue, elle
+  n'avait simplement jamais été exercée par un vrai échec.
+- Le catalogue mock (`src/infrastructure/mockObsAdapter.ts`) est conservé
+  comme repli explicite, pas supprimé : les règles automation seed
+  (`src/data/sampleAutomations.ts`) référencent ses noms de scènes
+  ("Stream principal", "Tirage live"...), donc le retirer aurait cassé la
+  validation des règles de démonstration pour quiconque n'a pas OBS
+  installé.
+- Le critère "sans OBS actif dans le manifeste, aucun panneau OBS ne
+  s'affiche" était déjà garanti par UX-R4 (`obsEnabled` gate tout le bloc
+  `.automation-obs-catalog`) — non retouché, déjà testé par
+  `App.featureManifestNavigation.test.tsx`.
+
+**Tests :**
+- `src-tauri/src/obs.rs` : 2 nouveaux tests d'intégration qui montent un
+  vrai serveur WebSocket local (`tokio::net::TcpListener` +
+  `tokio_tungstenite::accept_async`) qui parle le protocole obs-websocket
+  v5 réel côté serveur — même philosophie "vrai serveur, vrai
+  protocole" que `sync_integration.rs`/`local_api_integration.rs`, ce
+  module jouant ici le rôle serveur puisqu'aucune instance OBS réelle
+  n'est disponible en CI :
+  `fetch_scene_catalog_lists_real_scenes_and_sources` (2 scènes, sources
+  distinctes par scène, vérifie le parsing complet) et
+  `fetch_scene_catalog_surfaces_an_obs_error_response` (le serveur renvoie
+  `requestStatus.result: false` avec un commentaire, vérifie que le message
+  d'erreur Rust le contient). 5/5 tests `obs::` passent (3 existants + 2
+  nouveaux).
+- `src/App.obsSceneCatalog.test.tsx` (3 tests) : synchronisation réelle
+  (scènes/sources listées, état "Live"), échec de connexion (message
+  d'erreur honnête affiché, pas de faux catalogue), repli prévisualisation
+  web (mock explicite avec note).
+
+**Vérification navigateur réelle :** projet démo ouvert dans
+`poolaupot-dev`, panneau Automation atteint, bouton "Sync" cliqué — le
+catalogue passe de "Seed" à "Mock" avec la note "Indisponible en
+prévisualisation web · 4 scène(s) mock synchronisée(s)", confirmant que le
+repli honnête fonctionne réellement dans le navigateur (la prévisualisation
+web n'a pas de backend Tauri, donc c'est le seul chemin testable sans OBS
+ni build Tauri complet — même limite structurelle que pour toutes les
+phases précédentes qui touchent au pont Tauri). Zéro erreur console.
+
+**Pas testé en conditions réelles (documenté, pas contourné) :** le chemin
+"vrai OBS accessible" lui-même — lister de vraies scènes depuis une vraie
+instance OBS Studio — nécessite un build Tauri complet plus une instance
+OBS Studio avec obs-websocket v5 actif, ce qu'aucun environnement CI ou
+sandbox de développement ne fournit. Le protocole est testé exactement tel
+qu'il apparaîtra en le rejouant contre un serveur qui parle le protocole
+réel (voir les tests Rust ci-dessus) ; c'est l'équivalent honnête le plus
+proche d'un test contre OBS lui-même sans dépendre d'un logiciel tiers
+installé sur la machine de build.
+
+Vérification complète : `cargo build`/`cargo test`/
+`cargo clippy --all-targets -- -D warnings`/`cargo fmt --check` propres
+(139 tests `src-tauri` unitaires — 137 précédents + 2 nouveaux `obs::` —
++ 6 intégration local_api + 7 intégration sync = 152 tests total) ;
+`npx tsc --noEmit`/`npx eslint .` propres, `npm test -- --run` : 148 tests
+passants sur 33 fichiers (145 + 3 nouveaux), `npm run build` réussi.
+
 ### UX-R13 — No-show, remplacement, PANIC
 **Fichiers :** nouveaux statuts de présence sur `matches`/participation, action "remplacer" ciblée (ne relance pas tout le tirage), bouton PANIC suspendant les automatisations externes de façon réversible.
 **Critère d'acceptation :** remplacer un joueur absent conserve l'autre joueur du match (test direct) ; PANIC suspend sans perte de données puis "Reprendre" restaure l'état (test round-trip).

@@ -792,6 +792,24 @@ async fn check_obs_connection() -> Result<obs::ObsConnectionSummary, String> {
     obs::check_connection(&host, port, password.as_deref()).await
 }
 
+/// UX-R12: lists the operator's real OBS scenes and sources so the
+/// automation panel's selectors reflect the actual stream layout instead of
+/// hand-typed names. Reuses the same `obs`-namespaced secrets as
+/// `check_obs_connection` (host/port/password), since both talk to the same
+/// local obs-websocket v5 server.
+#[tauri::command]
+async fn fetch_obs_scene_catalog() -> Result<Vec<obs::ObsSceneCatalogEntry>, String> {
+    let host = secrets::read_secret("obs", "host")?.unwrap_or_else(|| "127.0.0.1".to_string());
+    let port_value = secrets::read_secret("obs", "port")?.unwrap_or_else(|| "4455".to_string());
+    let port: u16 = port_value
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid OBS WebSocket port '{port_value}'"))?;
+    let password = secrets::read_secret("obs", "password")?;
+
+    obs::fetch_scene_catalog(&host, port, password.as_deref()).await
+}
+
 /// Redeems a single-use invitation code against a self-hosted sync server
 /// (see sync-server/) and stores the resulting project-scoped access token
 /// locally via the OS credential store, alongside the server URL.
@@ -1088,6 +1106,7 @@ pub fn run() {
             export_diagnostics_bundle_to_app_data,
             list_diagnostics_bundles,
             check_obs_connection,
+            fetch_obs_scene_catalog,
             build_oauth_authorization_request,
             join_sync_server,
             push_local_events,

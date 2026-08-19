@@ -1605,7 +1605,29 @@ built):**
       scoring rather than the frontend's configurable tie-breakers. 157
       `src-tauri` tests passing (144 unit + 6 local_api + 7 sync
       integration), 145 frontend tests passing across 32 files.
-- [ ] UX-R12 — Real OBS scene/source catalog wired into the UI.
+- [x] UX-R12 — Real OBS scene/source catalog wired into the UI — done
+      2026-08-19, see docs/ux-corrective-roadmap.md. Delivered:
+      `src-tauri/src/obs.rs` gained `fetch_scene_catalog` (GetSceneList +
+      GetSceneItemList over the existing obs-websocket v5 handshake,
+      factored into a shared `connect_and_identify` helper) and a new
+      `fetch_obs_scene_catalog` Tauri command; `App.tsx`'s automation panel
+      sync button now tries the real connection first, only falling back to
+      the hand-written mock catalog with an explicit note when there's no
+      Tauri backend to reach OBS through (web preview) — a real OBS
+      rejection surfaces its actual error message and keeps the last known
+      catalog rather than faking a result. The mock catalog itself is kept
+      (not deleted) since the seed automation rules reference its scene
+      names. "No OBS panel when the manifest disables it" was already
+      guaranteed by UX-R4, unchanged here. Tested like sync-server: 2 new
+      Rust tests stand up a real local WebSocket server speaking the real
+      obs-websocket v5 protocol (no actual OBS Studio instance available in
+      CI), asserting both the multi-scene/multi-source happy path and an
+      honest error surfaced from an OBS-rejected request. 152 src-tauri
+      tests passing (139 unit + 6 local_api + 7 sync integration), 148
+      frontend tests passing across 33 files. Real OBS connectivity itself
+      (an actual OBS Studio instance) is not exercisable in CI or this
+      sandbox — documented as an accepted gap, closest honest equivalent is
+      the protocol-accurate fake-server tests above.
 - [ ] UX-R13 — No-show/replacement/PANIC controls.
 - [ ] UX-R14 — E2E scenario tests (mission brief's scenarios A-J) and
       responsive verification at named breakpoints.

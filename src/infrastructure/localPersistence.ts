@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { AutomationRule } from "../domain/automation";
+import type { ObsSceneCatalogEntry } from "../domain/obsCatalog";
 
 type PersistenceMode = "checking" | "tauri-sqlite" | "web-preview";
 
@@ -1235,6 +1236,22 @@ export async function checkObsConnection(): Promise<ObsConnectionSummary | null>
   }
 
   return invoke<ObsConnectionSummary>("check_obs_connection");
+}
+
+/**
+ * UX-R12: lists every real OBS scene and, for each, its sources, using the
+ * same "obs" secret namespace as checkObsConnection. Returns null in
+ * web-preview (no Tauri backend to reach OBS through) -- callers should
+ * fall back to the local demo catalog rather than pretend a live one was
+ * fetched. Throws (like checkObsConnection) if OBS is unreachable or
+ * rejects a request, so callers can surface the real error.
+ */
+export async function fetchObsSceneCatalog(): Promise<ObsSceneCatalogEntry[] | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<ObsSceneCatalogEntry[]>("fetch_obs_scene_catalog");
 }
 
 /**
