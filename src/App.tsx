@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -123,6 +123,7 @@ import {
   type ControlRoomStateDerivation
 } from "./domain/controlRoomState";
 import { humanizeStorageError } from "./domain/errorMessages";
+import { deduceInitialFeatureManifest } from "./domain/featureManifestMigration";
 import { sampleAutomationCatalog, sampleAutomationRules } from "./data/sampleAutomations";
 import { buildMockChatMessage, mockChatScenarios } from "./infrastructure/mockChatAdapter";
 import { buildMockObsCatalogSnapshot } from "./infrastructure/mockObsAdapter";
@@ -288,6 +289,18 @@ const sourceLabels: Record<SourceKey, string> = {
   csv: "CSV",
   twitch: "Twitch",
   youtube: "YouTube"
+};
+
+const registrationFeatureLabels: Record<keyof RegistrationFeatures, string> = {
+  manual: "Manuel",
+  csv: "CSV",
+  twitch: "Twitch",
+  youtube: "YouTube"
+};
+
+const externalAutomationFeatureLabels: Record<keyof ExternalAutomationFeatures, string> = {
+  streamerBot: "Streamer.bot",
+  mixItUp: "Mix It Up"
 };
 
 const setupLabels: Record<SetupType, string> = {
@@ -658,6 +671,12 @@ export function App() {
   // derived flag below falls back to defaultFeatureManifest (everything
   // on, matching pre-manifest behavior).
   const [featureManifest, setFeatureManifest] = useState<ProjectFeatureManifest | null>(null);
+  // UX-R15: shown once after an existing (pre-Feature-Manifest) project
+  // gets auto-migrated to a deduced configuration -- see the migration
+  // effect below and domain/featureManifestMigration.ts.
+  const [migrationNoticeVisible, setMigrationNoticeVisible] = useState(false);
+  const [featureManifestMutation, setFeatureManifestMutation] = useState<string | null>(null);
+  const migratedProjectIds = useRef<Set<string>>(new Set());
   // UX-R4: what's mounted below is driven by the active project's Feature
   // Manifest, not by a static hardcoded shell -- these flags are read by
   // the sidebar nav, the panels themselves, and the automation readiness
@@ -1049,6 +1068,45 @@ export function App() {
     });
   }, []);
 
+  // UX-R15: an existing project created before the Feature Manifest
+  // existed has configuredAt: null -- previously that silently fell back
+  // to defaultFeatureManifest (everything on) with no persisted record and
+  // no way to review it. This deduces and *saves* a real starting
+  // configuration the first time such a project is opened (see
+  // domain/featureManifestMigration.ts for what it can and can't
+  // honestly infer), then shows a one-time notice pointing at
+  // Administration to review it. Guarded by migratedProjectIds so it only
+  // ever runs once per project per session -- after the first save,
+  // configuredAt is no longer null, so the condition below naturally
+  // stops matching on the next refresh anyway.
+  useEffect(() => {
+    if (!activeProject || !featureManifest || featureManifest.configuredAt !== null) {
+      return;
+    }
+
+    if (migratedProjectIds.current.has(activeProject.id)) {
+      return;
+    }
+    migratedProjectIds.current.add(activeProject.id);
+
+    void (async () => {
+      const acquisitionMode = await getInstallationAcquisitionMode();
+      const deduced = deduceInitialFeatureManifest({
+        automationRules: automationRulesSummary?.rules ?? [],
+        acquisitionMode
+      });
+      const result = await updateProjectFeatureManifest(activeProject.id, {
+        ...deduced,
+        configuredAt: null
+      });
+
+      if (result?.manifest) {
+        setFeatureManifest(result.manifest);
+        setMigrationNoticeVisible(true);
+      }
+    })();
+  }, [activeProject, featureManifest, automationRulesSummary]);
+
   useEffect(() => {
     if (!pendingScrollTarget || hubVisible) {
       return;
@@ -1152,6 +1210,29 @@ export function App() {
       }
       return next;
     });
+  }
+
+  // UX-R15: the review/adjust half of the migration story -- lets an
+  // operator correct whatever domain/featureManifestMigration.ts deduced
+  // (or fine-tune a manifest the creation wizard set), reusing the exact
+  // same updateProjectFeatureManifest the wizard itself calls.
+  async function handleUpdateFeatureManifest(manifest: ProjectFeatureManifest) {
+    const project = activeProject;
+
+    if (!project) {
+      return;
+    }
+
+    const result = await updateProjectFeatureManifest(project.id, manifest);
+
+    if (result?.manifest) {
+      setFeatureManifest(result.manifest);
+      setFeatureManifestMutation(
+        result.status === "updated" ? "Configuration enregistrée" : "Déjà à jour"
+      );
+    } else {
+      setFeatureManifestMutation("Indisponible en prévisualisation web");
+    }
   }
 
   async function handleSeedLocalProject() {
@@ -2339,6 +2420,34 @@ export function App() {
           </div>
         ) : null}
 
+        {workspaceView === "control" && migrationNoticeVisible ? (
+          <div className="migration-notice" role="status">
+            <Wrench size={16} aria-hidden="true" />
+            <span>
+              Configuration initiale déduite pour ce projet existant à partir de son usage réel —
+              vérifiez-la dans Administration.
+            </span>
+            <button
+              type="button"
+              className="compact-command primary-soft"
+              onClick={() => {
+                setWorkspaceView("admin");
+                setPendingScrollTarget("feature-manifest");
+                setMigrationNoticeVisible(false);
+              }}
+            >
+              Vérifier
+            </button>
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => setMigrationNoticeVisible(false)}
+            >
+              Ignorer
+            </button>
+          </div>
+        ) : null}
+
         {workspaceView === "control" && identityLinkRequests.length > 0 ? (
           <IdentityAlertBanner
             requests={identityLinkRequests}
@@ -2427,6 +2536,12 @@ export function App() {
 
         {workspaceView === "admin" ? (
         <section className="dashboard-grid admin-grid">
+          <FeatureManifestPanel
+            manifest={featureManifest}
+            hasActiveProject={Boolean(activeProject)}
+            mutation={featureManifestMutation}
+            onSave={(manifest) => void handleUpdateFeatureManifest(manifest)}
+          />
           <SetupAssistant
             setupType={setupType}
             sources={sources}
@@ -3734,6 +3849,162 @@ function WizardReviewStep({ answers }: { answers: WizardAnswers }) {
         {answers.publicLeaderboard ? "oui" : "non"}
       </p>
     </div>
+  );
+}
+
+type FeatureManifestBooleanKey =
+  | "seasons"
+  | "publicLeaderboard"
+  | "queue"
+  | "dice"
+  | "obs"
+  | "chatAutomation"
+  | "synchronization"
+  | "allowDrawSystemSwitch"
+  | "secondaryDraws"
+  | "chainedDraws";
+
+const featureManifestToggles: { key: FeatureManifestBooleanKey; label: string }[] = [
+  { key: "seasons", label: "Saisons" },
+  { key: "publicLeaderboard", label: "Classement public" },
+  { key: "queue", label: "File de participation" },
+  { key: "dice", label: "Dés" },
+  { key: "obs", label: "OBS" },
+  { key: "chatAutomation", label: "Automatisation chat" },
+  { key: "synchronization", label: "Synchronisation" },
+  { key: "allowDrawSystemSwitch", label: "Changement de système de tirage" },
+  { key: "secondaryDraws", label: "Tirages secondaires" },
+  { key: "chainedDraws", label: "Tirages enchaînés" }
+];
+
+interface FeatureManifestPanelProps {
+  manifest: ProjectFeatureManifest | null;
+  hasActiveProject: boolean;
+  mutation: string | null;
+  onSave(manifest: ProjectFeatureManifest): void;
+}
+
+// UX-R15: the review/adjust surface for the Feature Manifest -- both for a
+// project the migration effect just auto-configured (App.tsx's
+// deduceInitialFeatureManifest effect) and for fine-tuning what the
+// creation wizard set. Draw-type-level toggles are deliberately not
+// exposed here: only `weighted`/`weightedStructured` have a real engine
+// behind them (src/domain/drawEngine.ts), so a dozen more checkboxes for
+// unbuilt draw types would invite configuring something that can't
+// actually run -- see docs/ux-corrective-roadmap.md UX-R15.
+function FeatureManifestPanel({ manifest, hasActiveProject, mutation, onSave }: FeatureManifestPanelProps) {
+  const [draft, setDraft] = useState<ProjectFeatureManifest | null>(manifest);
+
+  useEffect(() => {
+    setDraft(manifest);
+  }, [manifest]);
+
+  if (!hasActiveProject) {
+    return (
+      <article className="panel feature-manifest-panel" id="feature-manifest">
+        <div className="panel-heading">
+          <div>
+            <p className="eyebrow">Configuration</p>
+            <h2>Fonctionnalités du projet</h2>
+          </div>
+          <Wrench size={22} aria-hidden="true" />
+        </div>
+        <p className="empty-note">Aucun projet actif.</p>
+      </article>
+    );
+  }
+
+  const effective = draft ?? defaultFeatureManifest;
+
+  function updateField(key: FeatureManifestBooleanKey, value: boolean) {
+    setDraft({ ...effective, [key]: value });
+  }
+
+  function updateRegistration(key: keyof RegistrationFeatures, value: boolean) {
+    setDraft({ ...effective, registration: { ...effective.registration, [key]: value } });
+  }
+
+  function updateExternalAutomation(key: keyof ExternalAutomationFeatures, value: boolean) {
+    setDraft({
+      ...effective,
+      externalAutomation: { ...effective.externalAutomation, [key]: value }
+    });
+  }
+
+  return (
+    <article className="panel feature-manifest-panel" id="feature-manifest">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Configuration</p>
+          <h2>Fonctionnalités du projet</h2>
+        </div>
+        <Wrench size={22} aria-hidden="true" />
+      </div>
+
+      <p className="credentials-note">
+        {effective.configuredAt
+          ? `Configuré le ${new Date(effective.configuredAt).toLocaleString()}`
+          : "Pas encore configuré -- une configuration par défaut est utilisée."}{" "}
+        Désactiver une fonctionnalité cache son UI, elle ne touche jamais aux données déjà
+        enregistrées.
+      </p>
+
+      <div className="feature-manifest-toggles">
+        {featureManifestToggles.map((toggle) => (
+          <label key={toggle.key} className="toggle-row compact">
+            <input
+              type="checkbox"
+              checked={effective[toggle.key]}
+              onChange={(event) => updateField(toggle.key, event.target.checked)}
+            />
+            {toggle.label}
+          </label>
+        ))}
+      </div>
+
+      <p className="eyebrow">Inscription</p>
+      <div className="feature-manifest-toggles">
+        {(Object.keys(effective.registration) as (keyof RegistrationFeatures)[]).map((key) => (
+          <label key={key} className="toggle-row compact">
+            <input
+              type="checkbox"
+              checked={effective.registration[key]}
+              onChange={(event) => updateRegistration(key, event.target.checked)}
+            />
+            {registrationFeatureLabels[key]}
+          </label>
+        ))}
+      </div>
+
+      <p className="eyebrow">Automatisation externe</p>
+      <div className="feature-manifest-toggles">
+        {(Object.keys(effective.externalAutomation) as (keyof ExternalAutomationFeatures)[]).map(
+          (key) => (
+            <label key={key} className="toggle-row compact">
+              <input
+                type="checkbox"
+                checked={effective.externalAutomation[key]}
+                onChange={(event) => updateExternalAutomation(key, event.target.checked)}
+              />
+              {externalAutomationFeatureLabels[key]}
+            </label>
+          )
+        )}
+      </div>
+
+      <button
+        type="button"
+        className="compact-command primary-soft"
+        onClick={() => onSave(effective)}
+        title="Sauvegarder la configuration"
+        aria-label="Sauvegarder la configuration"
+      >
+        <Save size={16} />
+        Sauvegarder
+      </button>
+
+      {mutation ? <div className="automation-note">{mutation}</div> : null}
+    </article>
   );
 }
 

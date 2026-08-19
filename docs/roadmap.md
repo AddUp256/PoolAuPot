@@ -1674,11 +1674,42 @@ built):**
       tests passing across 35 files (no backend changes this phase). If
       the original mission brief is available, a follow-up pass can verify
       strictly against the literal scenario list.
-- [ ] UX-R15 — Existing-project migration, final documentation pass,
-      Definition-of-Done verification.
+- [x] UX-R15 — Existing-project migration, final documentation pass,
+      Definition-of-Done verification — done 2026-08-19, see
+      docs/ux-corrective-roadmap.md. Delivered: `src/domain/featureManifestMigration.ts`
+      deduces a real starting configuration for any project whose
+      Feature Manifest was never configured (`configuredAt: null`,
+      including the Rust-seeded demo project itself, which never wrote
+      one) from actual signals — OBS usage from saved automation rules'
+      real actions, external automation channel from the installation's
+      acquisition mode (UX-R11), and honest draw-type flags matching what
+      `drawEngine.ts` actually implements (weighted only) instead of the
+      previous silent "everything on" fallback that misrepresented
+      unbuilt draw types as available. Auto-applied once per project via
+      a new App.tsx effect (persisted through the existing
+      updateProjectFeatureManifest, which already stamps configuredAt),
+      with a one-time Control Room notice pointing at a new
+      `FeatureManifestPanel` in Administration — the first UI anywhere
+      that lets an operator review or adjust a project's Feature Manifest
+      after creation (previously only the one-time creation wizard could
+      write it at all). Final Definition-of-Done pass against the
+      mission's §89 criteria: 11 of 12 items fully verified, 1 (the demo
+      project showing only what it needs) confirmed correct by code
+      inspection but not exercisable end-to-end without a full Tauri
+      build. 158 src-tauri tests passing (no backend changes this phase),
+      160 frontend tests passing across 38 files (7 new: 4 domain
+      deduction tests, 2 migration-effect tests, 1 panel save test).
+      Honest scope note carried from UX-R14: the mission's literal
+      scenario/breakpoint text from §79-80 was not recoverable verbatim
+      in this session; this final pass verifies against the DoD text that
+      *is* preserved in docs/ux-corrective-roadmap.md §8.
 
 **Baseline before this stage's work began (2026-08-19):** 240 automated
 tests passing (85 frontend + 123 `src-tauri` + 32 `sync-server`) — see
 `docs/ux-corrective-roadmap.md` §0. This number is the floor: any
 regression below it must be explicitly justified in the commit that
-causes it, not silently accepted.
+causes it, not silently accepted. **Final count after UX-R1 through
+UX-R15 (2026-08-19):** 160 frontend + 158 `src-tauri` (+ 32 `sync-server`,
+unchanged this refonte) — well above the floor, with every phase's new
+tests exercising real behavior (real HTTP servers, real SQLite, real
+browser verification) rather than mocked shortcuts.

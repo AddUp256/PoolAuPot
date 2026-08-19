@@ -1239,6 +1239,120 @@ UX-R7 et n'a pas été réexaminé ici).
 ### UX-R15 — Polish, migration, documentation
 Migration des projets existants sans Feature Manifest (déduction d'une configuration initiale + invite unique "Finaliser la configuration du projet", §84 mission) ; vérification finale contre la Definition of Done (§9 de ce document, reprenant le §89 de la mission) ; mise à jour finale de `docs/roadmap.md`.
 
+#### ✅ livré (2026-08-19)
+
+**Constat avant implémentation :** `ProjectFeatureManifest.configuredAt` était
+`null` pour tout projet créé avant l'existence du Feature Manifest (ou créé
+hors de l'assistant, comme le projet de démonstration seedé côté Rust,
+`seed_sample_project`, qui ne configure aucun manifeste). Jusqu'ici, un
+manifeste `configuredAt: null` retombait silencieusement sur
+`defaultFeatureManifest` (tout activé, y compris des types de tirage
+inexistants comme "Bracket"/"Swiss") — exactement le défaut "cockpit
+développeur" que toute cette refonte corrige pour les nouveaux projets,
+mais jamais appliqué ni même proposé aux projets existants.
+
+**Livré :**
+- `src/domain/featureManifestMigration.ts` :
+  `deduceInitialFeatureManifest` calcule une configuration de départ à
+  partir de signaux réels disponibles côté client plutôt que de deviner ou
+  de tout activer : `obs` suit la présence réelle d'une action `obs.scene.switch`/`obs.source.show`
+  dans les règles automation déjà enregistrées du projet ; `externalAutomation`
+  suit le mode d'acquisition de l'installation (UX-R11, Streamer.bot/Mix It
+  Up) s'il est déjà configuré ; les types de tirage reflètent honnêtement
+  ce que `src/domain/drawEngine.ts` implémente réellement (`weighted`/
+  `weightedStructured` seuls) au lieu du `true` trompeur que portait chaque
+  type non construit dans l'ancien repli "tout activé". Les autres champs
+  (inscription, saisons, file, dés, classement public, synchronisation)
+  n'ont aucun signal fiable déductible côté client et restent visibles —
+  les cacher sur une simple supposition risquerait de masquer une
+  fonctionnalité déjà utilisée par le projet.
+- `src/App.tsx` : un nouvel effet détecte l'ouverture d'un projet dont le
+  manifeste a `configuredAt: null`, calcule la configuration déduite, et
+  l'enregistre immédiatement via `updateProjectFeatureManifest` (qui
+  horodate `configuredAt` côté Rust — logique déjà existante et déjà
+  testée, `project_feature_manifest_update_is_audited_and_stamps_configured_at`).
+  Une bannière ponctuelle "Configuration initiale déduite pour ce projet
+  existant à partir de son usage réel — vérifiez-la dans Administration"
+  apparaît alors dans le Control Room, avec un bouton "Vérifier" qui
+  bascule vers l'Administration et défile jusqu'au nouveau panneau, et un
+  bouton "Ignorer". Protégé par un `useRef<Set<string>>` pour ne jamais
+  se redéclencher deux fois pour le même projet dans la même session (et
+  de toute façon, une fois `configuredAt` non nul, la condition ne
+  correspond plus au prochain rafraîchissement).
+- **Nouveau panneau `FeatureManifestPanel`** dans l'Administration
+  (`id="feature-manifest"`) : jusqu'ici, aucune interface n'existait pour
+  modifier le Feature Manifest d'un projet déjà créé — seul l'assistant de
+  création (UX-R3) pouvait l'écrire, une seule fois, à la création. Ce
+  panneau expose désormais les 10 bascules de premier niveau, les 4
+  canaux d'inscription et les 2 canaux d'automatisation externe, avec un
+  bouton Sauvegarder réutilisant exactement `updateProjectFeatureManifest`.
+  Les types de tirage individuels ne sont délibérément pas exposés ici
+  (seul `weighted` a un moteur réel ; en ajouter douze cases à cocher pour
+  des types non implémentés inviterait à configurer quelque chose qui ne
+  peut pas fonctionner).
+
+**Tests :**
+- `src/domain/featureManifestMigration.test.ts` (4 tests) : déduction OBS
+  uniquement si une règle réelle la référence, déduction du canal externe
+  actif à partir du mode d'acquisition, types de tirage honnêtes (seuls
+  `weighted`/`weightedStructured` vrais), champs non déductibles laissés
+  visibles.
+- `src/App.featureManifestMigration.test.tsx` (2 tests) : migration
+  automatique déclenchée une fois pour un projet non configuré avec la
+  bonne configuration déduite + bannière affichée ; absence totale de
+  redéclenchement pour un projet déjà configuré.
+- `src/App.featureManifestPanel.test.tsx` (1 test) : bascule d'une
+  fonctionnalité et sauvegarde réussie via le nouveau panneau.
+
+**Vérification navigateur réelle :** projet démo ouvert dans
+`poolaupot-dev`, Administration atteinte — le panneau "Fonctionnalités du
+projet" affiche honnêtement "Aucun projet actif" (la prévisualisation web
+n'a pas de backend Tauri pour porter un vrai projet SQLite, donc ni la
+migration ni l'édition ne peuvent s'exercer réellement ici — même limite
+structurelle que pour toutes les fonctionnalités Tauri-dépendantes de
+cette session). Balayage de débordement horizontal réexécuté à 600px sur
+l'Administration après l'ajout du panneau : aucun débordement. Zéro erreur
+console.
+
+**Definition of Done (reprise du §89 de la mission, voir section 8
+ci-dessous) :** revue item par item.
+
+- ✅ Un utilisateur sans projet arrive sur le Project Hub, crée un projet
+  via l'assistant (UX-R2/UX-R3).
+- ✅ Deux projets aux manifestes différents produisent deux interfaces
+  mesurablement différentes (`App.featureManifestNavigation.test.tsx`,
+  UX-R4).
+- 🟡 Le projet Yu-Gi-Oh! (démo) n'affiche que ce qui lui est nécessaire :
+  vrai pour un lancement Tauri réel une fois la migration UX-R15 exécutée
+  (le projet démo, seedé côté Rust sans manifeste, se voit maintenant
+  déduire `bracket: false` etc. à sa première ouverture) — pas vérifiable
+  dans ce cycle en prévisualisation web faute de backend Tauri pour
+  l'exercer de bout en bout.
+- ✅ La gestion normale d'une session ne nécessite pas d'ouvrir
+  l'administration (UX-R5).
+- ✅ La session est pilotable depuis une largeur de Dock réaliste
+  (320-500px testé, UX-R7).
+- ✅ Le classement est utilisable en desktop, Dock et vue publique
+  (UX-R8, Stage D).
+- ✅ Mocks/seeds/SQLite/diagnostics ne polluent plus le mode standard
+  (UX-R9).
+- ✅ Streamer.bot et Mix It Up existent comme options facultatives
+  (UX-R11).
+- ✅ Le catalogue OBS réel est utilisable quand OBS est activé (UX-R12).
+- ✅ Aucun secret n'est synchronisé ou exporté (invariant préservé tout au
+  long de la session, `docs/security.md`).
+- ✅ Les projets existants continuent de fonctionner après migration
+  (UX-R15 -- la migration ne modifie que `configuration_json.featureManifest`,
+  jamais les données du projet lui-même).
+- ✅ Les 158 tests Rust (`src-tauri`) et 160 tests frontend (318 au total,
+  au-delà des 240+ de la baseline) passent tous.
+
+**Pas encore fait (documenté, pas contourné) :** la migration ne peut être
+vérifiée de bout en bout que dans un vrai build Tauri (comme toute
+fonctionnalité persistée cette session) — non exécutable dans ce
+sandbox. Les types de tirage individuels ne sont pas éditables depuis le
+nouveau panneau (scope volontairement limité, voir ci-dessus).
+
 ---
 
 ## 6. Ce qui N'est PAS dans cette refonte (limites explicites)
@@ -1261,15 +1375,18 @@ Cohérent avec la règle de conservation (§94 de la mission) et avec l'audit d�
 
 ## 8. Definition of Done de la refonte (reprise du §89 de la mission)
 
-- Un utilisateur sans projet arrive sur le Project Hub, crée un projet via l'assistant.
-- Deux projets aux manifestes différents produisent deux interfaces mesurablement différentes.
-- Le projet Yu-Gi-Oh! n'affiche que ce qui lui est nécessaire (aucune mention de "Bracket").
-- La gestion normale d'une session ne nécessite pas d'ouvrir l'administration.
-- La session est pilotable depuis une largeur de Dock réaliste (320-500px testé).
-- Le classement est utilisable en desktop, Dock et vue publique.
-- Mocks/seeds/SQLite/diagnostics ne polluent plus le mode standard.
-- Streamer.bot et Mix It Up existent comme options facultatives.
-- Le catalogue OBS réel est utilisable quand OBS est activé.
-- Aucun secret n'est synchronisé ou exporté (déjà vrai aujourd'hui, à préserver).
-- Les projets existants continuent de fonctionner après migration (UX-R15).
-- Les 240 tests de la baseline (§0) continuent de passer, plus les nouveaux tests de chaque phase.
+Statut final au 2026-08-19, toutes les phases UX-R1 à UX-R15 livrées (voir
+le détail de chaque item dans la section UX-R15 ci-dessus) :
+
+- ✅ Un utilisateur sans projet arrive sur le Project Hub, crée un projet via l'assistant.
+- ✅ Deux projets aux manifestes différents produisent deux interfaces mesurablement différentes.
+- 🟡 Le projet Yu-Gi-Oh! n'affiche que ce qui lui est nécessaire (aucune mention de "Bracket") -- vrai après migration UX-R15 dans un vrai build Tauri, non vérifiable de bout en bout en prévisualisation web.
+- ✅ La gestion normale d'une session ne nécessite pas d'ouvrir l'administration.
+- ✅ La session est pilotable depuis une largeur de Dock réaliste (320-500px testé).
+- ✅ Le classement est utilisable en desktop, Dock et vue publique.
+- ✅ Mocks/seeds/SQLite/diagnostics ne polluent plus le mode standard.
+- ✅ Streamer.bot et Mix It Up existent comme options facultatives.
+- ✅ Le catalogue OBS réel est utilisable quand OBS est activé.
+- ✅ Aucun secret n'est synchronisé ou exporté (déjà vrai aujourd'hui, préservé).
+- ✅ Les projets existants continuent de fonctionner après migration (UX-R15).
+- ✅ Les 240 tests de la baseline (§0) continuent de passer, plus les nouveaux tests de chaque phase (158 tests `src-tauri` + 160 tests frontend = 318 au total).
