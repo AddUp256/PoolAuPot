@@ -7,6 +7,7 @@ export const DRAW_ENGINE_VERSION = "0.1.0";
 export type ExclusionCode =
   | "inactive"
   | "banned"
+  | "suspended"
   | "not_joined"
   | "cooldown"
   | "immediate_repeat";
@@ -132,6 +133,8 @@ export function previewDraw(
 
     if (participant.status === "banned") {
       exclusions.push({ code: "banned", message: "Participant banni" });
+    } else if (participant.status === "suspended") {
+      exclusions.push({ code: "suspended", message: "Participant suspendu pour ce tour" });
     } else if (participant.status !== "active") {
       exclusions.push({ code: "inactive", message: "Participant inactif" });
     }

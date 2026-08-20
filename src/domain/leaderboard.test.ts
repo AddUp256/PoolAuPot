@@ -34,6 +34,27 @@ describe("leaderboard", () => {
     expect(rows[1].points).toBe(-1);
   });
 
+  it("applies a suspension penalty on top of match results, not instead of them", () => {
+    const [a, b] = ["Astra", "Boreal"].map((displayName) =>
+      createParticipant({ displayName, now: "2026-08-15T00:00:00.000Z" })
+    );
+
+    const rows = computeLeaderboard(
+      [a, b],
+      [{ id: "match_1", participantAId: a.id, participantBId: b.id, winnerId: a.id }],
+      undefined,
+      { [a.id]: -1 }
+    );
+
+    const astra = rows.find((row) => row.displayName === "Astra");
+    const boreal = rows.find((row) => row.displayName === "Boreal");
+
+    // 3 for the win, minus the 1-point penalty.
+    expect(astra?.points).toBe(2);
+    expect(astra?.wins).toBe(1);
+    expect(boreal?.points).toBe(0);
+  });
+
   it("can change the tie-breaker order", () => {
     const [a, b, c] = ["Astra", "Boreal", "Cypher"].map((displayName) =>
       createParticipant({ displayName, now: "2026-08-15T00:00:00.000Z" })

@@ -58,7 +58,8 @@ const tieBreakerDirections: Record<LeaderboardTieBreaker, "asc" | "desc"> = {
 export function computeLeaderboard(
   participants: Participant[],
   matches: MatchResult[],
-  rules: LeaderboardRules = defaultLeaderboardRules
+  rules: LeaderboardRules = defaultLeaderboardRules,
+  penaltyPointsByParticipantId: Record<EntityId, number> = {}
 ): LeaderboardRow[] {
   const rows = new Map<EntityId, LeaderboardRow>();
 
@@ -70,7 +71,11 @@ export function computeLeaderboard(
       wins: 0,
       draws: 0,
       losses: 0,
-      points: 0,
+      // Permanent deductions from a "suspendu avec pénalité" status
+      // action (src-tauri suspend_participant) -- distinct from match
+      // results, applied once up front so they flow through the same
+      // tie-breaker sort as everything else.
+      points: penaltyPointsByParticipantId[participant.id] ?? 0,
       winRate: 0
     });
   }

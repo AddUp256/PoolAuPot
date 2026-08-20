@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import {
   activatePanicMode,
+  banParticipant,
   deactivatePanicMode,
   getPanicMode,
   listActiveProjectBanEvents,
@@ -11,7 +12,6 @@ import {
   recordMatchResult,
   replaceMatchParticipant,
   undoMatchResult,
-  updateParticipantStatus,
   type BanEventSummary,
   type LocalParticipantSummary,
   type MatchSummary
@@ -45,7 +45,8 @@ function participant(id: string, displayName: string): LocalParticipantSummary {
     status: "active",
     createdAt: "2026-08-19T10:00:00.000Z",
     updatedAt: "2026-08-19T10:00:00.000Z",
-    identityCount: 0
+    identityCount: 0,
+    penaltyPoints: 0
   };
 }
 
@@ -159,18 +160,35 @@ function createFakeBackend() {
         eventId: "event_replace_1"
       };
     },
-    updateParticipantStatus: async (
+    banParticipant: async (
       _projectId: string,
       participantId: string,
-      status: LocalParticipantSummary["status"]
+      scope: "project" | "season",
+      seasonId: string | null,
+      reason: string | null
     ) => {
       const current = participants.find((p) => p.id === participantId);
       if (!current) {
         throw new Error("unknown participant");
       }
-      const updated = { ...current, status };
+      const updated: LocalParticipantSummary = { ...current, status: "banned" };
       participants = participants.map((p) => (p.id === participantId ? updated : p));
-      return { status: "updated" as const, participant: updated, previousStatus: current.status };
+      return {
+        status: "banned" as const,
+        participant: updated,
+        banEvent: {
+          id: "ban_1",
+          projectId: "project_poolaupot",
+          participantId,
+          seasonId,
+          scope,
+          reason,
+          createdAt: "2026-08-19T10:00:00.000Z",
+          actorId: "user_creator",
+          installationId: "install_local",
+          liftedAt: null
+        }
+      };
     }
   };
 }
@@ -199,7 +217,7 @@ vi.mock("./infrastructure/localPersistence", async (importOriginal) => {
     recordMatchResult: vi.fn(),
     undoMatchResult: vi.fn(),
     replaceMatchParticipant: vi.fn(),
-    updateParticipantStatus: vi.fn(),
+    banParticipant: vi.fn(),
     getPanicMode: vi.fn(),
     activatePanicMode: vi.fn(),
     deactivatePanicMode: vi.fn()
@@ -237,7 +255,7 @@ describe("Full operator session (UX-R14)", () => {
     vi.mocked(recordMatchResult).mockImplementation(backend.recordMatchResult as never);
     vi.mocked(undoMatchResult).mockImplementation(backend.undoMatchResult as never);
     vi.mocked(replaceMatchParticipant).mockImplementation(backend.replaceMatchParticipant as never);
-    vi.mocked(updateParticipantStatus).mockImplementation(backend.updateParticipantStatus as never);
+    vi.mocked(banParticipant).mockImplementation(backend.banParticipant as never);
     vi.mocked(getPanicMode).mockResolvedValue(false);
     vi.mocked(activatePanicMode).mockResolvedValue(true);
     vi.mocked(deactivatePanicMode).mockResolvedValue(true);
@@ -262,17 +280,17 @@ describe("Full operator session (UX-R14)", () => {
 
     expect(matchListItem().textContent).toContain("À saisir");
 
-    // 3. Ban Mistral project-wide via the status select.
+    // 3. Ban Mistral project-wide via the one-click status button.
     const mistralRow = participantRow("Mistral");
-    fireEvent.change(within(mistralRow).getByRole("combobox"), {
-      target: { value: "banned" }
-    });
+    fireEvent.click(within(mistralRow).getByLabelText("Bannir Mistral"));
     await settle();
 
-    expect(vi.mocked(updateParticipantStatus)).toHaveBeenCalledWith(
+    expect(vi.mocked(banParticipant)).toHaveBeenCalledWith(
       "project_poolaupot",
       "participant_mistral",
-      "banned"
+      "project",
+      null,
+      null
     );
     expect(backend.participants().find((p) => p.id === "participant_mistral")?.status).toBe(
       "banned"

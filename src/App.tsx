@@ -20,6 +20,7 @@ import {
   Link2,
   LogIn,
   MessageSquare,
+  MinusCircle,
   Pause,
   Play,
   Plus,
@@ -158,6 +159,7 @@ import {
   importParticipantCsv,
   importLocalExport,
   isTauriRuntime,
+  joinParticipantToQueue,
   joinSyncServer,
   getProjectSyncMode,
   updateProjectSyncMode,
@@ -198,6 +200,7 @@ import {
   scanLocalAssetFolder,
   seedLocalSampleProject,
   storeIntegrationSecret,
+  suspendParticipant,
   undoMatchResult,
   updateProjectAssetLinks,
   updateProjectAutomationRules,
@@ -339,7 +342,8 @@ const participantStatusLabels: Record<LocalParticipantSummary["status"], string>
   active: "Actif",
   deregistered: "Désinscrit",
   banned: "Banni",
-  archived: "Archivé"
+  archived: "Archivé",
+  suspended: "Suspendu"
 };
 
 const csvParticipantStatusLabels: Record<CsvParticipantPreviewRow["status"], string> = {
@@ -832,13 +836,27 @@ export function App() {
         isForfeit: match.resultType === "forfeit"
       }));
   }, [localMatches]);
+  const leaderboardPenaltyPoints = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const participant of localParticipants) {
+      if (participant.penaltyPoints < 0) {
+        map[participant.id] = participant.penaltyPoints;
+      }
+    }
+    return map;
+  }, [localParticipants]);
   const leaderboard = useMemo(
     () =>
-      computeLeaderboard(leaderboardParticipants, leaderboardMatches, {
-        ...defaultLeaderboardRules,
-        tieBreakers: leaderboardSettings.tieBreakers
-      }),
-    [leaderboardMatches, leaderboardParticipants, leaderboardSettings]
+      computeLeaderboard(
+        leaderboardParticipants,
+        leaderboardMatches,
+        {
+          ...defaultLeaderboardRules,
+          tieBreakers: leaderboardSettings.tieBreakers
+        },
+        leaderboardPenaltyPoints
+      ),
+    [leaderboardMatches, leaderboardParticipants, leaderboardSettings, leaderboardPenaltyPoints]
   );
   const structuredDrawPlan =
     structuredDrawPlans.find((plan) => plan.id === structuredDrawPlanId) ?? structuredDrawPlans[0];
@@ -1622,6 +1640,60 @@ export function App() {
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
       setBanMutation(`Levée du bannissement impossible : ${humanizeStorageError(rawMessage).summary}`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  // One-click "Join" -- the organizer's manual equivalent of the
+  // participant typing !join in chat, for participants with no linked
+  // chat identity (manual/CSV entries).
+  async function handleJoinParticipant(participantId: string) {
+    const project = activeProject;
+
+    if (!project) {
+      return;
+    }
+
+    try {
+      const result = await joinParticipantToQueue(project.id, participantId);
+
+      if (result?.status === "joined") {
+        setParticipantMutation(`${result.participant.displayName} : ajouté à la file`);
+      } else if (result?.status === "alreadyQueued") {
+        setParticipantMutation(`${result.participant.displayName} : déjà en file`);
+      } else if (result?.status === "participantBlocked") {
+        setParticipantMutation(`${result.participant.displayName} : statut incompatible avec la file`);
+      }
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      setParticipantMutation(`Ajout à la file impossible : ${humanizeStorageError(rawMessage).summary}`);
+    }
+
+    await refreshPersistenceHealth();
+  }
+
+  // "Suspendu pendant 1 tour" (optionally with a point penalty) -- see
+  // storage::suspend_participant's doc comment for why this has no
+  // stored duration: it's lifted the moment the duel workflow performs
+  // its next player draw (handleLiftAllActiveSuspensions).
+  async function handleSuspendParticipant(participantId: string, penaltyPoints: number) {
+    const project = activeProject;
+
+    if (!project) {
+      return;
+    }
+
+    try {
+      const result = await suspendParticipant(project.id, participantId, penaltyPoints);
+
+      if (result) {
+        const penaltyNote = penaltyPoints < 0 ? ` (pénalité ${penaltyPoints} pt)` : "";
+        setParticipantMutation(`${result.participant.displayName} : suspendu pour ce tour${penaltyNote}`);
+      }
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "erreur inconnue";
+      setParticipantMutation(`Suspension impossible : ${humanizeStorageError(rawMessage).summary}`);
     }
 
     await refreshPersistenceHealth();
@@ -2762,6 +2834,10 @@ export function App() {
               void handleBanParticipant(participantId, scope, seasonId)
             }
             onLiftParticipantBan={(banEventId) => void handleLiftParticipantBan(banEventId)}
+            onJoinParticipant={(participantId) => void handleJoinParticipant(participantId)}
+            onSuspendParticipant={(participantId, penaltyPoints) =>
+              void handleSuspendParticipant(participantId, penaltyPoints)
+            }
           />
           ) : null}
           {controlRoomFocus === "overview" || controlRoomFocus === "matches" ? (
@@ -6824,6 +6900,9 @@ interface ParticipantPanelProps {
   banMutation: string | null;
   onBanParticipant(participantId: string, scope: BanScope, seasonId: string | null): void;
   onLiftParticipantBan(banEventId: string): void;
+  // One-click status controls (join / suspend), requested after launch.
+  onJoinParticipant(participantId: string): void;
+  onSuspendParticipant(participantId: string, penaltyPoints: number): void;
 }
 
 function ParticipantPanel({
@@ -6864,7 +6943,9 @@ function ParticipantPanel({
   activeBanEvents,
   banMutation,
   onBanParticipant,
-  onLiftParticipantBan
+  onLiftParticipantBan,
+  onJoinParticipant,
+  onSuspendParticipant
 }: ParticipantPanelProps) {
   const [banScopeSeasonId, setBanScopeSeasonId] = useState<string>(projectSeasons[0]?.id ?? "");
   const rows =
@@ -6874,6 +6955,7 @@ function ParticipantPanel({
           displayName: participant.displayName,
           platform: participant.identityCount > 0 ? `${participant.identityCount} identité` : "manual",
           status: participant.status,
+          penaltyPoints: participant.penaltyPoints,
           local: true
         }))
       : participants.map((participant) => ({
@@ -6881,6 +6963,7 @@ function ParticipantPanel({
           displayName: participant.displayName,
           platform: participant.identities[0]?.platform ?? "manual",
           status: participant.status,
+          penaltyPoints: 0,
           local: false
         }));
 
@@ -7168,6 +7251,11 @@ function ParticipantPanel({
                 <td>{participant.platform}</td>
                 <td>
                   <StatusBadge status={participant.status} />
+                  {participant.penaltyPoints < 0 ? (
+                    <small className="participant-penalty-note">
+                      {participant.penaltyPoints} pt
+                    </small>
+                  ) : null}
                 </td>
                 <td>
                   {participant.local ? (
@@ -7200,22 +7288,57 @@ function ParticipantPanel({
                 <td>
                   {participant.local ? (
                     <div className="participant-actions">
-                      <select
-                        className="status-select"
-                        value={participant.status}
-                        onChange={(event) =>
-                          onUpdateParticipantStatus(
-                            participant.id,
-                            event.target.value as LocalParticipantSummary["status"]
-                          )
-                        }
+                      <div
+                        className="participant-status-actions"
+                        role="group"
+                        aria-label={`Changer l'état de ${participant.displayName}`}
                       >
-                        {Object.entries(participantStatusLabels).map(([value, label]) => (
-                          <option key={value} value={value}>
-                            {label}
-                          </option>
-                        ))}
-                      </select>
+                        <button
+                          type="button"
+                          className="icon-only-command"
+                          onClick={() => onJoinParticipant(participant.id)}
+                          title={`${participant.displayName} rejoint la file`}
+                          aria-label={`${participant.displayName} rejoint la file`}
+                        >
+                          <LogIn size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`icon-only-command ${participant.status === "active" ? "approve" : ""}`}
+                          onClick={() => onUpdateParticipantStatus(participant.id, "active")}
+                          title={`Marquer ${participant.displayName} actif`}
+                          aria-label={`Marquer ${participant.displayName} actif`}
+                        >
+                          <CheckCircle2 size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`icon-only-command ${participant.status === "suspended" ? "neutral" : ""}`}
+                          onClick={() => onSuspendParticipant(participant.id, 0)}
+                          title={`Suspendre ${participant.displayName} pour ce tour`}
+                          aria-label={`Suspendre ${participant.displayName} pour ce tour`}
+                        >
+                          <Pause size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`icon-only-command ${participant.status === "suspended" ? "neutral" : ""}`}
+                          onClick={() => onSuspendParticipant(participant.id, -1)}
+                          title={`Suspendre ${participant.displayName} pour ce tour avec pénalité (-1 point)`}
+                          aria-label={`Suspendre ${participant.displayName} pour ce tour avec pénalité (-1 point)`}
+                        >
+                          <MinusCircle size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className={`icon-only-command danger ${participant.status === "banned" ? "danger" : ""}`}
+                          onClick={() => onBanParticipant(participant.id, "project", null)}
+                          title={`Bannir ${participant.displayName}`}
+                          aria-label={`Bannir ${participant.displayName}`}
+                        >
+                          <ShieldOff size={16} />
+                        </button>
+                      </div>
                       <button
                         type="button"
                         className="icon-only-command danger"
@@ -8456,15 +8579,27 @@ function LeaderboardPanel({
         </div>
       ) : null}
       {leaderboardMutation ? <div className="leaderboard-note">{leaderboardMutation}</div> : null}
-      <div className="leaderboard-list-header" aria-hidden="true">
+      <div className="leaderboard-list-header">
         <span className="rank" />
         <span>Nom</span>
-        <span>J</span>
-        <span>V</span>
-        <span>N</span>
-        <span>D</span>
-        <span>Taux</span>
-        <span>Pts</span>
+        <span title="Matchs joués" aria-label="Matchs joués">
+          MJ
+        </span>
+        <span title="Victoires" aria-label="Victoires">
+          V
+        </span>
+        <span title="Matchs nuls" aria-label="Matchs nuls">
+          N
+        </span>
+        <span title="Défaites" aria-label="Défaites">
+          D
+        </span>
+        <span title="Taux de victoire" aria-label="Taux de victoire">
+          Taux
+        </span>
+        <span title="Points" aria-label="Points">
+          Pts
+        </span>
       </div>
       <ol className="leaderboard-list">
         {rows.slice(0, 6).map((row, index) => (

@@ -93,10 +93,12 @@ export interface LocalParticipantSummary {
   projectId: string;
   displayName: string;
   normalizedGameName: string;
-  status: "active" | "deregistered" | "banned" | "archived";
+  status: "active" | "deregistered" | "banned" | "archived" | "suspended";
   createdAt: string;
   updatedAt: string;
   identityCount: number;
+  /** Sum of every penalty ever recorded via suspendParticipant, regardless of whether the suspension itself has been lifted. Always <= 0. */
+  penaltyPoints: number;
 }
 
 export interface LocalQueueEntrySummary {
@@ -992,6 +994,76 @@ export async function listActiveProjectBanEvents(projectId: string): Promise<Ban
   }
 
   return invoke<BanEventSummary[]>("list_active_project_ban_events", { projectId });
+}
+
+export interface JoinParticipantQueueSummary {
+  status: "joined" | "alreadyQueued" | "participantBlocked";
+  participant: LocalParticipantSummary;
+  queueEntry: LocalQueueEntrySummary | null;
+}
+
+/** One-click "Join" action in the Participants table -- the organizer's
+ * manual equivalent of the participant typing !join in chat, for
+ * participants with no linked chat identity (manual/CSV entries). */
+export async function joinParticipantToQueue(
+  projectId: string,
+  participantId: string
+): Promise<JoinParticipantQueueSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<JoinParticipantQueueSummary>("join_participant_to_queue", {
+    projectId,
+    participantId
+  });
+}
+
+export interface ParticipantSuspensionSummary {
+  id: string;
+  projectId: string;
+  participantId: string;
+  penaltyPoints: number;
+  createdAt: string;
+  actorId: string;
+  installationId: string;
+  liftedAt: string | null;
+}
+
+export interface SuspendParticipantSummary {
+  status: "suspended";
+  participant: LocalParticipantSummary;
+  suspension: ParticipantSuspensionSummary;
+}
+
+/** "Suspendu pendant 1 tour" (optionally with a point penalty). See
+ * storage::suspend_participant's doc comment for why "1 round" has no
+ * stored duration -- it's lifted by liftAllActiveSuspensions the moment
+ * the duel workflow performs its next player draw. */
+export async function suspendParticipant(
+  projectId: string,
+  participantId: string,
+  penaltyPoints: number
+): Promise<SuspendParticipantSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<SuspendParticipantSummary>("suspend_participant", {
+    projectId,
+    participantId,
+    penaltyPoints
+  });
+}
+
+export async function liftAllActiveSuspensions(
+  projectId: string
+): Promise<LocalParticipantSummary[] | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<LocalParticipantSummary[]>("lift_all_active_suspensions", { projectId });
 }
 
 // UX-R11: which tool this installation expects to receive chat/queue

@@ -454,6 +454,38 @@ fn list_active_project_ban_events(
 }
 
 #[tauri::command]
+fn join_participant_to_queue(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_id: String,
+) -> Result<storage::JoinParticipantQueueSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::join_participant_to_queue(&path, &project_id, &participant_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn suspend_participant(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_id: String,
+    penalty_points: i64,
+) -> Result<storage::SuspendParticipantSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::suspend_participant(&path, &project_id, &participant_id, penalty_points)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn lift_all_active_suspensions(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::ParticipantSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::lift_all_active_suspensions(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn get_installation_acquisition_mode(app: tauri::AppHandle) -> Result<String, String> {
     let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
     storage::get_installation_acquisition_mode(&path).map_err(|error| error.to_string())
@@ -1136,6 +1168,9 @@ pub fn run() {
             lift_participant_ban,
             list_participant_bans,
             list_active_project_ban_events,
+            join_participant_to_queue,
+            suspend_participant,
+            lift_all_active_suspensions,
             get_installation_acquisition_mode,
             set_installation_acquisition_mode,
             rename_participant,

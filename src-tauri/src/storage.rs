@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use unicode_normalization::UnicodeNormalization;
 
 const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
-const LATEST_SCHEMA_VERSION: i64 = 10;
+const LATEST_SCHEMA_VERSION: i64 = 11;
 
 struct Migration {
     version: i64,
@@ -337,6 +337,28 @@ CREATE INDEX IF NOT EXISTS participant_ban_events_participant_idx
 ALTER TABLE installations ADD COLUMN acquisition_mode TEXT NOT NULL DEFAULT 'direct';
 "#,
     },
+    Migration {
+        version: 11,
+        name: "participant_suspensions",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS participant_suspensions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  participant_id TEXT NOT NULL,
+  penalty_points INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  installation_id TEXT NOT NULL,
+  lifted_at TEXT,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (participant_id) REFERENCES participants(id) ON DELETE CASCADE,
+  FOREIGN KEY (installation_id) REFERENCES installations(id)
+);
+
+CREATE INDEX IF NOT EXISTS participant_suspensions_participant_idx
+  ON participant_suspensions(project_id, participant_id, lifted_at);
+"#,
+    },
 ];
 
 #[derive(Debug)]
@@ -494,6 +516,12 @@ pub struct ParticipantSummary {
     pub created_at: String,
     pub updated_at: String,
     pub identity_count: i64,
+    /// Sum of `participant_suspensions.penalty_points` ever recorded for
+    /// this participant (negative values), regardless of whether the
+    /// suspension itself has since been lifted -- a penalty is a
+    /// permanent leaderboard deduction, distinct from the temporary
+    /// draw-eligibility exclusion a suspension also causes.
+    pub penalty_points: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4096,6 +4124,344 @@ pub fn list_active_project_ban_events(
     collect_mapped_rows(rows)
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinParticipantQueueSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub queue_entry: Option<QueueEntrySummary>,
+}
+
+/// One-click "Join" action in the Participants table -- the organizer's
+/// manual equivalent of the participant typing `!join` in chat, for
+/// participants with no linked chat identity (manual/CSV entries) or
+/// when the organizer wants to add someone on their behalf. Reuses the
+/// exact same queue/event mechanics as `apply_chat_command`'s join
+/// branch, just keyed by participant id instead of a platform identity.
+pub fn join_participant_to_queue(
+    path: &Path,
+    project_id: &str,
+    participant_id: &str,
+) -> StorageResult<JoinParticipantQueueSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    let participant = find_participant_by_id(&connection, participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_id}")))?;
+
+    if participant.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "participant does not belong to project".to_string(),
+        ));
+    }
+
+    if participant.status != "active" {
+        return Ok(JoinParticipantQueueSummary {
+            status: "participantBlocked".to_string(),
+            participant,
+            queue_entry: None,
+        });
+    }
+
+    let transaction = connection.transaction()?;
+    upsert_local_installation(&transaction, &now)?;
+
+    let (queue_id, season_id) =
+        find_or_create_open_participation_queue(&transaction, project_id, &now)?;
+
+    if let Some(queue_entry) =
+        find_active_queue_entry_summary(&transaction, &queue_id, &participant.id)?
+    {
+        transaction.commit()?;
+        return Ok(JoinParticipantQueueSummary {
+            status: "alreadyQueued".to_string(),
+            participant,
+            queue_entry: Some(queue_entry),
+        });
+    }
+
+    let queue_entry_id = format!("queue_entry_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+
+    transaction.execute(
+        "INSERT INTO queue_entries
+          (id, queue_id, participant_id, state, joined_at, source)
+         VALUES (?1, ?2, ?3, 'active', ?4, 'manual')",
+        params![queue_entry_id, queue_id, participant.id, now],
+    )?;
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participation.joined', ?2, ?3, 'user_creator', 'install_local', ?4, ?5)",
+        params![
+            event_id,
+            project_id,
+            season_id,
+            now,
+            json_string(json!({
+                "participantId": participant.id,
+                "queueId": queue_id,
+                "source": "manual"
+            }))?
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE participation_queues SET updated_at = ?1 WHERE id = ?2",
+        params![now, queue_id],
+    )?;
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    Ok(JoinParticipantQueueSummary {
+        status: "joined".to_string(),
+        participant,
+        queue_entry: find_queue_entry_summary_by_id(&connection, &queue_entry_id)?,
+    })
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParticipantSuspensionSummary {
+    pub id: String,
+    pub project_id: String,
+    pub participant_id: String,
+    pub penalty_points: i64,
+    pub created_at: String,
+    pub actor_id: String,
+    pub installation_id: String,
+    pub lifted_at: Option<String>,
+}
+
+const PARTICIPANT_SUSPENSION_COLUMNS: &str = "id, project_id, participant_id, penalty_points, created_at, actor_id, installation_id, lifted_at";
+
+fn participant_suspension_summary_from_row(
+    row: &rusqlite::Row,
+) -> rusqlite::Result<ParticipantSuspensionSummary> {
+    Ok(ParticipantSuspensionSummary {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        participant_id: row.get(2)?,
+        penalty_points: row.get(3)?,
+        created_at: row.get(4)?,
+        actor_id: row.get(5)?,
+        installation_id: row.get(6)?,
+        lifted_at: row.get(7)?,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuspendParticipantSummary {
+    pub status: String,
+    pub participant: ParticipantSummary,
+    pub suspension: ParticipantSuspensionSummary,
+}
+
+/// "Suspendu pendant 1 tour" (optionally with a point penalty): sets
+/// `participants.status` to `suspended` (excluded from the next player
+/// draw, same as `banned`/non-`active` already is in
+/// `drawEngine.ts`'s eligibility check) and records a
+/// `participant_suspensions` row. The "1 round" duration is deliberately
+/// not a stored expiry or a counted clock -- this tournament format only
+/// ever has one duel in progress at a time, so "1 round" concretely means
+/// "excluded from the next player draw", and is lifted by
+/// `lift_all_active_suspensions` at the exact moment that draw happens
+/// (see the duel workflow). `penalty_points` (0 or negative) is summed
+/// into the participant's leaderboard total regardless of whether the
+/// suspension itself has since been lifted -- the eligibility exclusion
+/// is temporary, the scoring penalty is not.
+pub fn suspend_participant(
+    path: &Path,
+    project_id: &str,
+    participant_id: &str,
+    penalty_points: i64,
+) -> StorageResult<SuspendParticipantSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if penalty_points > 0 {
+        return Err(StorageError::InvalidInput(
+            "penalty points must be zero or negative".to_string(),
+        ));
+    }
+
+    let participant = find_participant_by_id(&connection, participant_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_id}")))?;
+
+    if participant.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "participant does not belong to project".to_string(),
+        ));
+    }
+
+    let suspension_id = format!("suspension_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE participants SET status = 'suspended', updated_at = ?1 WHERE id = ?2 AND project_id = ?3",
+        params![now, participant_id, project_id],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO participant_suspensions
+          (id, project_id, participant_id, penalty_points, created_at, actor_id, installation_id, lifted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+        params![
+            suspension_id,
+            project_id,
+            participant_id,
+            penalty_points,
+            now,
+            actor_id,
+            installation_id
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'participant.suspended', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            event_id,
+            project_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "participantId": participant_id,
+                "displayName": participant.display_name,
+                "penaltyPoints": penalty_points,
+                "suspensionId": suspension_id
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    let updated_participant =
+        find_participant_by_id(&connection, participant_id)?.ok_or_else(|| {
+            StorageError::NotFound(format!("participant {participant_id} after suspension"))
+        })?;
+    let suspension = connection
+        .query_row(
+            &format!(
+                "SELECT {PARTICIPANT_SUSPENSION_COLUMNS} FROM participant_suspensions WHERE id = ?1"
+            ),
+            params![suspension_id],
+            participant_suspension_summary_from_row,
+        )
+        .map_err(StorageError::from)?;
+
+    Ok(SuspendParticipantSummary {
+        status: "suspended".to_string(),
+        participant: updated_participant,
+        suspension,
+    })
+}
+
+/// Called by the duel workflow the moment it performs the next player
+/// draw: every participant still `suspended` (and not already lifted)
+/// becomes eligible again, having served their "1 round" exclusion. Their
+/// penalty points (if any) are untouched -- only the draw-eligibility
+/// status is restored, per `suspend_participant`'s doc comment.
+pub fn lift_all_active_suspensions(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<ParticipantSummary>> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let mut statement = connection.prepare(
+        "SELECT participant_id FROM participant_suspensions
+         WHERE project_id = ?1 AND lifted_at IS NULL",
+    )?;
+    let participant_ids: Vec<String> = statement
+        .query_map(params![project_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(statement);
+
+    if participant_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "UPDATE participant_suspensions SET lifted_at = ?1 WHERE project_id = ?2 AND lifted_at IS NULL",
+        params![now, project_id],
+    )?;
+
+    for participant_id in &participant_ids {
+        transaction.execute(
+            "UPDATE participants SET status = 'active', updated_at = ?1
+             WHERE id = ?2 AND project_id = ?3 AND status = 'suspended'",
+            params![now, participant_id, project_id],
+        )?;
+        transaction.execute(
+            "INSERT INTO domain_events
+              (id, event_type, project_id, actor_id, installation_id, occurred_at, payload_json)
+             VALUES (?1, 'participant.suspension_lifted', ?2, ?3, ?4, ?5, ?6)",
+            params![
+                format!("event_{}", uuid::Uuid::new_v4()),
+                project_id,
+                actor_id,
+                installation_id,
+                now,
+                json_string(json!({ "participantId": participant_id }))?
+            ],
+        )?;
+    }
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    participant_ids
+        .iter()
+        .map(|participant_id| {
+            find_participant_by_id(&connection, participant_id)?.ok_or_else(|| {
+                StorageError::NotFound(format!(
+                    "participant {participant_id} after lifting suspension"
+                ))
+            })
+        })
+        .collect()
+}
+
 pub fn rename_participant(
     path: &Path,
     project_id: &str,
@@ -6416,7 +6782,8 @@ fn query_csv_import_batch_participants(
           p.status,
           p.created_at,
           p.updated_at,
-          (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+          (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL),
+          (SELECT COALESCE(SUM(s.penalty_points), 0) FROM participant_suspensions s WHERE s.participant_id = p.id)
         FROM domain_events e
         JOIN participants p ON p.id = json_extract(e.payload_json, '$.participantId')
         WHERE e.project_id = ?1
@@ -6667,7 +7034,8 @@ fn query_participant_summaries(
           p.status,
           p.created_at,
           p.updated_at,
-          (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+          (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL),
+          (SELECT COALESCE(SUM(s.penalty_points), 0) FROM participant_suspensions s WHERE s.participant_id = p.id)
         FROM participants p
         WHERE p.project_id = ?1
         ORDER BY p.display_name ASC
@@ -6693,7 +7061,8 @@ fn find_participant_by_normalized_name(
               p.status,
               p.created_at,
               p.updated_at,
-              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL),
+              (SELECT COALESCE(SUM(s.penalty_points), 0) FROM participant_suspensions s WHERE s.participant_id = p.id)
             FROM participants p
             WHERE p.project_id = ?1 AND p.normalized_game_name = ?2
             ",
@@ -6721,7 +7090,8 @@ fn find_participant_by_identity(
               p.status,
               p.created_at,
               p.updated_at,
-              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL),
+              (SELECT COALESCE(SUM(s.penalty_points), 0) FROM participant_suspensions s WHERE s.participant_id = p.id)
             FROM participants p
             JOIN platform_identities identity ON identity.participant_id = p.id
             WHERE identity.project_id = ?1
@@ -6751,7 +7121,8 @@ fn find_participant_by_id(
               p.status,
               p.created_at,
               p.updated_at,
-              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL)
+              (SELECT COUNT(*) FROM platform_identities i WHERE i.participant_id = p.id AND i.revoked_at IS NULL),
+              (SELECT COALESCE(SUM(s.penalty_points), 0) FROM participant_suspensions s WHERE s.participant_id = p.id)
             FROM participants p
             WHERE p.id = ?1
             ",
@@ -6816,6 +7187,7 @@ fn participant_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Par
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         identity_count: row.get(7)?,
+        penalty_points: row.get(8)?,
     })
 }
 
@@ -9584,7 +9956,7 @@ fn normalize_game_name(
 
 fn validate_participant_status(status: &str) -> StorageResult<String> {
     match status {
-        "active" | "deregistered" | "banned" | "archived" => Ok(status.to_string()),
+        "active" | "deregistered" | "banned" | "archived" | "suspended" => Ok(status.to_string()),
         _ => Err(StorageError::InvalidInput(format!(
             "unknown participant status {status}"
         ))),
@@ -12957,6 +13329,125 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, active.ban_event.id);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn join_participant_to_queue_creates_an_entry_for_a_manual_participant() {
+        let path = test_database_path("join_participant_to_queue_creates_an_entry");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let result = join_participant_to_queue(&path, "project_poolaupot", "participant_rook")
+            .expect("join should pass");
+
+        assert_eq!(result.status, "joined");
+        let entry = result.queue_entry.expect("a queue entry should be created");
+        assert_eq!(entry.participant_id, "participant_rook");
+        assert_eq!(entry.source, "manual");
+        assert_eq!(entry.state, "active");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn join_participant_to_queue_is_idempotent_when_already_queued() {
+        let path = test_database_path("join_participant_to_queue_idempotent");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let first = join_participant_to_queue(&path, "project_poolaupot", "participant_rook")
+            .expect("first join should pass");
+        let second = join_participant_to_queue(&path, "project_poolaupot", "participant_rook")
+            .expect("second join should pass");
+
+        assert_eq!(second.status, "alreadyQueued");
+        assert_eq!(
+            second.queue_entry.expect("entry should be returned").id,
+            first.queue_entry.expect("entry should be returned").id
+        );
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn join_participant_to_queue_rejects_a_non_active_participant() {
+        let path = test_database_path("join_participant_to_queue_rejects_non_active");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let result = join_participant_to_queue(&path, "project_poolaupot", "participant_vega")
+            .expect("call should not error, just report blocked");
+
+        assert_eq!(result.status, "participantBlocked");
+        assert!(result.queue_entry.is_none());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn suspend_participant_sets_status_and_records_the_penalty() {
+        let path = test_database_path("suspend_participant_sets_status");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let result = suspend_participant(&path, "project_poolaupot", "participant_iris", -1)
+            .expect("suspension should pass");
+
+        assert_eq!(result.status, "suspended");
+        assert_eq!(result.participant.status, "suspended");
+        assert_eq!(result.suspension.penalty_points, -1);
+        assert!(result.suspension.lifted_at.is_none());
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn suspend_participant_rejects_a_positive_penalty() {
+        let path = test_database_path("suspend_participant_rejects_positive_penalty");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = suspend_participant(&path, "project_poolaupot", "participant_iris", 1)
+            .expect_err("a positive penalty should be rejected");
+
+        assert!(error
+            .to_string()
+            .contains("penalty points must be zero or negative"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn lift_all_active_suspensions_restores_active_status_but_keeps_penalty_points() {
+        let path = test_database_path("lift_all_active_suspensions");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        suspend_participant(&path, "project_poolaupot", "participant_iris", -1)
+            .expect("suspension with penalty should pass");
+        suspend_participant(&path, "project_poolaupot", "participant_rook", 0)
+            .expect("plain suspension should pass");
+
+        let restored =
+            lift_all_active_suspensions(&path, "project_poolaupot").expect("lifting should pass");
+        assert_eq!(restored.len(), 2);
+        assert!(restored
+            .iter()
+            .all(|participant| participant.status == "active"));
+
+        let participants =
+            list_project_participants(&path, "project_poolaupot").expect("list should pass");
+        let iris = participants
+            .iter()
+            .find(|participant| participant.id == "participant_iris")
+            .expect("iris should still exist");
+        let rook = participants
+            .iter()
+            .find(|participant| participant.id == "participant_rook")
+            .expect("rook should still exist");
+
+        assert_eq!(iris.status, "active");
+        // The eligibility exclusion is lifted, but the point penalty is
+        // permanent -- it stays recorded even after the suspension ends.
+        assert_eq!(iris.penalty_points, -1);
+        assert_eq!(rook.status, "active");
+        assert_eq!(rook.penalty_points, 0);
 
         cleanup_database_files(&path);
     }

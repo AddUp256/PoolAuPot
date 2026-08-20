@@ -1,6 +1,6 @@
 import { createEntityId, type EntityId } from "./ids";
 
-export type ParticipantStatus = "active" | "deregistered" | "banned" | "archived";
+export type ParticipantStatus = "active" | "deregistered" | "banned" | "archived" | "suspended";
 export type PlatformKind = "twitch" | "youtube" | "manual" | "csv";
 export type UnicodeNormalization = "none" | "NFC" | "NFD" | "NFKC" | "NFKD";
 

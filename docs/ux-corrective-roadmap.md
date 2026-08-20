@@ -1467,3 +1467,73 @@ deux que la règle s'applique bien à l'élément survolé — seule la lecture
 **Tests complets :** 39 fichiers frontend, 164 tests passants (+4 vs fin
 UX-R15) ; `tsc --noEmit`/`eslint .`/`npm run build` propres ; aucun
 changement backend, 158 tests `src-tauri` inchangés.
+
+### Retours post-lancement, deuxième cycle : classement lisible + statuts participants en un clic
+
+Suite à un nouveau test réel de l'application installée, quatre demandes
+ont été formulées ensemble. Les deux premières sont traitées ici ; les
+deux suivantes (catalogue de règles de duel + flux de tirage pas-à-pas
+spécifique Yu-Gi-Oh) sont plus structurantes et suivront séparément.
+
+**1. Bracket/Round-robin/Suisse toujours "Bientôt disponible" :** confirmé
+volontaire, pas un oubli — voir la réponse du premier cycle plus haut.
+Aucun changement.
+
+**2. En-têtes du classement (J V N D) peu explicites :** remplacés par
+MJ/V/N/D/Taux/Pts avec un `title` (et un `aria-label` dédié pour les
+lecteurs d'écran) donnant le mot complet au survol — layout compact
+inchangé (colonnes à largeur fixe), juste la clarté ajoutée.
+
+**3. Boutons d'état participant en un clic :** le menu déroulant "État"
+est remplacé par 5 boutons icône : Join, Actif, Suspendre (1 tour),
+Suspendre + pénalité (-1 pt), Bannir. Deux statuts n'existaient pas du
+tout avant : "join" (rejoindre la file manuellement) et "suspendu"
+(exclusion temporaire du prochain tirage, avec pénalité de points
+optionnelle) — les deux nécessitaient du vrai travail backend, pas
+seulement un habillage UI.
+
+- **Join** (`storage::join_participant_to_queue`, nouveau) réutilise
+  exactement le même mécanisme que `apply_chat_command`'s branche
+  "join" (mêmes tables `queue_entries`/événement `participation.joined`),
+  simplement indexé par `participant_id` au lieu d'une identité de
+  plateforme — utile pour les participants ajoutés manuellement/par CSV,
+  qui n'ont pas forcément d'identité chat liée.
+- **Suspension** (`storage::suspend_participant`, nouvelle table
+  `participant_suspensions`, migration 11) place `status = 'suspended'`
+  (automatiquement exclu du prochain tirage — `drawEngine.ts` traitait
+  déjà tout statut `!== "active"` comme inéligible, il suffisait
+  d'étendre l'union de type `ParticipantStatus`). Délibérément **aucune
+  durée stockée** : ce format de tournoi n'a jamais qu'un seul duel à la
+  fois, donc "1 tour" signifie concrètement "exclu du prochain tirage de
+  joueurs" — la suspension est levée par `lift_all_active_suspensions`
+  au moment exact où ce tirage a lieu (câblé pour le flux de duel à
+  venir, pas encore appelé par l'UI actuelle puisque ce flux n'existe pas
+  encore).
+- **Pénalité de points** : contrairement à l'exclusion (temporaire), la
+  pénalité est permanente — `participant_suspensions.penalty_points` est
+  sommé pour chaque participant et injecté dans `computeLeaderboard` via
+  un nouveau paramètre optionnel `penaltyPointsByParticipantId`, appliqué
+  une fois en amont du calcul pour traverser le même tri par
+  départage que le reste. Un badge rouge (`-1 pt`) apparaît sous le
+  statut dans le tableau des participants tant que la pénalité existe,
+  même après la levée de la suspension.
+- **Bannir** réutilise le système de bannissement existant (UX-R10,
+  `banParticipant(id, "project", null)`), pas une nouvelle mise à jour
+  de statut brute — conserve l'audit trail déjà en place.
+
+**Tests :** 6 nouveaux tests Rust (`join_participant_to_queue_*` ×3,
+`suspend_participant_*` ×2, `lift_all_active_suspensions_*` ×1) ; 1
+nouveau test de domaine (`leaderboard.test.ts`, pénalité appliquée en plus
+des résultats de match, pas à leur place) ; 7 nouveaux tests frontend
+(`App.participantStatusButtons.test.tsx` ×6, plus l'adaptation du test
+E2E existant qui bannissait via l'ancien menu déroulant). `164 + 6 = 170`
+tests `src-tauri`, `167 + 7 = 174` tests frontend.
+
+**Pas encore fait (documenté, pas contourné) :** `local_api.rs`'s
+`/api/leaderboard` (UX-R11, déjà documenté comme calcul simplifié) ne
+reflète pas les pénalités de points — cohérent avec son écart déjà
+assumé vis-à-vis du calcul plus riche du frontend, pas une régression de
+ce cycle. Le badge de statut (`StatusBadge`) affiche encore le mot anglais
+brut ("suspended") plutôt qu'une traduction — écart mineur préexistant,
+non introduit ici, laissé tel quel faute de lien avec la demande
+actuelle.

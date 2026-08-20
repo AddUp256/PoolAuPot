@@ -1775,17 +1775,6 @@ th {
   text-transform: uppercase;
 }
 
-.status-select {
-  min-height: 34px;
-  min-width: 120px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 6px 8px;
-  background: #ffffff;
-  color: var(--ink);
-  font-weight: 700;
-}
-
 .participant-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1794,9 +1783,16 @@ th {
   min-width: 166px;
 }
 
-.participant-actions .status-select {
-  flex: 1 1 120px;
-  min-width: 120px;
+.participant-status-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.participant-penalty-note {
+  display: block;
+  color: var(--red);
+  font-weight: 750;
 }
 
 /* UX-R10: season-scope ban control + active-ban badges, appended to the

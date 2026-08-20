@@ -28,7 +28,8 @@ function participant(id: string, displayName: string) {
     status: "active" as const,
     createdAt: "2026-08-19T10:00:00.000Z",
     updatedAt: "2026-08-19T10:00:00.000Z",
-    identityCount: 0
+    identityCount: 0,
+    penaltyPoints: 0
   };
 }
 
