@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager};
 use unicode_normalization::UnicodeNormalization;
 
 const DATABASE_FILE_NAME: &str = "poolaupot.sqlite3";
-const LATEST_SCHEMA_VERSION: i64 = 11;
+const LATEST_SCHEMA_VERSION: i64 = 12;
 
 struct Migration {
     version: i64,
@@ -357,6 +357,24 @@ CREATE TABLE IF NOT EXISTS participant_suspensions (
 
 CREATE INDEX IF NOT EXISTS participant_suspensions_participant_idx
   ON participant_suspensions(project_id, participant_id, lifted_at);
+"#,
+    },
+    Migration {
+        version: 12,
+        name: "duel_rules",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS duel_rules (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS duel_rules_project_idx
+  ON duel_rules(project_id, created_at);
 "#,
     },
 ];
@@ -1492,6 +1510,101 @@ pub fn duplicate_season(
         season_name: trimmed_name.to_string(),
         event_id,
     })
+}
+
+/// Creates a new `pending` match between two participants. Nothing in
+/// this codebase previously turned "these two people were drawn against
+/// each other" into a real `matches` row -- `record_official_draw` only
+/// records the draw itself as an audit event/snapshot, with no
+/// draw-to-match linkage (see docs/ux-corrective-roadmap.md's Control
+/// Room state-machine notes). The duel workflow needs a real match row to
+/// call the existing `record_match_result`/`undo_match_result`/
+/// `replace_match_participant` against, so this is that missing link --
+/// deliberately minimal (no draw-audit metadata attached), since nothing
+/// today asks for one beyond "two people, pending, right now".
+pub fn create_match(
+    path: &Path,
+    project_id: &str,
+    participant_a_id: &str,
+    participant_b_id: &str,
+) -> StorageResult<MatchSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    if participant_a_id == participant_b_id {
+        return Err(StorageError::InvalidInput(
+            "a match needs two distinct participants".to_string(),
+        ));
+    }
+
+    let participant_a = find_participant_by_id(&connection, participant_a_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_a_id}")))?;
+    let participant_b = find_participant_by_id(&connection, participant_b_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("participant {participant_b_id}")))?;
+
+    if participant_a.project_id != project_id || participant_b.project_id != project_id {
+        return Err(StorageError::InvalidInput(
+            "both participants must belong to the project".to_string(),
+        ));
+    }
+
+    let season_id = find_primary_season_id(&connection, project_id)?;
+    let match_id = format!("match_{}", uuid::Uuid::new_v4());
+    let event_id = format!("event_{}", uuid::Uuid::new_v4());
+    let installation_id = "install_local";
+    let actor_id = "user_creator";
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO installations (id, label, created_at, last_seen_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at",
+        params![installation_id, "Installation locale", now],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO matches
+          (id, project_id, season_id, participant_a_id, participant_b_id, winner_id, status, result_type, source, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'pending', 'pending', 'duel_workflow', ?6, ?6)",
+        params![
+            match_id,
+            project_id,
+            season_id,
+            participant_a_id,
+            participant_b_id,
+            now
+        ],
+    )?;
+
+    transaction.execute(
+        "INSERT INTO domain_events
+          (id, event_type, project_id, season_id, actor_id, installation_id, occurred_at, payload_json)
+         VALUES (?1, 'match.created', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            event_id,
+            project_id,
+            season_id,
+            actor_id,
+            installation_id,
+            now,
+            json_string(json!({
+                "matchId": match_id,
+                "participantAId": participant_a_id,
+                "participantBId": participant_b_id,
+                "source": "duel_workflow"
+            }))?
+        ],
+    )?;
+
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    transaction.commit()?;
+
+    find_match_summary_by_id(&connection, &match_id)?
+        .ok_or_else(|| StorageError::NotFound(format!("match {match_id} after creation")))
 }
 
 pub fn record_match_result(
@@ -4460,6 +4573,118 @@ pub fn lift_all_active_suspensions(
             })
         })
         .collect()
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuelRuleSummary {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn duel_rule_summary_from_row(row: &rusqlite::Row) -> rusqlite::Result<DuelRuleSummary> {
+    Ok(DuelRuleSummary {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        name: row.get(2)?,
+        description: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+const DUEL_RULE_COLUMNS: &str = "id, project_id, name, description, created_at, updated_at";
+
+/// The organizer's own catalog of rule variants a duel can be played
+/// under (e.g. "Best of 1", "Draft restreint" -- whatever the actual
+/// tournament's rules are). Deliberately just a name + optional
+/// description the organizer defines themselves: this app has no idea
+/// what game-specific rule variants a given tournament uses, so it
+/// doesn't invent any.
+pub fn create_duel_rule(
+    path: &Path,
+    project_id: &str,
+    name: &str,
+    description: Option<&str>,
+) -> StorageResult<DuelRuleSummary> {
+    let mut connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+    let name = name.trim();
+
+    if name.is_empty() {
+        return Err(StorageError::InvalidInput(
+            "rule name cannot be empty".to_string(),
+        ));
+    }
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let description = description.map(str::trim).filter(|value| !value.is_empty());
+    let rule_id = format!("duel_rule_{}", uuid::Uuid::new_v4());
+    let transaction = connection.transaction()?;
+
+    transaction.execute(
+        "INSERT INTO duel_rules (id, project_id, name, description, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![rule_id, project_id, name, description, now],
+    )?;
+    transaction.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+    transaction.commit()?;
+
+    connection
+        .query_row(
+            &format!("SELECT {DUEL_RULE_COLUMNS} FROM duel_rules WHERE id = ?1"),
+            params![rule_id],
+            duel_rule_summary_from_row,
+        )
+        .map_err(StorageError::from)
+}
+
+pub fn list_project_duel_rules(
+    path: &Path,
+    project_id: &str,
+) -> StorageResult<Vec<DuelRuleSummary>> {
+    let connection = open_initialized_connection(path)?;
+
+    if !project_exists(&connection, project_id)? {
+        return Err(StorageError::NotFound(format!("project {project_id}")));
+    }
+
+    let mut statement = connection.prepare(&format!(
+        "SELECT {DUEL_RULE_COLUMNS} FROM duel_rules WHERE project_id = ?1 ORDER BY created_at ASC"
+    ))?;
+    let rows = statement.query_map(params![project_id], duel_rule_summary_from_row)?;
+    collect_mapped_rows(rows)
+}
+
+pub fn delete_duel_rule(path: &Path, project_id: &str, rule_id: &str) -> StorageResult<()> {
+    let connection = open_initialized_connection(path)?;
+    let now = current_timestamp(&connection)?;
+
+    let deleted = connection.execute(
+        "DELETE FROM duel_rules WHERE id = ?1 AND project_id = ?2",
+        params![rule_id, project_id],
+    )?;
+
+    if deleted == 0 {
+        return Err(StorageError::NotFound(format!("duel rule {rule_id}")));
+    }
+
+    connection.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    Ok(())
 }
 
 pub fn rename_participant(
@@ -10431,6 +10656,66 @@ mod tests {
     }
 
     #[test]
+    fn create_match_makes_a_new_pending_match_between_two_participants() {
+        let path = test_database_path("create_match_makes_a_new_pending_match");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let before = list_project_matches(&path, "project_poolaupot").expect("list should pass");
+
+        let created = create_match(
+            &path,
+            "project_poolaupot",
+            "participant_iris",
+            "participant_nova",
+        )
+        .expect("creating a match should pass");
+
+        assert_eq!(created.status, "pending");
+        assert_eq!(created.result_type, "pending");
+        assert!(created.winner_id.is_none());
+        assert_eq!(created.participant_a_id, "participant_iris");
+        assert_eq!(created.participant_b_id, "participant_nova");
+
+        let after = list_project_matches(&path, "project_poolaupot").expect("list should pass");
+        assert_eq!(after.len(), before.len() + 1);
+
+        // The new match is real enough to record a result against, using
+        // the exact same function every other match in the app uses.
+        let recorded = record_match_result(
+            &path,
+            "project_poolaupot",
+            &created.id,
+            Some("win".to_string()),
+            Some("participant_iris".to_string()),
+            None,
+        )
+        .expect("recording a result on the new match should pass");
+        assert_eq!(recorded.match_summary.status, "completed");
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn create_match_rejects_the_same_participant_twice() {
+        let path = test_database_path("create_match_rejects_same_participant");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = create_match(
+            &path,
+            "project_poolaupot",
+            "participant_iris",
+            "participant_iris",
+        )
+        .expect_err("a match against oneself should be rejected");
+
+        assert!(error
+            .to_string()
+            .contains("a match needs two distinct participants"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
     fn matches_can_be_listed_and_results_recorded_with_audit_event() {
         let path = test_database_path("matches_can_record_results");
 
@@ -13448,6 +13733,67 @@ mod tests {
         assert_eq!(iris.penalty_points, -1);
         assert_eq!(rook.status, "active");
         assert_eq!(rook.penalty_points, 0);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn create_duel_rule_and_list_project_duel_rules_round_trip() {
+        let path = test_database_path("create_duel_rule_round_trip");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let created = create_duel_rule(
+            &path,
+            "project_poolaupot",
+            "Best of 1",
+            Some("Un seul jeu, pas de side deck."),
+        )
+        .expect("creating a rule should pass");
+
+        assert_eq!(created.name, "Best of 1");
+        assert_eq!(
+            created.description.as_deref(),
+            Some("Un seul jeu, pas de side deck.")
+        );
+
+        let rules =
+            list_project_duel_rules(&path, "project_poolaupot").expect("listing should pass");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, created.id);
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn create_duel_rule_rejects_an_empty_name() {
+        let path = test_database_path("create_duel_rule_rejects_empty_name");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let error = create_duel_rule(&path, "project_poolaupot", "   ", None)
+            .expect_err("an empty name should be rejected");
+
+        assert!(error.to_string().contains("rule name cannot be empty"));
+
+        cleanup_database_files(&path);
+    }
+
+    #[test]
+    fn delete_duel_rule_removes_it_and_rejects_an_unknown_id() {
+        let path = test_database_path("delete_duel_rule");
+
+        seed_sample_project(&path).expect("sample seed should pass");
+        let created = create_duel_rule(&path, "project_poolaupot", "Best of 3", None)
+            .expect("creating a rule should pass");
+
+        delete_duel_rule(&path, "project_poolaupot", &created.id)
+            .expect("deleting an existing rule should pass");
+        let rules =
+            list_project_duel_rules(&path, "project_poolaupot").expect("listing should pass");
+        assert!(rules.is_empty());
+
+        let error = delete_duel_rule(&path, "project_poolaupot", &created.id)
+            .expect_err("deleting an already-deleted rule should fail");
+        assert!(error.to_string().contains("duel rule"));
 
         cleanup_database_files(&path);
     }

@@ -118,6 +118,18 @@ fn duplicate_season(
 }
 
 #[tauri::command]
+fn create_match(
+    app: tauri::AppHandle,
+    project_id: String,
+    participant_a_id: String,
+    participant_b_id: String,
+) -> Result<storage::MatchSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::create_match(&path, &project_id, &participant_a_id, &participant_b_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn record_match_result(
     app: tauri::AppHandle,
     project_id: String,
@@ -483,6 +495,37 @@ fn lift_all_active_suspensions(
 ) -> Result<Vec<storage::ParticipantSummary>, String> {
     let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
     storage::lift_all_active_suspensions(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn create_duel_rule(
+    app: tauri::AppHandle,
+    project_id: String,
+    name: String,
+    description: Option<String>,
+) -> Result<storage::DuelRuleSummary, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::create_duel_rule(&path, &project_id, &name, description.as_deref())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_project_duel_rules(
+    app: tauri::AppHandle,
+    project_id: String,
+) -> Result<Vec<storage::DuelRuleSummary>, String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::list_project_duel_rules(&path, &project_id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn delete_duel_rule(
+    app: tauri::AppHandle,
+    project_id: String,
+    rule_id: String,
+) -> Result<(), String> {
+    let path = storage::app_database_path(&app).map_err(|error| error.to_string())?;
+    storage::delete_duel_rule(&path, &project_id, &rule_id).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1139,6 +1182,7 @@ pub fn run() {
             list_project_matches,
             list_project_seasons,
             duplicate_season,
+            create_match,
             record_match_result,
             undo_match_result,
             replace_match_participant,
@@ -1171,6 +1215,9 @@ pub fn run() {
             join_participant_to_queue,
             suspend_participant,
             lift_all_active_suspensions,
+            create_duel_rule,
+            list_project_duel_rules,
+            delete_duel_rule,
             get_installation_acquisition_mode,
             set_installation_acquisition_mode,
             rename_participant,

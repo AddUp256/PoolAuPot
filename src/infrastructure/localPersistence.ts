@@ -609,6 +609,22 @@ export async function duplicateSeason(
   });
 }
 
+/** Turns two drawn participants into a real `pending` match -- see
+ * storage::create_match's doc comment for why this didn't exist before:
+ * record_official_draw only ever recorded the draw as an audit
+ * event/snapshot, with no draw-to-match linkage. */
+export async function createMatch(
+  projectId: string,
+  participantAId: string,
+  participantBId: string
+): Promise<MatchSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<MatchSummary>("create_match", { projectId, participantAId, participantBId });
+}
+
 export async function recordMatchResult(
   projectId: string,
   matchId: string,
@@ -1064,6 +1080,47 @@ export async function liftAllActiveSuspensions(
   }
 
   return invoke<LocalParticipantSummary[]>("lift_all_active_suspensions", { projectId });
+}
+
+/** The organizer's own catalog of duel rule variants -- see
+ * storage::create_duel_rule's doc comment for why this app never
+ * invents rule names itself. */
+export interface DuelRuleSummary {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function createDuelRule(
+  projectId: string,
+  name: string,
+  description: string | null
+): Promise<DuelRuleSummary | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+
+  return invoke<DuelRuleSummary>("create_duel_rule", { projectId, name, description });
+}
+
+export async function listProjectDuelRules(projectId: string): Promise<DuelRuleSummary[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+
+  return invoke<DuelRuleSummary[]>("list_project_duel_rules", { projectId });
+}
+
+export async function deleteDuelRule(projectId: string, ruleId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+
+  await invoke("delete_duel_rule", { projectId, ruleId });
+  return true;
 }
 
 // UX-R11: which tool this installation expects to receive chat/queue

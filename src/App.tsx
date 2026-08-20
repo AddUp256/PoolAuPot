@@ -50,6 +50,7 @@ import {
   type DrawAudit,
   type DrawConfig,
   type DrawPreview,
+  type ParticipationHistoryEntry,
   type StructuredDrawPlan
 } from "./domain/drawEngine";
 import {
@@ -58,6 +59,18 @@ import {
 } from "./domain/drawAuditReplay";
 import { drawEventTypeForRun, type DrawMode } from "./domain/drawEvents";
 import { createEntropySeed, createSeededRandom } from "./domain/random";
+import {
+  abandonDuel,
+  completeDuelWithWinner,
+  confirmDuelPlayers,
+  confirmDuelRule,
+  deriveDuelPhase,
+  initialDuelWorkflowState,
+  pickRandomRule,
+  setNextDuelRule,
+  type DuelRule,
+  type DuelWorkflowState
+} from "./domain/duelWorkflow";
 import { rollDiceExpression, type DiceModifier, type DiceRollAudit } from "./domain/dice";
 import {
   computeLeaderboard,
@@ -136,9 +149,12 @@ import {
   applyChatCommand,
   checkObsConnection,
   checkingPersistenceHealth,
+  createDuelRule,
   createManualParticipant,
+  createMatch,
   createProject,
   deactivatePanicMode,
+  deleteDuelRule,
   deleteIntegrationSecret,
   deleteOrArchiveParticipant,
   exportDiagnosticsBundle,
@@ -163,6 +179,7 @@ import {
   joinSyncServer,
   getProjectSyncMode,
   updateProjectSyncMode,
+  liftAllActiveSuspensions,
   liftParticipantBan,
   listActiveProjectBanEvents,
   listenForLocalApiCommands,
@@ -170,6 +187,7 @@ import {
   listLocalExports,
   listLocalOfficialDrawAuditExports,
   listOfficialDrawAudits,
+  listProjectDuelRules,
   listProjectMatches,
   listProjectQueueEntries,
   listProjectParticipants,
@@ -218,6 +236,7 @@ import {
   type CsvParticipantPreviewSummary,
   type DiagnosticsBundle,
   type DrawFeatures,
+  type DuelRuleSummary,
   type ExternalAutomationFeatures,
   type ExportOfficialDrawAuditSummary,
   type ExportSummary,
@@ -313,6 +332,7 @@ const externalAutomationFeatureLabels: Record<keyof ExternalAutomationFeatures, 
 // multi-column dashboard at once.
 type ControlRoomPanelId =
   | "draw"
+  | "duel"
   | "participants"
   | "matches"
   | "chat"
@@ -323,6 +343,7 @@ type ControlRoomFocus = "overview" | ControlRoomPanelId;
 
 const controlRoomPanelLabels: Record<ControlRoomPanelId, string> = {
   draw: "Tirages",
+  duel: "Duel",
   participants: "Participants",
   matches: "Matchs",
   chat: "Chat",
@@ -2478,6 +2499,15 @@ export function App() {
             </button>
             <button
               type="button"
+              className={controlRoomFocus === "duel" ? "selected" : ""}
+              aria-label="Duel"
+              aria-current={controlRoomFocus === "duel"}
+              onClick={() => setControlRoomFocus("duel")}
+            >
+              <Dice5 size={20} />
+            </button>
+            <button
+              type="button"
               className={controlRoomFocus === "matches" ? "selected" : ""}
               aria-label="Matchs"
               aria-current={controlRoomFocus === "matches"}
@@ -2785,6 +2815,9 @@ export function App() {
             canRecordOfficialDraw={Boolean(activeProject)}
             diceEnabled={diceEnabled}
           />
+          ) : null}
+          {controlRoomFocus === "overview" || controlRoomFocus === "duel" ? (
+          <DuelWorkflowPanel projectId={activeProject?.id ?? null} />
           ) : null}
           {controlRoomFocus === "overview" || controlRoomFocus === "participants" ? (
           <ParticipantPanel
@@ -4497,6 +4530,7 @@ function SetupAssistant({
         projectId={activeProject?.id ?? null}
       />
       <SeasonsPanel projectId={activeProject?.id ?? null} />
+      <DuelRuleCatalogPanel projectId={activeProject?.id ?? null} />
       <TemplatesPanel
         projectId={activeProject?.id ?? null}
         projectName={activeProject?.name ?? "PoolAuPot"}
@@ -6092,6 +6126,190 @@ export function SeasonsPanel({ projectId }: SeasonsPanelProps) {
       ) : null}
       {duplicateState.status === "error" ? (
         <small className="credential-test-error">{duplicateState.message}</small>
+      ) : null}
+    </div>
+  );
+}
+
+type DuelRuleCatalogLoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded"; rules: DuelRuleSummary[] }
+  | { status: "error"; message: string };
+
+interface DuelRuleCatalogPanelProps {
+  projectId: string | null;
+}
+
+// Requested after launch: the organizer's own catalog of duel rule
+// variants (e.g. "Best of 1", "Draft restreint") -- this app has no idea
+// what game-specific rules a given tournament actually uses, so the
+// catalog is entirely organizer-defined rather than a hardcoded list. See
+// storage::create_duel_rule and the duel workflow panel that draws from
+// this catalog.
+export function DuelRuleCatalogPanel({ projectId }: DuelRuleCatalogPanelProps) {
+  const [loadState, setLoadState] = useState<DuelRuleCatalogLoadState>({ status: "idle" });
+  const [nameDraft, setNameDraft] = useState("");
+  const [descriptionDraft, setDescriptionDraft] = useState("");
+  const [mutation, setMutation] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    if (!projectId) {
+      return;
+    }
+
+    setLoadState({ status: "loading" });
+
+    try {
+      const rules = await listProjectDuelRules(projectId);
+      setLoadState({ status: "loaded", rules });
+    } catch (error) {
+      setLoadState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !projectId) {
+      return;
+    }
+
+    void refresh();
+  }, [projectId, refresh]);
+
+  async function handleCreate() {
+    if (!projectId || nameDraft.trim().length === 0) {
+      return;
+    }
+
+    try {
+      const rule = await createDuelRule(projectId, nameDraft.trim(), descriptionDraft.trim() || null);
+
+      if (rule) {
+        setNameDraft("");
+        setDescriptionDraft("");
+        setMutation(`Règle « ${rule.name} » ajoutée`);
+        await refresh();
+      } else {
+        setMutation("Indisponible en prévisualisation web.");
+      }
+    } catch (error) {
+      setMutation(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function handleDelete(rule: DuelRuleSummary) {
+    if (!projectId) {
+      return;
+    }
+
+    try {
+      const deleted = await deleteDuelRule(projectId, rule.id);
+
+      if (deleted) {
+        setMutation(`Règle « ${rule.name} » supprimée`);
+        await refresh();
+      } else {
+        setMutation("Indisponible en prévisualisation web.");
+      }
+    } catch (error) {
+      setMutation(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  return (
+    <div className="integration-credentials" aria-label="Catalogue de règles de duel">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Duel</p>
+          <h3>Catalogue de règles</h3>
+        </div>
+        <Shuffle size={20} aria-hidden="true" />
+      </div>
+      <p className="credentials-note">
+        Les règles que le tirage de duel pourra piocher au hasard, ou que vous pourrez choisir
+        manuellement. PoolAuPot ne connaît pas vos règles de jeu — définissez-les ici.
+      </p>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour gérer
+          le catalogue de règles.
+        </p>
+      ) : null}
+
+      {isTauriRuntime() && !projectId ? (
+        <p className="credentials-note">Créez d&apos;abord un projet local.</p>
+      ) : null}
+
+      {isTauriRuntime() && projectId ? (
+        <>
+          <div className="credential-field">
+            <label htmlFor="duel-rule-name">Nom de la règle</label>
+            <input
+              id="duel-rule-name"
+              type="text"
+              value={nameDraft}
+              onChange={(event) => setNameDraft(event.target.value)}
+            />
+          </div>
+          <div className="credential-field">
+            <label htmlFor="duel-rule-description">Description (optionnelle)</label>
+            <input
+              id="duel-rule-description"
+              type="text"
+              value={descriptionDraft}
+              onChange={(event) => setDescriptionDraft(event.target.value)}
+            />
+          </div>
+          <button
+            type="button"
+            className="compact-command primary-soft"
+            disabled={nameDraft.trim().length === 0}
+            onClick={() => void handleCreate()}
+          >
+            Ajouter la règle
+          </button>
+
+          {loadState.status === "loading" ? (
+            <p className="credentials-note">Chargement…</p>
+          ) : null}
+          {loadState.status === "error" ? (
+            <small className="credential-test-error">{loadState.message}</small>
+          ) : null}
+
+          {loadState.status === "loaded" ? (
+            <div className="local-export-list" aria-label="Liste des règles de duel">
+              {loadState.rules.length === 0 ? (
+                <div className="empty-local-project">
+                  <span>Aucune règle -- le tirage de duel restera bloqué à l&apos;étape règle</span>
+                </div>
+              ) : (
+                loadState.rules.map((rule) => (
+                  <div className="local-project-row" key={rule.id}>
+                    <div>
+                      <strong>{rule.name}</strong>
+                      {rule.description ? <small>{rule.description}</small> : null}
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-only-command danger"
+                      onClick={() => void handleDelete(rule)}
+                      title={`Supprimer la règle ${rule.name}`}
+                      aria-label={`Supprimer la règle ${rule.name}`}
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : null}
+
+          {mutation ? <small className="credential-test-success">{mutation}</small> : null}
+        </>
       ) : null}
     </div>
   );
@@ -7801,6 +8019,583 @@ function MatchNoShowControl({ match, eligibleParticipants, onReplace }: MatchNoS
         Remplacer
       </button>
     </div>
+  );
+}
+
+interface DuelWorkflowPanelProps {
+  projectId: string | null;
+}
+
+type DuelWorkflowLoadState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded" }
+  | { status: "error"; message: string };
+
+const duelDrawBaseConfig: Omit<DrawConfig, "selectedCount" | "queueParticipantIds"> = {
+  requireJoin: true,
+  cooldownRounds: 0,
+  preventImmediateRepeat: true,
+  baseWeight: 1,
+  neverSelectedBonus: 0,
+  waitingRoundBonus: 0,
+  maxWaitingBonus: 0
+};
+
+function toDuelRules(rules: DuelRuleSummary[]): DuelRule[] {
+  return rules.map((rule) => ({ id: rule.id, name: rule.name, description: rule.description }));
+}
+
+// Requested after launch: a Yu-Gi-Oh-style format where exactly one duel
+// is ever in progress -- draw a rule, draw 2 players from the chat
+// !join queue (each independently re-rollable), play, then either
+// declare a winner (recorded as a real match result, feeding the
+// leaderboard as usual) or "Duel abandonné" (recorded as a voided match,
+// which src/domain/leaderboard.ts already excludes entirely). Only the
+// interface for the current phase is shown -- see
+// src/domain/duelWorkflow.ts for the underlying state machine and
+// docs/ux-corrective-roadmap.md for the full design writeup.
+export function DuelWorkflowPanel({ projectId }: DuelWorkflowPanelProps) {
+  const [loadState, setLoadState] = useState<DuelWorkflowLoadState>({ status: "idle" });
+  const [participants, setParticipants] = useState<LocalParticipantSummary[]>([]);
+  const [queueEntries, setQueueEntries] = useState<LocalQueueEntrySummary[]>([]);
+  const [rules, setRules] = useState<DuelRuleSummary[]>([]);
+  const [workflow, setWorkflow] = useState<DuelWorkflowState>(initialDuelWorkflowState);
+  const [manualRuleId, setManualRuleId] = useState("");
+  const [draftPlayerAId, setDraftPlayerAId] = useState<string | null>(null);
+  const [draftPlayerBId, setDraftPlayerBId] = useState<string | null>(null);
+  const [currentMatchId, setCurrentMatchId] = useState<string | null>(null);
+  const [historyRound, setHistoryRound] = useState(0);
+  const [history, setHistory] = useState<ParticipationHistoryEntry[]>([]);
+  const [note, setNote] = useState<string | null>(null);
+  const [showParticipants, setShowParticipants] = useState(false);
+
+  const refresh = useCallback(async () => {
+    if (!projectId) {
+      return;
+    }
+
+    setLoadState({ status: "loading" });
+
+    try {
+      const [nextParticipants, nextQueueEntries, nextRules] = await Promise.all([
+        listProjectParticipants(projectId),
+        listProjectQueueEntries(projectId),
+        listProjectDuelRules(projectId)
+      ]);
+      setParticipants(nextParticipants);
+      setQueueEntries(nextQueueEntries);
+      setRules(nextRules);
+      setLoadState({ status: "loaded" });
+    } catch (error) {
+      setLoadState({
+        status: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !projectId) {
+      return;
+    }
+
+    void refresh();
+  }, [projectId, refresh]);
+
+  const domainParticipants = useMemo<Participant[]>(
+    () =>
+      participants.map((participant) => ({
+        id: participant.id,
+        displayName: participant.displayName,
+        normalizedGameName: participant.normalizedGameName,
+        status: participant.status,
+        identities: [],
+        createdAt: participant.createdAt,
+        updatedAt: participant.updatedAt
+      })),
+    [participants]
+  );
+  const queueParticipantIds = useMemo(
+    () =>
+      queueEntries.filter((entry) => entry.state === "active").map((entry) => entry.participantId),
+    [queueEntries]
+  );
+  const phase = deriveDuelPhase(workflow);
+  const currentRule = rules.find((rule) => rule.id === workflow.currentRuleId) ?? null;
+  const nextRule = rules.find((rule) => rule.id === workflow.nextRuleId) ?? null;
+
+  function participantName(id: string | null): string {
+    return participants.find((participant) => participant.id === id)?.displayName ?? "?";
+  }
+
+  function drawParticipants(count: number, excludeIds: string[]): string[] | null {
+    const config: DrawConfig = { ...duelDrawBaseConfig, selectedCount: count, queueParticipantIds };
+    const pool = domainParticipants.filter((participant) => !excludeIds.includes(participant.id));
+    const preview = previewDraw(pool, config, history);
+    const run = runWeightedDraw(
+      preview,
+      config,
+      createSeededRandom(createEntropySeed("duel-draw"))
+    );
+
+    if (run.status !== "completed" || run.selectedParticipantIds.length < count) {
+      return null;
+    }
+
+    return run.selectedParticipantIds;
+  }
+
+  function handleDrawRule() {
+    const picked = pickRandomRule(toDuelRules(rules), createSeededRandom(createEntropySeed("duel-rule")));
+
+    if (!picked) {
+      setNote("Aucune règle dans le catalogue -- ajoutez-en une en Administration.");
+      return;
+    }
+
+    setWorkflow((current) => confirmDuelRule(current, picked.id));
+    setNote(`Règle tirée : ${picked.name}`);
+  }
+
+  function handleConfirmManualRule() {
+    if (!manualRuleId) {
+      return;
+    }
+
+    const rule = rules.find((candidate) => candidate.id === manualRuleId);
+    setWorkflow((current) => confirmDuelRule(current, manualRuleId));
+    setNote(rule ? `Règle choisie : ${rule.name}` : null);
+  }
+
+  function handleDrawPlayers() {
+    const drawn = drawParticipants(2, []);
+
+    if (!drawn) {
+      setNote("Tirage impossible -- pas assez de participants ayant rejoint la file.");
+      return;
+    }
+
+    setDraftPlayerAId(drawn[0]);
+    setDraftPlayerBId(drawn[1]);
+  }
+
+  function handleRerollSlot(slot: "a" | "b") {
+    const otherId = slot === "a" ? draftPlayerBId : draftPlayerAId;
+    const redrawn = drawParticipants(1, otherId ? [otherId] : []);
+
+    if (!redrawn) {
+      setNote("Relance impossible -- plus personne d'éligible.");
+      return;
+    }
+
+    if (slot === "a") {
+      setDraftPlayerAId(redrawn[0]);
+    } else {
+      setDraftPlayerBId(redrawn[0]);
+    }
+  }
+
+  async function handleConfirmPlayers() {
+    if (!projectId || !draftPlayerAId || !draftPlayerBId) {
+      return;
+    }
+
+    try {
+      const match = await createMatch(projectId, draftPlayerAId, draftPlayerBId);
+
+      if (!match) {
+        setNote("Indisponible en prévisualisation web.");
+        return;
+      }
+
+      await liftAllActiveSuspensions(projectId);
+
+      const nextRound = historyRound + 1;
+      setHistory((current) => [
+        ...current,
+        { participantId: draftPlayerAId, roundId: match.id, roundIndex: nextRound },
+        { participantId: draftPlayerBId, roundId: match.id, roundIndex: nextRound }
+      ]);
+      setHistoryRound(nextRound);
+      setCurrentMatchId(match.id);
+      setWorkflow((current) => confirmDuelPlayers(current, draftPlayerAId, draftPlayerBId));
+      setNote(`Duel : ${participantName(draftPlayerAId)} vs ${participantName(draftPlayerBId)}`);
+      setDraftPlayerAId(null);
+      setDraftPlayerBId(null);
+      await refresh();
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  function handleDrawNextRule() {
+    const picked = pickRandomRule(
+      toDuelRules(rules),
+      createSeededRandom(createEntropySeed("duel-next-rule"))
+    );
+
+    if (!picked) {
+      setNote("Aucune règle dans le catalogue.");
+      return;
+    }
+
+    setWorkflow((current) => setNextDuelRule(current, picked.id));
+    setNote(`Règle pré-tirée pour le prochain duel : ${picked.name}`);
+  }
+
+  function handleConfirmManualNextRule() {
+    if (!manualRuleId) {
+      return;
+    }
+
+    const rule = rules.find((candidate) => candidate.id === manualRuleId);
+    setWorkflow((current) => setNextDuelRule(current, manualRuleId));
+    setNote(rule ? `Prochaine règle choisie : ${rule.name}` : null);
+  }
+
+  async function handleDeclareWinner(winnerId: string) {
+    if (!projectId || !currentMatchId) {
+      return;
+    }
+
+    try {
+      const result = await recordMatchResult(projectId, currentMatchId, {
+        resultType: "win",
+        winnerId
+      });
+
+      if (!result) {
+        setNote("Indisponible en prévisualisation web.");
+        return;
+      }
+
+      setWorkflow((current) => completeDuelWithWinner(current));
+      setCurrentMatchId(null);
+      setNote(`Victoire ${participantName(winnerId)} enregistrée`);
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function handleAbandonDuel() {
+    if (!projectId || !currentMatchId) {
+      return;
+    }
+
+    try {
+      const result = await recordMatchResult(projectId, currentMatchId, { resultType: "voided" });
+
+      if (!result) {
+        setNote("Indisponible en prévisualisation web.");
+        return;
+      }
+
+      setWorkflow((current) => abandonDuel(current));
+      setCurrentMatchId(null);
+      setNote("Duel abandonné -- aucun impact sur les scores");
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function handleOverlayJoin(participantId: string) {
+    if (!projectId) {
+      return;
+    }
+    await joinParticipantToQueue(projectId, participantId);
+    await refresh();
+  }
+
+  async function handleOverlayActive(participantId: string) {
+    if (!projectId) {
+      return;
+    }
+    await updateParticipantStatus(projectId, participantId, "active");
+    await refresh();
+  }
+
+  async function handleOverlaySuspend(participantId: string, penaltyPoints: number) {
+    if (!projectId) {
+      return;
+    }
+    await suspendParticipant(projectId, participantId, penaltyPoints);
+    await refresh();
+  }
+
+  async function handleOverlayBan(participantId: string) {
+    if (!projectId) {
+      return;
+    }
+    await banParticipant(projectId, participantId, "project", null, null);
+    await refresh();
+  }
+
+  return (
+    <article className="panel duel-workflow-panel" id="duel">
+      <div className="panel-heading">
+        <div>
+          <p className="eyebrow">Duel</p>
+          <h2>Tirage de duel</h2>
+        </div>
+        {isTauriRuntime() && projectId ? (
+          <button
+            type="button"
+            className="compact-command"
+            onClick={() => setShowParticipants((current) => !current)}
+          >
+            <Users size={16} />
+            {showParticipants ? "Retour au tirage" : "Voir les participants"}
+          </button>
+        ) : null}
+      </div>
+
+      {!isTauriRuntime() ? (
+        <p className="credentials-note">
+          Indisponible en prévisualisation web — ouvrez l&apos;application de bureau pour le
+          tirage de duel.
+        </p>
+      ) : null}
+      {isTauriRuntime() && !projectId ? (
+        <p className="credentials-note">Aucun projet actif.</p>
+      ) : null}
+      {loadState.status === "error" ? (
+        <small className="credential-test-error">{loadState.message}</small>
+      ) : null}
+
+      {isTauriRuntime() && projectId && showParticipants ? (
+        <div className="duel-participant-overlay" aria-label="Participants (aperçu duel)">
+          {participants.length === 0 ? (
+            <div className="empty-local-project">
+              <span>Aucun participant</span>
+            </div>
+          ) : (
+            participants.map((participant) => (
+              <div className="local-project-row" key={participant.id}>
+                <div>
+                  <strong>{participant.displayName}</strong>
+                  <small>
+                    {participantStatusLabels[participant.status]}
+                    {queueParticipantIds.includes(participant.id) ? " · en file" : ""}
+                  </small>
+                </div>
+                <div className="participant-status-actions">
+                  <button
+                    type="button"
+                    className="icon-only-command"
+                    onClick={() => void handleOverlayJoin(participant.id)}
+                    title={`${participant.displayName} rejoint la file`}
+                    aria-label={`${participant.displayName} rejoint la file`}
+                  >
+                    <LogIn size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-only-command"
+                    onClick={() => void handleOverlayActive(participant.id)}
+                    title={`Marquer ${participant.displayName} actif`}
+                    aria-label={`Marquer ${participant.displayName} actif`}
+                  >
+                    <CheckCircle2 size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-only-command"
+                    onClick={() => void handleOverlaySuspend(participant.id, 0)}
+                    title={`Suspendre ${participant.displayName} pour ce tour`}
+                    aria-label={`Suspendre ${participant.displayName} pour ce tour`}
+                  >
+                    <Pause size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-only-command"
+                    onClick={() => void handleOverlaySuspend(participant.id, -1)}
+                    title={`Suspendre ${participant.displayName} avec pénalité (-1 point)`}
+                    aria-label={`Suspendre ${participant.displayName} avec pénalité (-1 point)`}
+                  >
+                    <MinusCircle size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-only-command danger"
+                    onClick={() => void handleOverlayBan(participant.id)}
+                    title={`Bannir ${participant.displayName}`}
+                    aria-label={`Bannir ${participant.displayName}`}
+                  >
+                    <ShieldOff size={16} />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      ) : null}
+
+      {isTauriRuntime() && projectId && !showParticipants ? (
+        <>
+          {phase === "rule" ? (
+            <div className="duel-phase" aria-label="Étape : tirage de la règle">
+              <p className="credentials-note">Tirez ou choisissez la règle du prochain duel.</p>
+              <button
+                type="button"
+                className="compact-command primary-soft"
+                onClick={handleDrawRule}
+              >
+                <Shuffle size={16} />
+                Tirer une règle au hasard
+              </button>
+              <div className="credential-field">
+                <label htmlFor="duel-manual-rule">Ou choisir manuellement</label>
+                <select
+                  id="duel-manual-rule"
+                  value={manualRuleId}
+                  onChange={(event) => setManualRuleId(event.target.value)}
+                >
+                  <option value="">--</option>
+                  {rules.map((rule) => (
+                    <option key={rule.id} value={rule.id}>
+                      {rule.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                className="compact-command"
+                disabled={!manualRuleId}
+                onClick={handleConfirmManualRule}
+              >
+                Confirmer
+              </button>
+            </div>
+          ) : null}
+
+          {phase === "players" ? (
+            <div className="duel-phase" aria-label="Étape : tirage des joueurs">
+              <p className="credentials-note">
+                Règle en cours : <strong>{currentRule?.name ?? "?"}</strong>
+              </p>
+              {!draftPlayerAId || !draftPlayerBId ? (
+                <button
+                  type="button"
+                  className="compact-command primary-soft"
+                  onClick={handleDrawPlayers}
+                >
+                  <Shuffle size={16} />
+                  Tirer 2 joueurs parmi la file
+                </button>
+              ) : (
+                <>
+                  <div className="duel-draft-players">
+                    <div>
+                      <strong>{participantName(draftPlayerAId)}</strong>
+                      <button
+                        type="button"
+                        className="icon-only-command"
+                        onClick={() => handleRerollSlot("a")}
+                        title="Relancer ce joueur"
+                        aria-label={`Relancer ${participantName(draftPlayerAId)}`}
+                      >
+                        <RefreshCw size={16} />
+                      </button>
+                    </div>
+                    <span>vs</span>
+                    <div>
+                      <strong>{participantName(draftPlayerBId)}</strong>
+                      <button
+                        type="button"
+                        className="icon-only-command"
+                        onClick={() => handleRerollSlot("b")}
+                        title="Relancer ce joueur"
+                        aria-label={`Relancer ${participantName(draftPlayerBId)}`}
+                      >
+                        <RefreshCw size={16} />
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="compact-command primary-soft"
+                    onClick={() => void handleConfirmPlayers()}
+                  >
+                    Confirmer le duel
+                  </button>
+                </>
+              )}
+            </div>
+          ) : null}
+
+          {phase === "duel" ? (
+            <div className="duel-phase" aria-label="Étape : duel en cours">
+              <p className="credentials-note">
+                <strong>{participantName(workflow.playerAId)}</strong> vs{" "}
+                <strong>{participantName(workflow.playerBId)}</strong> · Règle :{" "}
+                <strong>{currentRule?.name ?? "?"}</strong>
+              </p>
+
+              <div className="duel-in-progress-columns">
+                <div className="duel-next-rule">
+                  <span className="metric-label">Prochaine règle</span>
+                  <strong>{nextRule?.name ?? "Non tirée"}</strong>
+                  <button type="button" className="compact-command" onClick={handleDrawNextRule}>
+                    <Shuffle size={16} />
+                    Tirer
+                  </button>
+                  <select
+                    value={manualRuleId}
+                    onChange={(event) => setManualRuleId(event.target.value)}
+                    aria-label="Choisir manuellement la prochaine règle"
+                  >
+                    <option value="">--</option>
+                    {rules.map((rule) => (
+                      <option key={rule.id} value={rule.id}>
+                        {rule.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="compact-command"
+                    disabled={!manualRuleId}
+                    onClick={handleConfirmManualNextRule}
+                  >
+                    Confirmer
+                  </button>
+                </div>
+
+                <div className="duel-outcome">
+                  <span className="metric-label">Résultat</span>
+                  <button
+                    type="button"
+                    className="compact-command primary-soft"
+                    onClick={() => void handleDeclareWinner(workflow.playerAId as string)}
+                  >
+                    Victoire {participantName(workflow.playerAId)}
+                  </button>
+                  <button
+                    type="button"
+                    className="compact-command primary-soft"
+                    onClick={() => void handleDeclareWinner(workflow.playerBId as string)}
+                  >
+                    Victoire {participantName(workflow.playerBId)}
+                  </button>
+                  <button
+                    type="button"
+                    className="compact-command danger-soft"
+                    onClick={() => void handleAbandonDuel()}
+                  >
+                    Duel abandonné
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {note ? <div className="automation-note">{note}</div> : null}
+        </>
+      ) : null}
+    </article>
   );
 }
 

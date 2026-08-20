@@ -1537,3 +1537,67 @@ ce cycle. Le badge de statut (`StatusBadge`) affiche encore le mot anglais
 brut ("suspended") plutôt qu'une traduction — écart mineur préexistant,
 non introduit ici, laissé tel quel faute de lien avec la demande
 actuelle.
+
+### Retours post-lancement, troisième cycle : catalogue de règles + flux de tirage de duel Yu-Gi-Oh
+
+Les points 3 et 4 laissés en suspens au cycle précédent : un catalogue de
+règles de duel géré par l'organisateur, et un flux de tirage pas-à-pas
+spécifique au format "un seul duel à la fois" (2 joueurs + 1 règle tirés
+séparément, aucun tirage de dés obligatoire, un seul écran visible à la
+fois selon l'étape en cours).
+
+**Catalogue de règles (`DuelRuleCatalogPanel`, onglet Administration) :**
+volontairement générique — cette application n'a aucune idée des règles
+propres à Yu-Gi-Oh ou à un autre jeu, donc le catalogue est entièrement
+défini par l'organisateur (nom + description libre), cohérent avec le
+principe déjà suivi ailleurs dans ce projet de ne jamais deviner des
+détails métier. Backend : table `duel_rules` (migration 12) +
+`create_duel_rule`/`list_project_duel_rules`/`delete_duel_rule`.
+
+**Lacune d'architecture découverte en cours de route :** aucune fonction
+existante ne transformait un tirage de 2 joueurs en un vrai match dans la
+table `matches` — `record_official_draw` n'a toujours écrit qu'un
+événement d'audit, jamais de ligne de match. `storage::create_match`
+(nouveau) comble ce manque : il crée un match `pending` réel, compatible
+sans modification avec `record_match_result`/`undo_match_result`/
+`replace_match_participant` déjà existants — le flux de duel réutilise
+donc la machinerie de résultats déjà testée plutôt que d'en dupliquer une.
+
+**Flux de duel (`DuelWorkflowPanel`, nouvel onglet "Duel" du Control
+Room) :** machine à états pure (`src/domain/duelWorkflow.ts`, testée
+indépendamment de React) encodant exactement la sémantique demandée :
+
+- Étape "règle" : tirage aléatoire (`pickRandomRule`) ou choix manuel
+  dans une liste déroulante.
+- Étape "joueurs" : tirage de 2 participants parmi ceux ayant rejoint la
+  file (`!join` en chat, ou le bouton "Join" du panneau participants),
+  réutilisant `previewDraw`/`runWeightedDraw` (le moteur de tirage
+  pondéré déjà en place) ; chaque emplacement peut être relancé
+  indépendamment (le tirage exclut simplement l'autre joueur déjà
+  confirmé). La confirmation crée le match réel (`create_match`) et lève
+  les suspensions "1 tour" en cours (`lift_all_active_suspensions`).
+- Étape "duel" : deux blocs côte à côte — pré-tirage (ou choix manuel) de
+  la règle du *prochain* duel, et déclaration du résultat (victoire d'un
+  camp via `record_match_result(..., "win")`, ou "Duel abandonné" via
+  `record_match_result(..., "voided")` — un statut déjà exclu du calcul
+  du classement, donc aucun impact sur les scores). Un abandon ramène à
+  l'étape "joueurs" en conservant la même règle ; seul un re-tirage
+  explicite de la roue des règles change la règle utilisée pour la
+  reprise.
+- Un bouton "Voir les participants", accessible à tout moment, bascule
+  vers une vue liste-seule (avec les mêmes boutons d'état en un clic que
+  le panneau Participants) puis "Retour au tirage" pour reprendre le
+  flux là où il était laissé.
+
+**Tests :** 2 nouveaux tests Rust (`create_match_*`) + 3
+(`create_duel_rule_*`/`delete_duel_rule_*`) = 5 nouveaux ; `169` tests
+`src-tauri` au total. 10 tests de domaine (`duelWorkflow.test.ts`,
+sémantique pure de la machine à états) + 3 (`App.duelRuleCatalog.test.tsx`)
++ 4 (`App.duelWorkflow.test.tsx`, flux complet à travers le vrai
+composant) = 17 nouveaux tests frontend ; `191` tests frontend au total.
+
+**Pas encore fait (documenté, pas contourné) :** pas de tirage de dés
+intégré au flux de duel lui-même — l'outil "Dés" existe déjà dans le
+panneau Tirages (onglet séparé) et reste utilisable en parallèle sans
+duplication ; la demande ne précisait pas de lien automatique entre les
+deux, donc aucun n'a été inventé.

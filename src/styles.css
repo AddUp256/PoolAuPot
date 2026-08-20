@@ -2348,6 +2348,49 @@ th {
   font-weight: 750;
 }
 
+.duel-phase {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.duel-draft-players {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-size: 1.1rem;
+}
+
+.duel-draft-players > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.duel-in-progress-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  width: 100%;
+}
+
+.duel-next-rule,
+.duel-outcome {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: #f6f8fb;
+}
+
+.duel-participant-overlay {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .automation-obs-catalog {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

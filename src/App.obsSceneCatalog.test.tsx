@@ -78,9 +78,14 @@ describe("Real OBS scene catalog sync (UX-R12)", () => {
 
     await openDemoProject();
 
-    fireEvent.click(screen.getByLabelText("Synchroniser le catalogue de scènes OBS"));
+    const syncButton = screen.getByLabelText("Synchroniser le catalogue de scènes OBS");
+    fireEvent.click(syncButton);
     await settle();
 
-    expect(screen.getByText(/Indisponible en prévisualisation web/)).toBeInTheDocument();
+    const automationPanel = syncButton.closest(".panel");
+    expect(automationPanel).not.toBeNull();
+    expect(
+      within(automationPanel as HTMLElement).getByText(/Indisponible en prévisualisation web/)
+    ).toBeInTheDocument();
   });
 });
