@@ -4412,10 +4412,14 @@ function SetupAssistant({
       <InstallationSettingsPanel />
       <IntegrationCredentialsPanel />
       <AssetLibraryPanel />
-      <SyncPanel />
-      <SyncConflictsPanel />
-      <SyncPresencePanel />
-      <PublicViewPanel leaderboard={leaderboard} projectName={activeProject?.name ?? "PoolAuPot"} />
+      <SyncPanel projectId={activeProject?.id ?? null} />
+      <SyncConflictsPanel projectId={activeProject?.id ?? null} />
+      <SyncPresencePanel projectId={activeProject?.id ?? null} />
+      <PublicViewPanel
+        leaderboard={leaderboard}
+        projectName={activeProject?.name ?? "PoolAuPot"}
+        projectId={activeProject?.id ?? null}
+      />
       <SeasonsPanel projectId={activeProject?.id ?? null} />
       <TemplatesPanel
         projectId={activeProject?.id ?? null}
@@ -4933,8 +4937,6 @@ export function AssetLibraryPanel() {
   );
 }
 
-const SYNC_PROJECT_ID = "project_poolaupot";
-
 type SyncPushState =
   | { status: "idle" }
   | { status: "pushing" }
@@ -4947,7 +4949,7 @@ type SyncPullState =
   | { status: "done"; summary: PullRemoteEventsSummary }
   | { status: "error"; message: string };
 
-export function SyncPanel() {
+export function SyncPanel({ projectId }: { projectId: string | null }) {
   const [baseUrlDraft, setBaseUrlDraft] = useState("");
   const [inviteCodeDraft, setInviteCodeDraft] = useState("");
   const [labelDraft, setLabelDraft] = useState("Installation locale");
@@ -4961,7 +4963,7 @@ export function SyncPanel() {
   const [syncModeError, setSyncModeError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() || !projectId) {
       return;
     }
 
@@ -4970,7 +4972,7 @@ export function SyncPanel() {
     async function loadConfiguredState() {
       const [baseUrl, mode] = await Promise.all([
         readIntegrationSecret("sync", "baseUrl"),
-        getProjectSyncMode(SYNC_PROJECT_ID)
+        getProjectSyncMode(projectId as string)
       ]);
       if (!cancelled) {
         setConfigured(baseUrl !== null);
@@ -4986,14 +4988,18 @@ export function SyncPanel() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [projectId]);
 
   async function handleJoin() {
+    if (!projectId) {
+      return;
+    }
+
     setJoining(true);
     setJoinError(null);
 
     try {
-      await joinSyncServer(SYNC_PROJECT_ID, baseUrlDraft.trim(), inviteCodeDraft.trim(), labelDraft.trim());
+      await joinSyncServer(projectId, baseUrlDraft.trim(), inviteCodeDraft.trim(), labelDraft.trim());
       setConfigured(true);
       setBaseUrlDraft("");
       setInviteCodeDraft("");
@@ -5012,10 +5018,14 @@ export function SyncPanel() {
   }
 
   const handlePush = useCallback(async () => {
+    if (!projectId) {
+      return;
+    }
+
     setPushState({ status: "pushing" });
 
     try {
-      const summary = await pushLocalEvents(SYNC_PROJECT_ID);
+      const summary = await pushLocalEvents(projectId);
       if (summary) {
         setPushState({ status: "done", summary });
       } else {
@@ -5027,13 +5037,17 @@ export function SyncPanel() {
         message: error instanceof Error ? error.message : String(error)
       });
     }
-  }, []);
+  }, [projectId]);
 
   const handlePull = useCallback(async () => {
+    if (!projectId) {
+      return;
+    }
+
     setPullState({ status: "pulling" });
 
     try {
-      const summary = await pullRemoteEvents(SYNC_PROJECT_ID);
+      const summary = await pullRemoteEvents(projectId);
       if (summary) {
         setPullState({ status: "done", summary });
       } else {
@@ -5045,15 +5059,19 @@ export function SyncPanel() {
         message: error instanceof Error ? error.message : String(error)
       });
     }
-  }, []);
+  }, [projectId]);
 
   async function handleSyncModeChange(nextMode: SyncMode) {
+    if (!projectId) {
+      return;
+    }
+
     const previousMode = syncMode;
     setSyncMode(nextMode);
     setSyncModeError(null);
 
     try {
-      const result = await updateProjectSyncMode(SYNC_PROJECT_ID, nextMode);
+      const result = await updateProjectSyncMode(projectId, nextMode);
       if (result) {
         setSyncMode(result.syncMode);
       } else {
@@ -5101,7 +5119,7 @@ export function SyncPanel() {
   // it's still what drives the push side, since pushing eagerly on every
   // local mutation is a separate, larger feature (see docs/roadmap.md).
   useEffect(() => {
-    if (!isTauriRuntime() || !configured || syncMode !== "realtime") {
+    if (!isTauriRuntime() || !configured || syncMode !== "realtime" || !projectId) {
       return;
     }
 
@@ -5110,7 +5128,7 @@ export function SyncPanel() {
     async function listenForServerNotifications() {
       while (!cancelled) {
         try {
-          await waitForSyncNotification(SYNC_PROJECT_ID);
+          await waitForSyncNotification(projectId as string);
           if (cancelled) {
             return;
           }
@@ -5129,7 +5147,7 @@ export function SyncPanel() {
     return () => {
       cancelled = true;
     };
-  }, [configured, syncMode, handlePull]);
+  }, [configured, syncMode, handlePull, projectId]);
 
   return (
     <div className="integration-credentials" aria-label="Synchronisation multi-organisateurs">
@@ -5159,7 +5177,11 @@ export function SyncPanel() {
         </p>
       ) : null}
 
-      {isTauriRuntime() && loaded ? (
+      {isTauriRuntime() && !projectId ? (
+        <p className="credentials-note">Aucun projet actif.</p>
+      ) : null}
+
+      {isTauriRuntime() && projectId && loaded ? (
         configured ? (
           <div className="credential-test-row">
             <span className="credential-configured-badge">Connecté</span>
@@ -5277,13 +5299,13 @@ type SyncConflictsLoadState =
 /// `apply_remote_events`'s conflict detection in `storage.rs`. Resolving
 /// one is a deliberate human decision (keep the local edit, or apply the
 /// remote one now), never automatic.
-export function SyncConflictsPanel() {
+export function SyncConflictsPanel({ projectId }: { projectId: string | null }) {
   const [loadState, setLoadState] = useState<SyncConflictsLoadState>({ status: "idle" });
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() || !projectId) {
       return;
     }
 
@@ -5293,7 +5315,7 @@ export function SyncConflictsPanel() {
       setLoadState({ status: "loading" });
 
       try {
-        const conflicts = await listPendingSyncConflicts(SYNC_PROJECT_ID);
+        const conflicts = await listPendingSyncConflicts(projectId as string);
         if (!cancelled) {
           setLoadState({ status: "loaded", conflicts });
         }
@@ -5312,14 +5334,18 @@ export function SyncConflictsPanel() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [projectId]);
 
   async function handleResolve(conflict: SyncConflictSummary, resolution: "keepLocal" | "keepRemote") {
+    if (!projectId) {
+      return;
+    }
+
     setResolvingId(conflict.id);
     setResolveError(null);
 
     try {
-      const result = await resolveSyncConflict(SYNC_PROJECT_ID, conflict.id, resolution);
+      const result = await resolveSyncConflict(projectId, conflict.id, resolution);
       if (result) {
         setLoadState((current) =>
           current.status === "loaded"
@@ -5361,7 +5387,11 @@ export function SyncConflictsPanel() {
         </p>
       ) : null}
 
-      {isTauriRuntime() ? (
+      {isTauriRuntime() && !projectId ? (
+        <p className="credentials-note">Aucun projet actif.</p>
+      ) : null}
+
+      {isTauriRuntime() && projectId ? (
         <>
           {loadState.status === "loading" ? (
             <p className="credentials-note">Chargement…</p>
@@ -5429,13 +5459,17 @@ const PRESENCE_REFRESH_INTERVAL_MS = 30_000;
  * app is open, so this sends its own heartbeat on a fixed cadence rather
  * than piggybacking on push/pull.
  */
-export function SyncPresencePanel() {
+export function SyncPresencePanel({ projectId }: { projectId: string | null }) {
   const [loadState, setLoadState] = useState<SyncPresenceLoadState>({ status: "idle" });
 
   const refresh = useCallback(async () => {
+    if (!projectId) {
+      return;
+    }
+
     try {
-      await sendSyncPresenceHeartbeat(SYNC_PROJECT_ID);
-      const entries = await listSyncPresence(SYNC_PROJECT_ID);
+      await sendSyncPresenceHeartbeat(projectId);
+      const entries = await listSyncPresence(projectId);
       setLoadState({ status: "loaded", entries });
     } catch (error) {
       setLoadState({
@@ -5443,10 +5477,10 @@ export function SyncPresencePanel() {
         message: error instanceof Error ? error.message : String(error)
       });
     }
-  }, []);
+  }, [projectId]);
 
   useEffect(() => {
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() || !projectId) {
       return;
     }
 
@@ -5460,7 +5494,7 @@ export function SyncPresencePanel() {
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [refresh]);
+  }, [refresh, projectId]);
 
   return (
     <div className="integration-credentials" aria-label="Présence des installations">
@@ -5483,7 +5517,11 @@ export function SyncPresencePanel() {
         </p>
       ) : null}
 
-      {isTauriRuntime() ? (
+      {isTauriRuntime() && !projectId ? (
+        <p className="credentials-note">Aucun projet actif.</p>
+      ) : null}
+
+      {isTauriRuntime() && projectId ? (
         <>
           {loadState.status === "loading" ? (
             <p className="credentials-note">Chargement…</p>
@@ -5732,12 +5770,17 @@ type PublicViewPublishState =
 interface PublicViewPanelProps {
   leaderboard: LeaderboardRow[];
   projectName: string;
+  projectId: string | null;
 }
 
-function PublicViewPanel({ leaderboard, projectName }: PublicViewPanelProps) {
+export function PublicViewPanel({ leaderboard, projectName, projectId }: PublicViewPanelProps) {
   const [publishState, setPublishState] = useState<PublicViewPublishState>({ status: "idle" });
 
   async function handlePublish() {
+    if (!projectId) {
+      return;
+    }
+
     setPublishState({ status: "publishing" });
 
     try {
@@ -5754,7 +5797,7 @@ function PublicViewPanel({ leaderboard, projectName }: PublicViewPanelProps) {
           winRate: row.winRate
         }))
       };
-      const url = await publishPublicSnapshot(SYNC_PROJECT_ID, snapshot);
+      const url = await publishPublicSnapshot(projectId, snapshot);
       if (url) {
         setPublishState({ status: "done", url });
       } else {
@@ -5792,7 +5835,11 @@ function PublicViewPanel({ leaderboard, projectName }: PublicViewPanelProps) {
         </p>
       ) : null}
 
-      {isTauriRuntime() ? (
+      {isTauriRuntime() && !projectId ? (
+        <p className="credentials-note">Aucun projet actif.</p>
+      ) : null}
+
+      {isTauriRuntime() && projectId ? (
         <div className="credential-test-row">
           <button
             type="button"

@@ -125,7 +125,7 @@ describe("AssetLibraryPanel mount load", () => {
 
 describe("SyncPanel mount load", () => {
   it("shows the Connecté state when a sync server is already configured, instead of the join form", async () => {
-    const { getByText, queryByLabelText } = render(<SyncPanel />);
+    const { getByText, queryByLabelText } = render(<SyncPanel projectId="project_poolaupot" />);
 
     await waitFor(() => {
       expect(getByText("Connecté")).toBeInTheDocument();
@@ -135,7 +135,7 @@ describe("SyncPanel mount load", () => {
   });
 
   it("pre-selects the project's already-saved sync mode instead of defaulting to manual", async () => {
-    const { getByLabelText } = render(<SyncPanel />);
+    const { getByLabelText } = render(<SyncPanel projectId="project_poolaupot" />);
 
     await waitFor(() => {
       expect(getByLabelText("Mode de synchronisation")).toHaveValue("automatic");
@@ -148,7 +148,7 @@ describe("SyncPanel mount load", () => {
       .mockResolvedValueOnce(undefined)
       .mockImplementation(() => new Promise(() => {}));
 
-    const { getByText } = render(<SyncPanel />);
+    const { getByText } = render(<SyncPanel projectId="project_poolaupot" />);
 
     await waitFor(() => {
       expect(
@@ -170,7 +170,7 @@ describe("SeasonsPanel mount load", () => {
 
 describe("SyncConflictsPanel mount load", () => {
   it("lists pending conflicts fetched on mount", async () => {
-    const { getByText } = render(<SyncConflictsPanel />);
+    const { getByText } = render(<SyncConflictsPanel projectId="project_poolaupot" />);
 
     await waitFor(() => {
       expect(getByText("participant:participant_dragonygo")).toBeInTheDocument();
@@ -180,7 +180,7 @@ describe("SyncConflictsPanel mount load", () => {
 
 describe("SyncPresencePanel mount load", () => {
   it("lists installations fetched on mount, including one that never sent a heartbeat", async () => {
-    const { getByText } = render(<SyncPresencePanel />);
+    const { getByText } = render(<SyncPresencePanel projectId="project_poolaupot" />);
 
     await waitFor(() => {
       expect(getByText("Installation A")).toBeInTheDocument();
